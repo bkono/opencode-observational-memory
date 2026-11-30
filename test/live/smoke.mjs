@@ -12,6 +12,9 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { getEncoding } from "js-tiktoken";
+import { THRESHOLDS } from "../../src/engine/config.ts";
+import { BULK_RESULTS, OBSERVATIONS, PROMPT, SHORT_RESULTS, TOOL } from "./scenario.ts";
 
 const version = execFileSync("opencode", ["--version"], { encoding: "utf8" }).trim();
 assert.equal(version, "opencode v2.4.3");
@@ -26,7 +29,7 @@ mkdirSync(tmp);
 console.log(`Evidence: ${evidence}`);
 
 const model = { providerID: "simulation", id: "gpt-sim-model" };
-const sessions = [
+const noMemorySessions = [
   { id: "ses_phase2_primary", agent: "build", prompt: "Primary smoke prompt." },
   {
     id: "ses_phase2_child",
@@ -35,15 +38,22 @@ const sessions = [
     prompt: "Subagent smoke prompt.",
   },
 ];
-const requests = [
-  ...sessions,
+const noMemoryRequests = [
+  ...noMemorySessions,
   {
-    id: sessions[0].id,
-    prompt: `<background-result kind="subagent" sessionID="${sessions[1].id}"`,
+    id: noMemorySessions[0].id,
+    prompt: `<background-result kind="subagent" sessionID="${noMemorySessions[1].id}"`,
   },
 ];
+const toolSession = { ...noMemorySessions[0], prompt: PROMPT };
+const toolRequests = [
+  ...Array.from({ length: BULK_RESULTS + SHORT_RESULTS }, (_, i) => ({
+    id: toolSession.id,
+    bulk: i < BULK_RESULTS,
+  })),
+  { id: toolSession.id },
+];
 const config = {
-  plugins: [repo, path.join(import.meta.dirname, "capture")],
   model: `${model.providerID}/${model.id}`,
   snapshots: false,
   compaction: { auto: false, background: false },
@@ -73,7 +83,7 @@ async function bounded(promise, label, ms = 30_000) {
   return Promise.race([promise, timeout]);
 }
 
-function driver(socket, captures, failure, complete) {
+function driver(socket, captures, requests, failure, complete) {
   let seq = 0;
   const replies = new Map();
   const rpc = async (method, params) => {
@@ -95,10 +105,27 @@ function driver(socket, captures, failure, complete) {
       else reply?.resolve(message.result);
     } else if (message.method === "llm.request") {
       const { id, body } = message.params;
+      const step = requests[captures.length];
       captures.push(body);
       void (async () => {
-        await rpc("llm.chunk", { id, items: [{ type: "textDelta", text: "OK" }] });
-        await rpc("llm.finish", { id, reason: "stop" });
+        assert.ok(step, "Unexpected provider request");
+        const tool = "bulk" in step;
+        const items = tool
+          ? [
+              {
+                type: "toolCall",
+                index: 0,
+                id: `call_history_${captures.length}`,
+                name: TOOL,
+                input: { bulk: step.bulk },
+              },
+            ]
+          : [{ type: "textDelta", text: "OK" }];
+        if (tool) {
+          assert.ok(body.tools.some(({ function: definition }) => definition.name === TOOL));
+        }
+        await rpc("llm.chunk", { id, items });
+        await rpc("llm.finish", { id, reason: tool ? "tool-calls" : "stop" });
         if (captures.length === requests.length) complete.resolve();
       })().catch(failure.reject);
     }
@@ -111,7 +138,10 @@ const readJsonl = (file) =>
     ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse)
     : [];
 
-async function run(mode) {
+async function run(mode, plugin = repo) {
+  const scripted = mode === "active" || mode === "hung";
+  const sessions = scripted ? [toolSession] : noMemorySessions;
+  const requests = scripted ? toolRequests : noMemoryRequests;
   const dir = path.join(evidence, mode);
   const configDir = path.join(dir, "config");
   const drive = path.join(dir, "drive");
@@ -120,7 +150,17 @@ async function run(mode) {
   const password = randomBytes(24).toString("base64url");
   mkdirSync(configDir, { recursive: true });
   mkdirSync(drive);
-  writeFileSync(path.join(configDir, "opencode.json"), JSON.stringify(config));
+  writeFileSync(
+    path.join(configDir, "opencode.json"),
+    JSON.stringify({
+      ...config,
+      plugins: [
+        scripted ? path.join(import.meta.dirname, "scripted") : plugin,
+        path.join(import.meta.dirname, "capture"),
+      ],
+      ...(scripted && { permissions: [{ action: TOOL, resource: "*", effect: "allow" }] }),
+    }),
+  );
   writeFileSync(
     path.join(drive, "phase2.json"),
     JSON.stringify({ endpoints: { ui: "ws://127.0.0.1:0", backend: "ws://127.0.0.1:0" } }),
@@ -151,6 +191,7 @@ async function run(mode) {
       OPENCODE_OM_DISABLE: mode === "disabled" ? "1" : "0",
       OPENCODE_OM_TRACE: traceFile,
       OPENCODE_OM_SMOKE_CAPTURE: wireFile,
+      OPENCODE_OM_SMOKE_LANE: mode,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -193,7 +234,7 @@ async function run(mode) {
       "drive connection",
       5_000,
     );
-    const rpc = driver(socket, bodies, failure, complete);
+    const rpc = driver(socket, bodies, requests, failure, complete);
     await rpc("simulation.handshake", {
       client: { name: "om-phase2-smoke", version: "1" },
       expectedRole: "backend",
@@ -219,7 +260,6 @@ async function run(mode) {
       );
       return response.status === 204 ? undefined : (await response.json()).data;
     };
-    await api("GET", "/api/plugin");
     for (const { id, parentID, agent, prompt } of sessions) {
       const created = await api("POST", "/api/session", {
         id,
@@ -239,8 +279,20 @@ async function run(mode) {
       ]);
       assert.equal((await api("GET", `/api/session/${id}`)).outcome, "succeeded");
     }
-    await bounded(Promise.race([complete.promise, failure.promise, aborted]), "parent wake");
+    await bounded(Promise.race([complete.promise, failure.promise, aborted]), "provider script");
     await api("POST", `/api/experimental/session/${sessions[0].id}/wait`);
+    assert.equal((await api("GET", `/api/session/${sessions[0].id}`)).outcome, "succeeded");
+    const plugins = await api(
+      "GET",
+      `/api/plugin?location[directory]=${encodeURIComponent(project)}`,
+    );
+    writeFileSync(path.join(dir, "plugins.json"), JSON.stringify(plugins, null, 2));
+    for (const id of [
+      scripted ? "om.phase2-smoke.scripted" : "solvedbydev.observational-memory",
+      "om.phase2-smoke.capture",
+    ]) {
+      assert.equal(plugins.find((plugin) => plugin.id === id)?.state.status, "active", id);
+    }
   } finally {
     socket?.close();
     child.kill("SIGTERM");
@@ -267,8 +319,10 @@ async function run(mode) {
       JSON.stringify(JSON.parse(body)) === JSON.stringify(bodies[i]),
       `wire/backend mismatch at call ${i + 1}`,
     );
-    assert.ok(bodies[i].messages.at(-1).content.includes(requests[i].prompt));
-    assert.ok(!body.includes("<observational-memory>"));
+    if (!scripted) {
+      assert.ok(bodies[i].messages.at(-1).content.includes(requests[i].prompt));
+      assert.ok(!body.includes("<observational-memory>"));
+    }
   }
   assert.doesNotMatch(output, /\[opencode-om\]/);
   if (mode === "enabled") {
@@ -277,25 +331,135 @@ async function run(mode) {
       { sessionID: sessions[1].id, lane: "child" },
       { sessionID: sessions[0].id, lane: "primary" },
     ]);
-  } else assert.deepEqual(traces, []);
+  } else if (!scripted) assert.deepEqual(traces, []);
   writeFileSync(path.join(dir, "provider.json"), JSON.stringify(bodies, null, 2));
-  return wire.map(({ body }) => body);
+  return { wire: wire.map(({ body }) => body), bodies, traces };
 }
 
-const enabled = await run("enabled");
-const disabled = await run("disabled");
+const parent = execFileSync("git", ["rev-parse", "origin/main"], {
+  cwd: repo,
+  encoding: "utf8",
+}).trim();
+const parentPlugin = path.join(evidence, "parent-plugin");
+mkdirSync(parentPlugin);
+execFileSync("tar", ["-xf", "-", "-C", parentPlugin], {
+  input: execFileSync("git", ["archive", parent, "package.json", "src/server.ts"], { cwd: repo }),
+});
+
+const enabled = (await run("enabled")).wire;
+const disabled = (await run("disabled")).wire;
+const baseline = (await run("parent", parentPlugin)).wire;
 for (const [i, body] of enabled.entries()) {
-  assert.ok(body === disabled[i], `Provider wire bytes differ at call ${i + 1}; see ${evidence}`);
+  assert.ok(
+    body === disabled[i],
+    `Enabled/disabled wire differs at call ${i + 1}; see ${evidence}`,
+  );
+  assert.ok(body === baseline[i], `Head/parent wire differs at call ${i + 1}; see ${evidence}`);
 }
+
+const active = await run("active");
+const hung = await run("hung");
+for (const lane of [active, hung]) {
+  assert.equal(lane.traces.length, toolRequests.length);
+  for (const body of lane.bodies) {
+    assert.ok(body.messages.some(({ role, content }) => role === "user" && content === PROMPT));
+  }
+}
+
+const firstActivation = active.traces.findIndex(({ activationCount }) => activationCount > 0);
+assert.ok(firstActivation > 0, "The active lane must buffer and then activate");
+assert.ok(!active.wire[firstActivation - 1].includes("<observational-memory>"));
+assert.ok(active.traces[firstActivation].observerCalls.every((mode) => mode === "buffer"));
+assert.ok(active.traces[firstActivation].observerCalls.length > 0);
+let extensions = 0;
+let omittedCalls = 0;
+let previousMessages;
+for (let i = firstActivation; i < active.traces.length; i++) {
+  const trace = active.traces[i];
+  assert.equal(trace.memory.role, "user");
+  assert.ok(!Object.hasOwn(trace.memory, "id"));
+  assert.ok(Array.isArray(trace.memory.content));
+  assert.ok(trace.memory.content.some(({ text }) => text.includes(OBSERVATIONS)));
+  const { messages } = active.bodies[i];
+  const memory = messages.find(
+    ({ role, content }) =>
+      role === "user" && JSON.stringify(content).includes("<observational-memory>"),
+  );
+  assert.ok(memory && !Object.hasOwn(memory, "id"));
+  assert.equal(memory.content, trace.memory.content.map(({ text }) => text).join(""));
+  assert.ok(trace.requestId && trace.projectedIds.includes(trace.requestId));
+  const omitted = new Set(trace.observedIds.filter((id) => id !== trace.requestId));
+  assert.ok(omitted.size > 0);
+  assert.deepEqual(
+    trace.projectedIds,
+    trace.rawIds.filter((id) => !omitted.has(id)),
+  );
+  const removed = trace.ownedCalls.flatMap(([id, calls]) => (omitted.has(id) ? calls : []));
+  assert.ok(removed.length > 0);
+  for (const call of removed) {
+    assert.ok(hung.wire[i].includes(call), `Missing unomitted control for ${call}`);
+    assert.ok(!active.wire[i].includes(call), `Observed tool call ${call} leaked to provider`);
+  }
+  omittedCalls = Math.max(omittedCalls, removed.length);
+
+  const serialized = JSON.stringify(messages);
+  assert.ok(active.wire[i].includes(`"messages":${serialized}`));
+  if (previousMessages && trace.activationCount === active.traces[i - 1].activationCount) {
+    assert.ok(
+      serialized.startsWith(`${previousMessages.slice(0, -1)},`),
+      `Wire prefix changed at call ${i + 1}`,
+    );
+    extensions++;
+  }
+  previousMessages = serialized;
+}
+assert.ok(extensions >= SHORT_RESULTS, "Expected consecutive append-only provider requests");
+
+const hungTimes = hung.traces.map(({ hookMs }) => hookMs);
+assert.ok(
+  hungTimes.every((ms) => ms >= 0 && ms < 50),
+  `Hung hook timings: ${hungTimes}`,
+);
+assert.deepEqual(hung.traces.at(-1).observerCalls, ["buffer"]);
+assert.ok(hung.traces.every(({ activationCount }) => activationCount === 0));
+assert.ok(hung.wire.every((body) => !body.includes("<observational-memory>")));
+const encoder = getEncoding("o200k_base");
+const hungWireTokens = Math.max(
+  ...hung.bodies.map(
+    ({ messages }) =>
+      encoder.encode(JSON.stringify(messages.filter(({ role }) => role !== "system"))).length,
+  ),
+);
+assert.ok(
+  hungWireTokens >= THRESHOLDS.messageTokens && hungWireTokens < THRESHOLDS.observationBlockAfter,
+);
+
 const result = {
   version,
   head: execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim(),
+  parent,
   requests: enabled.map((body, i) => ({
-    sessionID: requests[i].id,
+    sessionID: noMemoryRequests[i].id,
     bytes: Buffer.byteLength(body),
     sha256: createHash("sha256").update(body).digest("hex"),
     identicalWithDisabled: true,
+    identicalWithParent: true,
   })),
+  active: {
+    outcome: "succeeded",
+    providerCalls: active.wire.length,
+    firstActivationCall: firstActivation + 1,
+    omittedCalls,
+    extensions,
+    contextMemoryContent: "array",
+    wireMemoryContent: "OpenAI Chat joins text parts into a string",
+  },
+  hung: {
+    outcome: "succeeded",
+    providerCalls: hung.wire.length,
+    maxWireTokensExcludingSystem: hungWireTokens,
+    hookMs: hungTimes,
+  },
 };
 writeFileSync(path.join(evidence, "results.json"), `${JSON.stringify(result, null, 2)}\n`);
 console.log(JSON.stringify(result, null, 2));
