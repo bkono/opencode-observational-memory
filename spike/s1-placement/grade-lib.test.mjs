@@ -77,6 +77,11 @@ describe("readsSource", () => {
       ),
     ).toBe(false);
   });
+  it("does not count a source-file target that the include filter excludes (verifier repro, c9a10f9)", () => {
+    expect(readsSource(shell("grep --include=AUDIT.md m02 src/modules/m02.mjs"), "m02")).toBe(
+      false,
+    );
+  });
   it("counts searches whose include filter admits the module file", () => {
     expect(
       readsSource(
