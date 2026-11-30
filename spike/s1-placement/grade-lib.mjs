@@ -34,10 +34,11 @@ const unquote = (w) => w.replace(/^['"]|['"]$/g, "");
  * covers a source root (and not only test files) with a pattern that names the module.
  */
 function searchReads({ pattern, targets, include }, id) {
-  if (targets.some((t) => namesSource(t, id)) || (include && namesSource(include, id))) return true;
-  // An include filter must admit the module's file name (`m02.mjs`), e.g. `*.mjs`; `AUDIT.md` and
-  // `*.test.mjs` do not.
+  // An include filter must admit the module's file name (`m02.mjs`), e.g. `*.mjs` or `*m02*`;
+  // `AUDIT.md`, `*.test.mjs` and `*m02*.test.mjs` do not. Checked first: naming the module is not
+  // enough when the filter excludes its file.
   if (include && !globAdmits(include, `${id}.mjs`)) return false;
+  if (targets.some((t) => namesSource(t, id)) || (include && namesSource(include, id))) return true;
   return targets.some((t) => SOURCE_ROOT.test(t)) && mentions(pattern, id);
 }
 

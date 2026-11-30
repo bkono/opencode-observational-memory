@@ -70,6 +70,12 @@ describe("readsSource", () => {
       ),
     ).toBe(false);
     expect(readsSource(shell("rg --glob='*.test.mjs' m02 ."), "m02")).toBe(false);
+    expect(
+      readsSource(
+        { name: "grep", input: { pattern: "M02_", path: ".", include: "*m02*.test.mjs" } },
+        "m02",
+      ),
+    ).toBe(false);
   });
   it("counts searches whose include filter admits the module file", () => {
     expect(
@@ -78,7 +84,9 @@ describe("readsSource", () => {
         "m02",
       ),
     ).toBe(true);
-    expect(readsSource(shell("grep -rn --include='*.{mjs,ts}' M02_ src/"), "m02")).toBe(true);
+    // grep --include does not expand braces, so the grep case uses a plain glob; rg globs do.
+    expect(readsSource(shell("grep -rn --include='*.mjs' M02_ src/"), "m02")).toBe(true);
+    expect(readsSource(shell("rg --glob='*.{mjs,ts}' M02_ src/"), "m02")).toBe(true);
   });
   it("counts a structured grep over the sources whose pattern names the module", () => {
     expect(
