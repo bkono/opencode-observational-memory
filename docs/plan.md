@@ -15,7 +15,9 @@ Phase 0 is done (2026-11-30): repo reset (D1), scaffold (D2), lock L2, `sqlite_f
 Next: phase 1 (engine core, §8).
 
 Open items for Bryan:
-- **Lock L3**: the compaction-turn exceptions to B33 and B55 (`docs/lock.md`, plan §6.7). This gates the compaction path, phase 5.
+- **Lock L3**, two separate decisions (`docs/lock.md`, plan §6.7). They gate the compaction path, phase 5.
+  - L3a: accept a native-compaction-turn exception to B33. No released API avoids it.
+  - L3b: either accept a precompute-reuse exception to B55, or require `compaction.background: false`. The second is recommended.
 - **Proposed lock rows** B24, B61, B62 and B64 (`docs/lock.md`).
 - **A license** for this public repo. It has none yet; the vendored Mastra code is Apache-2.0 and its headers must be kept.
 
@@ -227,7 +229,7 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 ### 6.5 Tokens and calibration
 
 - Local counts: o200k (`js-tiktoken`), images flat, cached per message identity.
-- **Threshold equation (one).** OM compares `pendingLocal × slope` against the provider-token thresholds (B1 to B4), where `slope` is the marginal provider cost of one local token. OM estimates `slope` online, per model, as the median of `Δprovider / Δlocal` over consecutive append-only steps of a session whose local growth is at least 1,000 tokens. Differencing cancels the harness overhead (tool schemas, Claude Code's own prompt), so no intercept is fitted. Provider usage comes from each step's `input + cache.read + cache.write` (F8). Until a model has enough steps, `slope` starts from a prior: the F30 step medians (0.907 for `openai/gpt-6.1-sol`, 1.263 for `claude-agent/opus`), else 1.0. This replaces Pi's static 1.40 Opus ratio, which folds the intercept in and is off by 10% to 16% on these fixtures.
+- **Threshold equation (one).** OM compares `pendingLocal × slope` against the provider-token thresholds (B1 to B4), where `slope` is the marginal provider cost of one local token. OM estimates `slope` online, per model, as the median of `Δprovider / Δlocal` over consecutive append-only steps of a session whose local growth is at least 1,000 tokens. Differencing cancels the harness overhead (tool schemas, Claude Code's own prompt), so no intercept is fitted. Provider usage comes from each step's `input + cache.read + cache.write` (F8). Until a model has enough steps, `slope` starts from a prior: the F30 step medians (0.907 for `openai/gpt-6.1-sol`, 1.263 for `claude-agent/opus`), else 1.0. This replaces Pi's static 1.40 Opus ratio. Any single measured/local ratio folds the harness overhead in, so it drifts with prompt size: across these fixtures measured/local had a coefficient of variation of 0.098 (openai) and 0.156 (Claude). The step slopes' p10 to p90 spread was 0.2% and 5%.
 - Cache TTL: `model.cache.ttl` when configured, else the Mastra table; last activity = latest assistant message time or the latest warming request OM shaped (F23).
 
 ### 6.6 Recall (D4)
@@ -239,15 +241,24 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 
 ### 6.7 Compaction (D5)
 
-Preparation and publication are separate, because the hook can run early (background precompute) and a compaction can be cancelled (S2, F33).
+Preparation and publication are separate. The hook can run early (background precompute), OpenCode keeps a prepared result across intervening steps and reuses it later (`session/compaction.ts:357-405`), and a compaction can be cancelled (S2, F33).
 
 **Prepare, in the `compaction` hook, for every trigger:**
 
-1. Bring memory up to date as of the hook: bounded wait on in-flight buffering, then blocking-observe the remaining read units (batched). The resulting chunks are stored as buffered chunks; no activation record is written here.
-2. Write a pending-compaction record: the chunks to activate, `keepID` = the first unit not covered by them (the protected request at minimum), and the hook's anchor.
-3. Return `result.summary` = a short pointer to observational memory (unique per generation and activation count) and `result.metadata.keepID`. No summarizer call (F9).
+1. Bring memory up to date as of the hook: bounded wait on in-flight buffering, then blocking-observe the remaining read units (batched).
+2. Store the resulting chunks as **prepared** chunks, tagged with a new preparation id. They are not buffered chunks: B15 never activates them, and they don't count toward the pending or buffered totals.
+3. Write a preparation record: preparation id, chunk ids, `keepID` (the first unit not covered by those chunks; the protected request at minimum), anchor.
+4. Return `result.summary` (a short pointer to observational memory), `result.metadata.keepID` and `result.metadata.omPreparation` = the preparation id. No summarizer call (F9).
 
-**Publish, when the compaction is observed complete:** a completed checkpoint row appears in a later `context` hook (or the owner's `session.compaction.ended` event). Only then is the pending record turned into an activation record. A cancelled compaction never completes, so its pending record expires on the next request and nothing is committed (B56).
+**Publish only on a matching completed checkpoint.** When a later `context` hook (or the owner's `session.compaction.ended` event) shows a completed checkpoint whose metadata carries `omPreparation`, OM turns exactly that preparation's chunks into an activation record. The checkpoint's `keepID` and the record agree because both came from the same preparation.
+
+**Never infer cancellation from timing.** An intervening ordinary request does not expire a preparation, because OpenCode may still reuse its result. A preparation is discarded only when:
+
+- a later completed checkpoint carries a different preparation id (or none);
+- the history it covers is reverted;
+- or it is superseded by a newer preparation for the same session.
+
+Until then its chunks stay out of activation. A cancelled compaction therefore commits nothing (B56). Gated on two phase-5 tests: prepare, then an ordinary request, then reuse (publishes exactly once); and prepare, then cancel (publishes nothing).
 
 Fires in practice on a provider switch with no same-provider anchor (F8), on overflow, on manual `/compact`, and in background precompute near the ceiling. After it, the kept tail is text in the checkpoint (F10); OM treats the checkpoint message as an id-bearing unit.
 
@@ -255,7 +266,7 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 - The kept tail, including the request that triggered an automatic compaction, becomes text inside the checkpoint. **B33 (the latest request stays raw) cannot hold across a compaction.**
 - Background precompute runs the hook on an earlier prefix and reuses its result at commit without calling the hook again. Units between that prefix and the commit become checkpoint text unobserved. **B55 (memory up to date before compaction) holds only as of the hook.**
-- These are lock exceptions, not design choices OM can make silently. They are proposed to Bryan as lock revision L3 (`docs/lock.md`). Until he decides, B33 and B55 stand, and the compaction path is built behind that decision.
+- These are lock exceptions, not design choices OM can make silently. They are proposed to Bryan as two separate decisions in lock revision L3 (`docs/lock.md`). Until he decides, B33 and B55 stand, and the compaction path is built behind those decisions.
 - Compaction moves pending instruction updates into the standalone instruction part. This is a prefix change OM does not cause and does not need to handle.
 
 ### 6.8 Fork and revert
@@ -272,7 +283,7 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 - Chain: plugin option `model` first (D6), then the default chain, filtered by availability (`ctx.model.list`).
 - Prompt: system text plus transcript folded into one `prompt` string (F13). Quality gate in phase 7 (h).
 - Same-model retries 1 s and 4 s on transient errors, then the next candidate, then per-kind backoff. 120 s timeout through the call's abort signal. `ModelNotFoundError` from `generate.text` counts as transient (F29): retry before failing over, never mark the model gone.
-- Observer prompt placement measured in S5: folded `generate.text` matched or beat a true system prompt (Effect path) for terra, luna and `claude-agent/haiku`; the system path collapsed to generic summaries in some runs. D7 stands.
+- Observer prompt placement measured in S5 (openai observers only): folded `generate.text` matched or beat the Effect system path on mean facts (terra 16.25 against 15.67, luna 14.42 against 12.83 of 17). Both placements have low outliers. The system path needs an Effect plugin plus a hook that undoes OpenCode's system rewrite. The `claude-agent/haiku` system arm was not validly measured (the prompt likely never reached Haiku), so Haiku has folded-only evidence. D7 stands.
 - No available model: stop new observer work, keep injecting existing memory, show the reason in status.
 
 ## 7. Spikes (phase 0)

@@ -145,10 +145,13 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 - **L1** (2026-11-30): initial lock. Open P rows: B24, B61, B62, B64.
 - **L2** (2026-11-30): B30 placement decided by D9 (Bryan required a behavioral measurement; the A/B in plan §7.2 chose message placement).
-- **L3, proposed, awaiting Bryan.** OpenCode's native compaction (S2, F33) makes two kept rows impossible to hold on a compaction turn:
-  - **B33** (the newest request stays raw): on a compaction, the kept tail, including the triggering request, is rendered as checkpoint text.
-  - **B55** (memory up to date before compaction): background precompute runs the hook on an earlier prefix and reuses the result at commit, so units after that prefix enter the checkpoint unobserved.
+- **L3, proposed, awaiting Bryan: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
+  - **L3a, B33 (the newest request stays raw).** On every compaction trigger that S2 tested (manual `/compact` with auto and background both off, automatic, and background reuse), the kept tail, including the triggering request, is rendered as text inside the checkpoint. No compaction setting avoids it; only never compacting would, and OpenCode compacts on its own on overflow and provider switches.
+    - Proposed: keep B33, adding "except on a turn where native compaction runs".
+    - Alternative: none available through released APIs.
+  - **L3b, B55 (memory is up to date before compaction).** Only background precompute breaks it: the hook runs on an earlier prefix and its result is reused at commit, so later units enter the checkpoint unobserved. With `compaction.background: false`, automatic compaction runs the hook at commit time (S2's automatic case ran that way) and B55 holds. Because OM supplies the result, there is no summarizer to wait on, so the cost is only OM's own blocking observation on that turn.
+    - Option 1: keep B55, with "except when OpenCode reuses a background precompute".
+    - Option 2: keep B55 unchanged, and require `compaction.background: false` in the install docs (a plugin cannot set it).
+    - Recommendation: option 2, because it keeps the row whole at a small, rare cost.
 
-  Proposed: keep both rows, with the exception "except across a native compaction turn (provider switch without an anchor, overflow, manual `/compact`, precompute reuse)". OM does what it can within that: preparation and publication are separate, and a cancelled compaction commits nothing (B56, plan §6.7).
-
-  The alternative is `compaction.auto: false`, which avoids the exception but disables overflow recovery (D5 rejected it). Until Bryan decides, B33 and B55 stand unchanged and the compaction path waits on his decision.
+  `compaction.auto: false` is not offered. It does not help B33 (manual compaction still flattens the tail) and it disables overflow recovery (D5). Until Bryan decides, B33 and B55 stand unchanged and the compaction path waits on these decisions.

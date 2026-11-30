@@ -80,4 +80,4 @@ Evidence: `s1-d9/run1/calibration.json` (all 540 trials). Interpretation:
 - The pooled fits are fixture evidence, not a universal law. On Claude the local sizes form two bands (9,071 to 9,212 and 26,404 to 27,362), so that fit is set by two clusters. Per-arm fits trade slope against intercept (off-only Claude slope 0.812).
 - The step-to-step slope is tight and does not depend on the intercept.
 - **One equation for OM:** estimate the marginal slope online as the median Δprovider / Δlocal over append-only consecutive steps, and scale the message thresholds by it.
-- The values above are priors for these two models until production steps confirm them. A one-parameter measured/local ratio (Pi's static 1.40) folds the intercept in and is off by 10% to 16% here.
+- The values above are priors for these two models until production steps confirm them. Any single measured/local ratio, Pi's static 1.40 included, folds the harness overhead in and drifts with prompt size: measured/local had a coefficient of variation of 0.098 (openai) and 0.156 (Claude) across these fixtures. That is dispersion, not a measured prediction error of 1.40.

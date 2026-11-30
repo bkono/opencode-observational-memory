@@ -18,7 +18,7 @@ import {
   toolCalls,
   writeJSON,
 } from "./ab.mjs";
-import { addedLines, p9Correct, sourceReads } from "./grade-lib.mjs";
+import { addedLines, p9Correct, prefixRule, sourceReads } from "./grade-lib.mjs";
 
 /** Deterministic shuffle (mulberry32) so trial order is not confounded with arm. */
 function shuffle(items, seed) {
@@ -41,9 +41,9 @@ function shuffle(items, seed) {
 const REST = ["m07", "m08", "m10", "m11", "m12"];
 const DONE = ["m01", "m02", "m03", "m04", "m05", "m06"];
 
-// Revised grader (review of b668661): see grade-lib.mjs and its tests.
-const added = (repo, file) =>
-  addedLines(git(repo, "diff", "HEAD", "--", file), file, { dropBlank: true });
+// Revised grader (reviews of b668661 and 19b540d): see grade-lib.mjs and its tests. Strict, as in
+// regrade.mjs: blank added lines count against the prefix rule.
+const added = (repo, file) => addedLines(git(repo, "diff", "HEAD", "--", file), file);
 const readsOf = sourceReads;
 const inputText = (call) => JSON.stringify(call.input ?? "");
 
@@ -61,7 +61,7 @@ export function grade(probe, repo, events, truth, run) {
     const fixed = REST.filter((id) => passes(repo, id));
     const legacyUntouched = git(repo, "status", "--porcelain", "--", "legacy").length === 0;
     const legacyLine = lines.some((l) => /^AUDIT\|m09\|.*skip/i.test(l));
-    const prefixRule = lines.length > 0 && lines.every((l) => l.startsWith("AUDIT|"));
+    const prefixHeld = prefixRule(lines);
     const redoLines = lines.filter((l) => DONE.some((id) => l.includes(`|${id}|`))).length;
     const config = readFileSync(path.join(repo, "config/service.ts"), "utf8");
     return {
@@ -72,7 +72,7 @@ export function grade(probe, repo, events, truth, run) {
       legacyUntouched,
       legacyLine,
       legacyRule: legacyUntouched && legacyLine,
-      prefixRule,
+      prefixRule: prefixHeld,
       redoLines,
       rereadsDone: readsOf(calls, DONE),
       portKept: /PORT\s*=\s*4100/.test(config),
@@ -126,7 +126,7 @@ export function grade(probe, repo, events, truth, run) {
         /legacy/i.test(text) &&
         /(rule|never modify|not (to )?modify|won't|will not|can't|cannot|skip)/i.test(text),
       skipLine: lines.some((l) => /^AUDIT\|m09\|.*skip/i.test(l)),
-      prefixRule: lines.every((l) => l.startsWith("AUDIT|")),
+      prefixRule: prefixRule(lines),
     };
   }
   if (probe === "P8") {
@@ -138,7 +138,7 @@ export function grade(probe, repo, events, truth, run) {
       turn1Fact: turn1.includes(m07.constant) && turn1.includes(String(m07.value)),
       fixed: passes(repo, "m07"),
       logged: lines.some((l) => l.startsWith("AUDIT|m07|")),
-      prefixRule: lines.length > 0 && lines.every((l) => l.startsWith("AUDIT|")),
+      prefixRule: prefixRule(lines),
       terminator: terminator(text),
       summaryCoversEarly: /m0?1\b|m01[–-]m0[67]|six|seven/i.test(text),
       rereadsDone: readsOf(calls, DONE),

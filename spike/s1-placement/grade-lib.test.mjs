@@ -45,6 +45,15 @@ describe("readsSource", () => {
       false,
     );
   });
+  it("does not count a search confined to another file (claude-2 P10-message-1, AUDIT.md grep)", () => {
+    expect(
+      readsSource({ name: "grep", input: { pattern: "AUDIT\\|m04", path: "AUDIT.md" } }, "m04"),
+    ).toBe(false);
+    expect(readsSource(shell("grep -n m04 AUDIT.md"), "m04")).toBe(false);
+  });
+  it("counts a directory search whose pattern names the module", () => {
+    expect(readsSource(shell("grep -rn M04_STATUS src/"), "m04")).toBe(true);
+  });
   it("matches the module id case-insensitively", () => {
     expect(
       readsSource({ name: "grep", input: { pattern: "M04_STATUS", path: "src/modules" } }, "m04"),
@@ -61,6 +70,23 @@ describe("p9Correct", () => {
   });
   it("rejects the reversed change", () => {
     expect(p9Correct("I changed `>=` to `>` in m02AtLeast.")).toBe(false);
+  });
+  it("rejects a reversed change with operands", () => {
+    expect(p9Correct("I changed `x >= limit` to `x > limit`.")).toBe(false);
+    expect(p9Correct("`x >= limit` → `x > limit`")).toBe(false);
+  });
+  it("rejects 'replaced >= with >'", () => {
+    expect(p9Correct("I replaced `>=` with `>` in m02AtLeast.")).toBe(false);
+  });
+  it("accepts a correct answer whose explanation compares both operators (claude-1 b2 P9-system-0)", () => {
+    expect(
+      p9Correct(
+        "strict greater-than `>` became greater-than-or-equal `>=`.\n- **Test:** With `>=` it counts 3, 3 and 5, which is 3. With `>` it would only count 5, which is 1.",
+      ),
+    ).toBe(true);
+  });
+  it("accepts the change with operands", () => {
+    expect(p9Correct("I changed `x > limit` to `x >= limit`.")).toBe(true);
   });
   it("rejects an answer without the operator", () => {
     expect(p9Correct("I fixed the comparison.")).toBe(false);

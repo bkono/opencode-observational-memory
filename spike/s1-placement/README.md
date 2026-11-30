@@ -66,7 +66,7 @@ A review of `b668661` found that the first grader missed real source reads:
 
 Its P9 check also accepted a reversed answer, and it dropped blank added lines before applying the prefix rule.
 
-`grade-lib.mjs` replaces it. It classifies each shell segment separately, reports source verification apart from any tool use, and is pinned by `grade-lib.test.mjs`. `regrade.mjs` regraded all 540 saved trials from their stored tool calls, final text and diffs, with no new model calls. Eleven grades changed, all on Claude. Claude re-reads the source in every arm on P9 and P10; the earlier "8/12 against 12/12" on P10 was a grader error. No openai grade changed.
+`grade-lib.mjs` replaces it. It classifies each shell segment separately, tells the file a search reads apart from what it searches for, and reports source verification apart from any tool use. A second review found three more gaps, now fixed: the live grader dropped blank lines before the prefix check, a reversed answer with operands passed, and a grep confined to `AUDIT.md` counted as a source read. `grade-lib.test.mjs` pins the helpers. `trials.test.mjs` runs the live `grade()` against a real git repo. `regrade.mjs` regraded all 540 saved trials from their stored tool calls, final text and diffs, with no new model calls. Eleven grades changed, all on Claude. Claude re-reads the source in every arm on P9 and P10; the earlier "8/12 against 12/12" on P10 was a grader error. No openai grade changed.
 
 ### Behavior
 

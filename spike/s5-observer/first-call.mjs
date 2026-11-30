@@ -35,13 +35,17 @@ const call = async (label, model) => {
 };
 try {
   // Wait only for the catalog listing, as a client would.
-  for (let i = 0; i < 120; i++) {
+  let listedModels = [];
+  for (let i = 0; i < 120 && listedModels.length < MODELS.length; i++) {
     const listed = await api(server.url, "GET", "/api/model?types=chat").catch(() => undefined);
     const have = new Set((listed?.data ?? []).map((m) => `${m.providerID}/${m.id}`));
-    if (MODELS.every((m) => have.has(`${m.providerID}/${m.id}`))) break;
-    await new Promise((r) => setTimeout(r, 500));
+    listedModels = MODELS.map((m) => `${m.providerID}/${m.id}`).filter((m) => have.has(m));
+    if (listedModels.length < MODELS.length) await new Promise((r) => setTimeout(r, 500));
   }
-  log.push({ label: "catalog-ready", at: Date.now() });
+  // The precondition is the point of the repro: refuse to record a run where it did not hold.
+  if (listedModels.length < MODELS.length)
+    throw new Error(`catalog never listed every model: ${listedModels}`);
+  log.push({ label: "catalog-ready", at: Date.now(), listed: listedModels });
   await Promise.all(MODELS.map((m) => call("first", m)));
   await Promise.all(MODELS.map((m) => call("second", m)));
 } finally {
