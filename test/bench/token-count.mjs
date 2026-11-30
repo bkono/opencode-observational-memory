@@ -35,12 +35,14 @@ const markers = new Map();
 const timestamp = new Intl.DateTimeFormat("en-US", { timeZone: "UTC" });
 const samples = [];
 for (const label of ["cold", "retry"]) {
+  const cpuStart = process.cpuUsage();
   const started = performance.now();
   const { units } = indexTranscript(tape, facts, timestamp, markers);
   const ms = performance.now() - started;
+  const cpu = process.cpuUsage(cpuStart);
   const tokens = units.reduce((total, unit) => total + unit.tokens, 0);
   assert.ok(tokens >= 59_800 && tokens <= 60_200, `unexpected fixture size ${tokens}`);
   assert.equal(units.length, 12);
-  samples.push({ label, ms, tokens });
+  samples.push({ label, ms, cpuMs: (cpu.user + cpu.system) / 1_000, tokens });
 }
 console.log(JSON.stringify(samples));

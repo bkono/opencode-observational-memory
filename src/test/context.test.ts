@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { expect, test, vi } from "vitest";
 import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
@@ -37,14 +38,19 @@ test("a hung observer leaves every call below 50 ms over 54k tool tokens", async
     },
   });
   try {
+    const timings: number[] = [];
+    const send = async () => {
+      const event = requestEvent(f.raw);
+      const started = performance.now();
+      await f.context(event);
+      timings.push(performance.now() - started);
+      expect(event.messages).toEqual(f.raw);
+    };
     f.user();
-    await f.send();
-    const timings = [];
+    await send();
     for (let i = 0; i < 9; i++) {
       f.tool(6_000);
-      const started = performance.now();
-      expect((await f.send()).messages).toEqual(f.raw);
-      timings.push(performance.now() - started);
+      await send();
       await flushWork();
     }
     expect(Math.max(...timings)).toBeLessThan(50);
@@ -426,6 +432,13 @@ test("JSON replay of the private journal preserves the human and goal omissions"
   expect(omittedUnitIds(snapshot.engine)).toEqual(new Set([old]));
   expect(omittedUnitIds(replayed.engine)).toEqual(new Set([old]));
   expect(replayed.engine.exemptUnitIds).toEqual(new Set([ask, goal]));
+});
+
+test("the package does not export a phase-2 journal API", () => {
+  const { resolve } = createRequire(import.meta.url);
+  expect(() => resolve("@solvedbydev/opencode-observational-memory/store")).toThrow(
+    expect.objectContaining({ code: "ERR_PACKAGE_PATH_NOT_EXPORTED" }),
+  );
 });
 
 test("a buffered reflection changes no request bytes and writes no record until publication", async () => {
