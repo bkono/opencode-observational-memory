@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { setImmediate } from "node:timers/promises";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { expect, test, vi } from "vitest";
 import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
@@ -31,6 +32,11 @@ function hookCpuMs(start: ReturnType<typeof process.threadCpuUsage>) {
   return (user + system) / 1_000;
 }
 
+async function expectNoWait(context: Promise<void>) {
+  const settled = await Promise.race([context.then(() => true), setImmediate(false)]);
+  expect(settled, "context must settle before setImmediate").toBe(true);
+}
+
 test("a hung observer leaves every call below 50 ms over 54k tool tokens", async () => {
   const signals: AbortSignal[] = [];
   const f = fixture({
@@ -42,12 +48,13 @@ test("a hung observer leaves every call below 50 ms over 54k tool tokens", async
       },
     },
   });
+  vi.useFakeTimers({ toFake: ["setTimeout", "setInterval"] });
   try {
     const timings: number[] = [];
     const send = async () => {
       const event = requestEvent(f.raw);
       const started = process.threadCpuUsage();
-      await f.context(event);
+      await expectNoWait(f.context(event));
       timings.push(hookCpuMs(started));
       expect(event.messages).toEqual(f.raw);
     };
@@ -63,6 +70,7 @@ test("a hung observer leaves every call below 50 ms over 54k tool tokens", async
     expect(f.store.records(SID)).toEqual([]);
   } finally {
     f.dispose();
+    vi.useRealTimers();
   }
   expect(signals[0]?.aborted).toBe(true);
 });
@@ -70,6 +78,7 @@ test("a hung observer leaves every call below 50 ms over 54k tool tokens", async
 test("a large activated prefix leaves cold and warm hook calls below 50 ms", async () => {
   const run = vi.fn(() => new Promise<ObservationText>(() => {}));
   const f = fixture({ observer: { available: () => true, run } });
+  vi.useFakeTimers({ toFake: ["setTimeout", "setInterval"] });
   try {
     const ask = f.user("keep this request");
     const prefix = Array.from({ length: 100 }, () => f.tool(6_000));
@@ -91,7 +100,7 @@ test("a large activated prefix leaves cold and warm hook calls below 50 ms", asy
       const event = requestEvent(f.raw);
       const wallStart = performance.now();
       const cpuStart = process.threadCpuUsage();
-      await f.context(event);
+      await expectNoWait(f.context(event));
       times.push({ lane, cpuMs: hookCpuMs(cpuStart), wallMs: performance.now() - wallStart });
       expect(hasOM(event.messages)).toBe(true);
       expect(event.messages.slice(1)).toEqual([f.raw[0], ...f.raw.slice(-2)]);
@@ -102,6 +111,7 @@ test("a large activated prefix leaves cold and warm hook calls below 50 ms", asy
     for (const { lane, cpuMs } of times) expect(cpuMs, lane).toBeLessThan(50);
   } finally {
     f.dispose();
+    vi.useRealTimers();
   }
 });
 
@@ -138,6 +148,37 @@ test("overlapping provider changes both project memory and activate once", async
   expect(hasOM(second.messages)).toBe(true);
   expect(bytes(second.messages)).toEqual(bytes(first.messages));
   expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(1);
+});
+
+test("overlapping growing requests preserve arrival order and keep the observer running", async () => {
+  const parent = Promise.withResolvers<undefined>();
+  const parentOf = vi.fn(async () => undefined).mockReturnValueOnce(parent.promise);
+  const signals: AbortSignal[] = [];
+  const f = fixture({
+    host: { parentOf },
+    observer: {
+      available: () => true,
+      run: ({ signal }) => {
+        signals.push(signal);
+        return new Promise(() => {});
+      },
+    },
+  });
+  try {
+    const completed: string[] = [];
+    f.user();
+    const first = f.send().then(() => completed.push("first"));
+    f.assistant(bulk(7_000));
+    const second = f.send().then(() => completed.push("second"));
+    await flushWork();
+    parent.resolve(undefined);
+    await Promise.all([first, second]);
+    await flushWork();
+    expect(signals.map(({ aborted }) => aborted)).toEqual([false]);
+    expect(completed).toEqual(["first", "second"]);
+  } finally {
+    f.dispose();
+  }
 });
 
 test("a detached observation can commit while the backstop turn waits for it", async () => {
@@ -596,6 +637,40 @@ test("a buffered reflection changes no request bytes and writes no record until 
     exempt: [newest],
   });
   expect(bytes(projected.messages)[0]).toContain("Consolidated history");
+});
+
+test("shrinking history after a reflection finishes prevents its publication", async () => {
+  const pending = Promise.withResolvers<ObservationText>();
+  const reflect = vi.fn(() => pending.promise);
+  const f = fixture({ reflector: { available: () => true, run: reflect } });
+  const control = fixture({ host: { rows: async () => f.rows }, store: () => f.store });
+  try {
+    const ask = f.user(bulk(6_000));
+    const removed = f.assistant();
+    const newer = f.user("continue");
+    await f.buffer("first", [ask, removed], 6_100, 20_100);
+    const first = await f.send({ model: OTHER });
+    await flushWork();
+    expect(reflect).toHaveBeenCalledTimes(1);
+    pending.resolve({ observations: "Consolidated history", observationTokens: 5_000 });
+    await flushWork();
+
+    f.raw.splice(1, 1);
+    expect(bytes((await f.send({ model: OTHER })).messages)).toEqual(bytes(first.messages));
+
+    const middle = f.assistant(bulk(6_000));
+    f.user("next");
+    await f.buffer("second", [newer, middle], 6_100, 20_100);
+    const expected = await control.send({ model: OTHER, messages: f.raw.slice() });
+    const records = f.store.records(SID);
+    expect(records.at(-1)).toMatchObject({ kind: "activation", chunkIds: ["second"] });
+    const projected = await f.send({ model: OTHER });
+    expect(f.store.records(SID)).toEqual(records);
+    expect(bytes(projected.messages)).toEqual(bytes(expected.messages));
+  } finally {
+    f.dispose();
+    control.dispose();
+  }
 });
 
 test("a projection failure does not repeat the completed run-start pass on retry", async () => {

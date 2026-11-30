@@ -258,6 +258,7 @@ export class Session {
 
   private invalidateWork(): void {
     this.epoch++;
+    this.reflected = undefined;
     this.retire("observation");
     this.retire("reflection");
   }

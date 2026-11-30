@@ -28,7 +28,7 @@ interface ContextOptions extends Omit<SessionDeps, "time" | "clock" | "fail"> {
 
 export function createContext(options: ContextOptions) {
   const clock = options.clock ?? Date.now;
-  const children = new Map<SessionID, boolean>();
+  const childLookups = new Map<SessionID, Promise<boolean>>();
   const sessions = new Map<SessionID, Session>();
   const failures = new Map<SessionID, Failure>();
   let disposed = false;
@@ -49,12 +49,19 @@ export function createContext(options: ContextOptions) {
       const { sessionID } = event;
       let stage: FailureStage = "gate";
       try {
-        let child = children.get(sessionID);
-        if (child === undefined) {
-          child = (await options.host.parentOf(sessionID)) !== undefined;
-          if (disposed) return;
-          children.set(sessionID, child);
+        let lookup = childLookups.get(sessionID);
+        if (!lookup) {
+          lookup = options.host.parentOf(sessionID).then(
+            (parent) => parent !== undefined,
+            (error: unknown) => {
+              childLookups.delete(sessionID);
+              throw error;
+            },
+          );
+          childLookups.set(sessionID, lookup);
         }
+        const child = await lookup;
+        if (disposed) return;
         if (child) {
           options.trace?.({ sessionID, lane: "child" });
           if (Object.hasOwn(event.tools, "om_recall")) delete event.tools.om_recall;
@@ -83,7 +90,7 @@ export function createContext(options: ContextOptions) {
       disposed = true;
       for (const session of sessions.values()) session.dispose();
       sessions.clear();
-      children.clear();
+      childLookups.clear();
       failures.clear();
     },
   };
