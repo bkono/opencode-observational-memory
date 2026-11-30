@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L2** (2026-11-30). A proposed **L3** awaits Bryan (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L3** (2026-11-30). A proposed **L4** awaits Bryan (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -29,7 +29,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B5 | Reflection: background from 20,000 observation tokens, activation at 40,000, blocking at 44,000. | `engine.ts:237-277` | keep | H | `units.test.ts:245` |
 | B6 | The observer sees about 1,000 tokens of prior observations, truncated so 🔴 and ✅ lines are kept. | `observer.ts:77`, `upstream/truncate.ts` | keep | H | `parity.test.ts` |
 | B7 | Tool results are capped at 5,000 tokens in the observer transcript. String argument preview 400 chars, argument JSON 2,000 chars, reasoning 2,000 chars. | `transcript.ts:29-31,167` | keep | H | `units.test.ts:90` |
-| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | change: an online per-model marginal slope (median Δprovider / Δlocal over append-only steps) replaces the static per-model divisor (Opus 5.5 ÷ 1.40); priors from S5 (plan §6.5, F30). | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
+| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | **deferred (L3):** no calibration; every model uses a factor of 1, so thresholds apply to OM's local o200k counts as is. Revisit only with real-world measurements from a working system. Pi's fixture-derived factors did not hold up in real use. | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
 
 ## Observation lifecycle
 
@@ -127,7 +127,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
 | B60 | A footer status line: pending/threshold, memory/40k, paused reason, in-flight work, last failure or fallback. | `runtime.ts:1209-1233` | change: `ctx.rpc` plus a `./tui` footer slot. Desktop later. iOS not covered (F24). | plan phase 6 | `activation-ui.test.ts` |
-| B61 | Transcript rows for activation (`✓ Activated N observations…`) and reflection (`◆ reflection generation N`). | `ui.ts:30-62` | P: change to TUI toasts on activation and reflection. OpenCode has no hidden transcript entries. | P | `activation-ui.test.ts` |
+| B61 | Transcript rows for activation (`✓ Activated N observations…`) and reflection (`◆ reflection generation N`). | `ui.ts:30-62` | drop (L3): no toasts or per-event notices; the status footer (B60) is the only visible surface. | Bryan | `activation-ui.test.ts` |
 | B62 | `/om` and `/om observations`. | `index.ts` | P: change to an RPC method the TUI plugin exposes as a command | P | n/a |
 | B63 | `PI_OM_DISABLE=1` disables OM. | `config.ts:79-81` | change: `OPENCODE_OM_DISABLE=1` | D6 | n/a |
 | B64 | `PI_OM_TRACE=path.jsonl` writes the event trace. | `runtime.ts` | P: keep as `OPENCODE_OM_TRACE`. It is a debugging aid, not a behavior knob. | P | n/a |
@@ -143,15 +143,16 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 ## Revisions
 
-- **L1** (2026-11-30): initial lock. Open P rows: B24, B61, B62, B64.
+- **L1** (2026-11-30): initial lock. Open P rows: B24, B61, B62, B64 (B61 resolved in L3).
 - **L2** (2026-11-30): B30 placement decided by D9 (Bryan required a behavioral measurement; the A/B in plan §7.2 chose message placement).
-- **L3, proposed, awaiting Bryan: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
-  - **L3a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
+- **L3** (2026-11-30, Bryan): B8 deferred (no calibration; factor 1 until real-world testing). B61 dropped (no toasts).
+- **L4, proposed: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
+  - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.
     - **Its limit, from source:** a native window only replays on the provider and model that wrote it. On any other model, history skips it and falls back to the previous compaction (`session/history.ts:47-53`). So a checkpoint written before a provider switch cannot carry the tail across it. Whether the switch can trigger a *new* checkpoint written on the new model, which would replay there, is open. Its behavior with background reuse is also unknown.
-    - **Before L3a is decided:** phase 5 spikes it (plan §7, S7).
+    - **Before L4a is decided:** phase 5 spikes it (plan §7, S7).
     - **Proposed, pending S7:** keep B33, adding "except on a turn where native compaction runs and the native window cannot carry the tail (provider switch, or wherever S7 shows it fails)".
-  - **L3b, B55 (memory is up to date before compaction).** Only background precompute breaks it: the hook runs on an earlier prefix and its result is reused at commit, so later units enter the checkpoint unobserved. With `compaction.background: false`, automatic compaction runs the hook at commit time (S2's automatic case ran that way) and B55 holds. Because OM supplies the result, there is no summarizer to wait on, so the cost is only OM's own blocking observation on that turn.
+  - **L4b, B55 (memory is up to date before compaction).** Only background precompute breaks it: the hook runs on an earlier prefix and its result is reused at commit, so later units enter the checkpoint unobserved. With `compaction.background: false`, automatic compaction runs the hook at commit time (S2's automatic case ran that way) and B55 holds. Because OM supplies the result, there is no summarizer to wait on, so the cost is only OM's own blocking observation on that turn.
     - Option 1: keep B55, with "except when OpenCode reuses a background precompute".
     - Option 2: keep B55 unchanged, and require `compaction.background: false` in the install docs (a plugin cannot set it).
     - Recommendation: option 2, because it keeps the row whole at a small, rare cost.

@@ -15,11 +15,8 @@ Phase 0 is done (2026-11-30): repo reset (D1), scaffold (D2), lock L2, `sqlite_f
 Next: phase 1 (engine core, §8).
 
 Open items for Bryan:
-- **Lock L3**, two separate decisions (`docs/lock.md`, plan §6.7). They gate the compaction path, phase 5.
-  - L3a: an exception to B33 on compaction turns. The tested text-summary path cannot avoid it. The untested `result.native` window might keep the tail raw. A checkpoint written before a provider switch cannot replay after it (`history.ts:47-53`); whether the switch can write a new one on the new model is open. Phase-5 spike S7 settles it before L3a is decided.
-  - L3b: either accept a precompute-reuse exception to B55, or require `compaction.background: false`. The second is recommended.
-- **Proposed lock rows** B24, B61, B62 and B64 (`docs/lock.md`).
-- **A license** for this public repo. It has none yet; the vendored Mastra code is Apache-2.0 and its headers must be kept.
+- **L4b** (`docs/lock.md`, plan §6.7): require `compaction.background: false` (recommended), or accept a precompute-reuse exception to B55. It gates the compaction path, phase 5. L4a (keeping the triggering request raw) comes back only if spike S7 forces a tradeoff.
+- **Proposed lock rows** B24, B62 and B64 (`docs/lock.md`).
 
 Carried checks:
 - The rule over-application risk (§11) is a named probe in phase 2.
@@ -229,7 +226,7 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 ### 6.5 Tokens and calibration
 
 - Local counts: o200k (`js-tiktoken`), images flat, cached per message identity.
-- **Threshold equation (one).** OM compares `pendingLocal × slope` against the provider-token thresholds (B1 to B4), where `slope` is the marginal provider cost of one local token. OM estimates `slope` online, per model, as the median of `Δprovider / Δlocal` over consecutive append-only steps of a session whose local growth is at least 1,000 tokens. Differencing cancels the harness overhead (tool schemas, Claude Code's own prompt), so no intercept is fitted. Provider usage comes from each step's `input + cache.read + cache.write` (F8). Until a model has enough steps, `slope` starts from a prior: the F30 step medians (0.907 for `openai/gpt-6.1-sol`, 1.263 for `claude-agent/opus`), else 1.0. This replaces Pi's static 1.40 Opus ratio. Any single measured/local ratio folds the harness overhead in, so it drifts with prompt size: across these fixtures measured/local had a coefficient of variation of 0.098 (openai) and 0.156 (Claude). The step slopes' p10 to p90 spread was 0.2% and 5%.
+- **No calibration for now (D13, Bryan).** Thresholds apply to OM's local o200k counts with a factor of 1 for every model. S5's slope measurements (F30) are kept as data, not used. Pi's fixture-derived factors (about 1.2 to 1.4 for Claude) did not match real-world behavior, so calibration waits for real-world measurements from a working system.
 - Cache TTL: `model.cache.ttl` when configured, else the Mastra table; last activity = latest assistant message time or the latest warming request OM shaped (F23).
 
 ### 6.6 Recall (D4)
@@ -266,7 +263,7 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 - With a text `summary` and `keepID` (the path S2 tested), the kept tail, including the request that triggered an automatic compaction, becomes text inside the checkpoint. **B33 cannot hold on that path.** A `result.native` window replays real messages (`runner/to-llm-message.ts:303-307`) and might keep the tail raw, but only on the provider and model that wrote it (`session/history.ts:47-53`). Whether a provider switch can trigger a new native checkpoint written on the new model is open. It is untested; S7 tests it.
 - Background precompute runs the hook on an earlier prefix and reuses its result at commit without calling the hook again. Units between that prefix and the commit become checkpoint text unobserved. **B55 (memory up to date before compaction) holds only as of the hook.**
-- These are lock exceptions, not design choices OM can make silently. They are proposed to Bryan as two separate decisions in lock revision L3 (`docs/lock.md`). Until he decides, B33 and B55 stand, and the compaction path is built behind those decisions.
+- These are lock exceptions, not design choices OM can make silently. They are proposed to Bryan as two separate decisions in lock revision L4 (`docs/lock.md`). Until he decides, B33 and B55 stand, and the compaction path is built behind those decisions.
 - Compaction moves pending instruction updates into the standalone instruction part. This is a prefix change OM does not cause and does not need to handle.
 
 ### 6.8 Fork and revert
@@ -298,7 +295,7 @@ Each is a small throwaway probe in `spike/` with its result recorded here.
 | S4 | Fork and revert: event delivery to the plugin instance of the session's location; positional id mapping across a fork with a boundary. | Mapping exact on 3 fork shapes; revert event received once. |
 | S5 | Observer latency, observer prompt placement and calibration: p50/p95 for terra, luna and `claude-agent/haiku` on 20 slices of ~6k tokens; observer output quality with the system prompt folded into the prompt (`generate.text`) against a true system prompt (Effect `session.generate`, F27), scored on the same slices; calibration ratio stability on openai and `claude-agent`. | Latency recorded; placement difference measured; ratio stable within 10% across 10 steps. |
 | S6 | Per-step history load cost (F5) at large raw sizes (200k, 1M, 2M tokens). | Decide whether OM should trigger its own periodic compaction to bound load. |
-| S7 (phase 5) | Can a compaction `result.native` window carry the raw kept tail (the protected request included) as real messages? Test it on manual, overflow and background-reuse compaction, plus a provider switch, separating two cases: a checkpoint written before the switch, and a new checkpoint triggered by the switch and written on the new model. | Decides L3a. Pass: the next request carries the kept units as messages on the writing model; both provider-switch cases are recorded. |
+| S7 (phase 5) | Can a compaction `result.native` window carry the raw kept tail (the protected request included) as real messages? Test it on manual, overflow and background-reuse compaction, plus a provider switch, separating two cases: a checkpoint written before the switch, and a new checkpoint triggered by the switch and written on the new model. | Decides L4a. Pass: the next request carries the kept units as messages on the writing model; both provider-switch cases are recorded. |
 
 ### 7.1 Spike results (2026-11-30)
 
@@ -354,6 +351,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | D10 | Yes: `experimental.sqlite_fts: true` on the Mac and agfly-1 (user config, backed up first). |
 | D11 | Install separately from `sbd-install`: its own `plugin` entry in `opencode.json`. |
 | D12 | No upstream PRs. Work only with released OpenCode plugin APIs. |
+| D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
 
 ## 11. Risks
 
