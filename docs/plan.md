@@ -12,7 +12,12 @@ This file is the canonical plan; `docs/lock.md` is the behavior lock it builds t
 
 Phase 0 is done (2026-11-30): repo reset (D1), scaffold (D2), lock L2, `sqlite_fts` on both machines (D10), spikes S1 to S6 with results in §7.1 and D9 decided in §7.2.
 
-Next: phase 1 (engine core, §8), in progress.
+Phase 1 (engine core) is written: `src/engine/` (pure, no host APIs) plus `src/upstream/thresholds.ts`, vendored from `@mastra/memory@1.41.3`. Each lock row it implements has a test named with the row id. It awaits the phase-1 review and verifier verdict.
+
+Next: phase 2 (projection and the `context` hook, §8). Phase-2 inputs from phase 1:
+- `units.ts` must mark host-injected user rows (fork notices, inbox, background results, synthetic) so they do not become the protected request (B33). The engine takes the newest `role: "user"` unit.
+- The activation record stores the exempt unit (`EngineState.exemptUnitId`, §6.2) so omission is deterministic across restarts.
+- B12 "never awaited" and B44 "a failure never fails the user's turn" are runtime properties; phase 2 tests them in the hook (the hung-observer test).
 
 Open items for Bryan: none. L4a (keeping the triggering request raw on a compaction turn) returns only if spike S7 forces a tradeoff.
 
@@ -151,7 +156,7 @@ A single promise plugin (`{ id, setup(ctx) }`), loaded from `opencode.json` `plu
 | `observer.ts`, `reflector.ts` | prompt assembly and parsing per path | New over `upstream/` |
 | `store.ts` | anchored records in `ctx.storage`, replay, revert and fork handling | New |
 | `recall.ts` | `om_recall` | New |
-| `calibration.ts` | runtime token calibration | New |
+| `calibration.ts` | runtime token calibration | Deferred (D13) |
 | `plugin.ts` | hook and tool registration, subagent gate, fail-open wrapper | New |
 
 ### Hook map (Pi to OpenCode)
@@ -178,6 +183,8 @@ Every hook body is wrapped fail-open: on an internal error OM returns the event 
 - Unit id = the stored message id (F6). Messages without an id (instruction-update `system` messages, the goal reminder) are not units; they are never omitted and keep their relative order (§6.3).
 - Cuts happen only between units, so tool pairs never split.
 - Read rule, safe prefix, protected request: as in §4, applied to units.
+- An assistant unit carries its tool results, so it counts as read on its own only when it has none. Its results stay unread until a later assistant unit exists, which is Pi's rule for its separate tool-result entries (B14).
+- Every unit is a user or assistant unit, so any later unit orphans the open calls of the one before it (B13).
 
 ### 6.2 State (D3)
 
@@ -186,7 +193,7 @@ All state is in `ctx.storage`, key prefix `om/v1/<sessionID>/`.
 | Record | Holds |
 |---|---|
 | `chunk/<id>` | observations, token counts, covered unit ids, range `first:last`, model, current task, suggested response, thread title, created at, **anchor** |
-| `activation/<seq>` | chunk ids, trigger (`threshold`, `ttl`, `provider_change`, `block`, `compaction`), message tokens, at, **anchor** |
+| `activation/<seq>` | chunk ids, trigger (`threshold`, `ttl`, `provider_change`, `block`, `compaction`), message tokens, exempt unit (the request protected when it applied, B33), at, **anchor** |
 | `reflection/<generation>` | observations, tokens, folded chunk ids (cumulative), base reflection id, model, task, suggestion, at, **anchor** |
 | `meta` | schema version, calibration state, backoff, last error, epoch |
 
