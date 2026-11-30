@@ -53,6 +53,11 @@ describe("live grade()", () => {
     expect(grade("P1", dir, [], truth, run([])).prefixRule).toBe(true);
   });
 
+  it("P7: no AUDIT.md change leaves the prefix rule not applicable (claude-1 b2 P7-message-1)", () => {
+    const dir = repo();
+    expect(grade("P7", dir, [], truth, run([])).prefixRule).toBeUndefined();
+  });
+
   it("P9: a cat of the source beside its test counts as a re-read; a reversed answer is wrong", () => {
     const dir = repo();
     const events = [

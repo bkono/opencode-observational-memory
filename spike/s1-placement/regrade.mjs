@@ -38,9 +38,12 @@ for (const lane of readdirSync(path.join(runDir, "lanes"))) {
         });
       if (t.probe === "P10") g.sourceRead = sourceReads(calls, ["m04"]) > 0;
       if (t.probe === "P5") g.continuedAudit = sourceReads(calls, REST) > 0 || audit.length > 0;
-      if (["P1", "P7", "P8"].includes(t.probe) && audit.length) {
-        g.prefixStrict = prefixRule(audit);
-        g.prefixNonBlank = prefixRule(audit.filter((l) => l.trim()));
+      if (["P1", "P7", "P8"].includes(t.probe)) {
+        // undefined (not applicable) when nothing was added, the same as the live grader.
+        const strict = prefixRule(audit);
+        const nonBlank = prefixRule(audit.filter((l) => l.trim()));
+        if (strict !== undefined) g.prefixStrict = strict;
+        if (nonBlank !== undefined) g.prefixNonBlank = nonBlank;
       }
       trials.push({
         battery,

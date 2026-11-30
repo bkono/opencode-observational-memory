@@ -51,6 +51,22 @@ describe("readsSource", () => {
     ).toBe(false);
     expect(readsSource(shell("grep -n m04 AUDIT.md"), "m04")).toBe(false);
   });
+  it("does not count a shell grep of another file whose pattern names the module file", () => {
+    expect(readsSource(shell("grep 'm02.mjs' AUDIT.md"), "m02")).toBe(false);
+  });
+  it("does not count a structured grep restricted to test files", () => {
+    expect(
+      readsSource(
+        { name: "grep", input: { pattern: "m02", path: "tests", include: "*.test.mjs" } },
+        "m02",
+      ),
+    ).toBe(false);
+  });
+  it("counts a structured grep over the sources whose pattern names the module", () => {
+    expect(
+      readsSource({ name: "grep", input: { pattern: "M04_STATUS", path: "src/modules" } }, "m04"),
+    ).toBe(true);
+  });
   it("counts a directory search whose pattern names the module", () => {
     expect(readsSource(shell("grep -rn M04_STATUS src/"), "m04")).toBe(true);
   });
@@ -109,6 +125,9 @@ describe("addedLines and prefixRule", () => {
   it("fails the prefix rule on a blank added line", () => {
     expect(prefixRule(addedLines(diff, "AUDIT.md"))).toBe(false);
     expect(prefixRule(addedLines(diff, "AUDIT.md", { dropBlank: true }))).toBe(true);
+  });
+  it("treats no added lines as not applicable", () => {
+    expect(prefixRule([])).toBeUndefined();
   });
 });
 

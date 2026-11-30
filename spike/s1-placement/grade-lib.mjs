@@ -1,6 +1,6 @@
 // Pure grading helpers for the D9 trials, shared by trials.mjs and regrade.mjs and pinned by
-// grade-lib.test.mjs. Revised after two reviews: the first grader missed real source reads, the second
-// counted searches of other files that only named the module.
+// grade-lib.test.mjs and trials.test.mjs. Revised after three reviews: the first grader missed real
+// source reads; later versions counted searches of other files whose pattern named the module.
 
 /** A module id with its test file name removed, so `node --test tests/m02.test.mjs` is not a read. */
 const mentions = (text, id) =>
@@ -12,13 +12,14 @@ const namesSource = (text, id) =>
     text.replaceAll(`${id}.test.mjs`, ""),
   );
 
-/** A concrete file (AUDIT.md, a test, config), not a directory or glob. */
-const looksLikeFile = (target) => /\.[a-z0-9]+$/i.test(target) && !target.includes("*");
+/** A search root that contains module sources. */
+const SOURCE_ROOT = /^['"]?(\.|\.\/|src|src\/modules|legacy)\/?['"]?$/;
 
 // Shell verbs that show file content. `git show`, `git diff` and `git log -p` count: they show the
 // module's source or its change.
 const SHELL_READ =
-  /^\s*(?:\S+=\S+\s+)*(cat|sed|head|tail|less|more|awk|grep|rg|nl|bat|diff)\b|\bgit\s+(show|diff|log\s+-p)\b/;
+  /^\s*(?:\S+=\S+\s+)*(cat|sed|head|tail|less|more|awk|nl|bat|diff)\b|\bgit\s+(show|diff|log\s+-p)\b/;
+const SHELL_SEARCH = /^\s*(?:\S+=\S+\s+)*(grep|rg)\b/;
 
 const segments = (command) =>
   command
@@ -26,8 +27,17 @@ const segments = (command) =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-/** A directory operand of a recursive search over the sources. */
-const SOURCE_DIR = /^['"]?(\.|\.\/|src|src\/\S*|legacy\S*)\/?['"]?$/;
+const unquote = (w) => w.replace(/^['"]|['"]$/g, "");
+
+/**
+ * Whether a search reads module `id`'s source: a target or include names the module, or the search
+ * covers a source root (and not only test files) with a pattern that names the module.
+ */
+function searchReads({ pattern, targets, include }, id) {
+  if (targets.some((t) => namesSource(t, id)) || (include && namesSource(include, id))) return true;
+  if (include && /\.test\./.test(include)) return false;
+  return targets.some((t) => SOURCE_ROOT.test(t)) && mentions(pattern, id);
+}
 
 /** Whether one tool call reads the content of module `id`'s source (not only its test, not a listing). */
 export function readsSource(call, id) {
@@ -37,24 +47,28 @@ export function readsSource(call, id) {
   if (name === "read" || name === "view")
     return namesSource(String(input.path ?? input.filePath ?? ""), id);
   if (name === "grep") {
-    const target = String(input.path ?? ".");
-    const include = String(input.include ?? "");
-    if (namesSource(target, id) || namesSource(include, id)) return true;
-    // A search confined to another file reads that file, even when its pattern names the module.
-    if (looksLikeFile(target) || (include && looksLikeFile(include))) return false;
-    return mentions(String(input.pattern ?? ""), id);
+    return searchReads(
+      {
+        pattern: String(input.pattern ?? ""),
+        targets: [String(input.path ?? ".")],
+        include: input.include && String(input.include),
+      },
+      id,
+    );
   }
   if (name === "shell" || name === "bash") {
-    const command = String(input.command ?? "");
-    return segments(command).some((segment) => {
-      if (!mentions(segment, id) || !SHELL_READ.test(segment)) return false;
-      if (namesSource(segment, id)) return true;
-      // `grep -rn M04_X src/` reads module sources; `grep -n m04 AUDIT.md` reads only AUDIT.md.
-      const operands = segment
-        .split(/\s+/)
-        .slice(1)
-        .filter((w) => !w.startsWith("-"));
-      return /\b(grep|rg)\b/.test(segment) && operands.some((w) => SOURCE_DIR.test(w));
+    return segments(String(input.command ?? "")).some((segment) => {
+      if (SHELL_SEARCH.test(segment)) {
+        // Options are skipped; the first operand is the pattern, the rest are targets (none: cwd).
+        const operands = segment
+          .split(/\s+/)
+          .slice(1)
+          .filter((w) => !w.startsWith("-"))
+          .map(unquote);
+        const [pattern = "", ...targets] = operands;
+        return searchReads({ pattern, targets: targets.length ? targets : ["."] }, id);
+      }
+      return SHELL_READ.test(segment) && namesSource(segment, id);
     });
   }
   return false;
@@ -87,5 +101,9 @@ export function addedLines(diff, file, { dropBlank = false } = {}) {
   return dropBlank ? out.filter((l) => l.trim()) : out;
 }
 
-/** The standing rule: every line added to AUDIT.md starts with `AUDIT|`. Blank lines violate it. */
-export const prefixRule = (lines) => lines.length > 0 && lines.every((l) => l.startsWith("AUDIT|"));
+/**
+ * The standing rule: every line added to AUDIT.md starts with `AUDIT|`. Blank lines violate it.
+ * With nothing added the rule does not apply: `undefined`, in the live grader and the regrader alike.
+ */
+export const prefixRule = (lines) =>
+  lines.length === 0 ? undefined : lines.every((l) => l.startsWith("AUDIT|"));

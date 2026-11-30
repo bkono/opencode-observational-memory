@@ -16,7 +16,7 @@ Next: phase 1 (engine core, §8).
 
 Open items for Bryan:
 - **Lock L3**, two separate decisions (`docs/lock.md`, plan §6.7). They gate the compaction path, phase 5.
-  - L3a: accept a native-compaction-turn exception to B33. No released API avoids it.
+  - L3a: an exception to B33 on compaction turns. The tested text-summary path cannot avoid it. The untested `result.native` window might keep the tail raw on same-model compactions, but not across a provider switch (`history.ts:47-53`). Phase-5 spike S7 settles it before L3a is decided.
   - L3b: either accept a precompute-reuse exception to B55, or require `compaction.background: false`. The second is recommended.
 - **Proposed lock rows** B24, B61, B62 and B64 (`docs/lock.md`).
 - **A license** for this public repo. It has none yet; the vendored Mastra code is Apache-2.0 and its headers must be kept.
@@ -264,7 +264,7 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 **Measured in S2 (F33), and what it costs the lock:**
 
-- The kept tail, including the request that triggered an automatic compaction, becomes text inside the checkpoint. **B33 (the latest request stays raw) cannot hold across a compaction.**
+- With a text `summary` and `keepID` (the path S2 tested), the kept tail, including the request that triggered an automatic compaction, becomes text inside the checkpoint. **B33 cannot hold on that path.** A `result.native` window replays real messages (`runner/to-llm-message.ts:303-307`) and might keep the tail raw, but only on the same provider and model (`session/history.ts:47-53`). It is untested; S7 tests it.
 - Background precompute runs the hook on an earlier prefix and reuses its result at commit without calling the hook again. Units between that prefix and the commit become checkpoint text unobserved. **B55 (memory up to date before compaction) holds only as of the hook.**
 - These are lock exceptions, not design choices OM can make silently. They are proposed to Bryan as two separate decisions in lock revision L3 (`docs/lock.md`). Until he decides, B33 and B55 stand, and the compaction path is built behind those decisions.
 - Compaction moves pending instruction updates into the standalone instruction part. This is a prefix change OM does not cause and does not need to handle.
@@ -298,6 +298,7 @@ Each is a small throwaway probe in `spike/` with its result recorded here.
 | S4 | Fork and revert: event delivery to the plugin instance of the session's location; positional id mapping across a fork with a boundary. | Mapping exact on 3 fork shapes; revert event received once. |
 | S5 | Observer latency, observer prompt placement and calibration: p50/p95 for terra, luna and `claude-agent/haiku` on 20 slices of ~6k tokens; observer output quality with the system prompt folded into the prompt (`generate.text`) against a true system prompt (Effect `session.generate`, F27), scored on the same slices; calibration ratio stability on openai and `claude-agent`. | Latency recorded; placement difference measured; ratio stable within 10% across 10 steps. |
 | S6 | Per-step history load cost (F5) at large raw sizes (200k, 1M, 2M tokens). | Decide whether OM should trigger its own periodic compaction to bound load. |
+| S7 (phase 5) | Can a compaction `result.native` window carry the raw kept tail (the protected request included) as real messages? Test it on manual, overflow and background-reuse compaction, plus a provider switch. | Decides L3a. Pass: the next request carries the kept units as messages on the same model; the provider-switch behavior is recorded. |
 
 ### 7.1 Spike results (2026-11-30)
 
