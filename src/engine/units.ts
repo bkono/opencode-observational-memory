@@ -21,6 +21,11 @@ export interface UnitInput {
    * result, other synthetic rows). It is never the protected request (B33).
    */
   readonly injected?: boolean;
+  /**
+   * A goal-continuation row (`metadata.source === "goal"`). The newest one is pinned raw next to
+   * the protected request so the goal objective survives omission (Decision 6).
+   */
+  readonly goal?: boolean;
 }
 
 export interface Unit extends UnitInput {
@@ -35,7 +40,9 @@ export interface Unit extends UnitInput {
  * Pi's rule for its separate tool-result entries. Structural, so it survives restarts and
  * aborted runs.
  */
-export function applyReadRule(units: readonly UnitInput[]): Unit[] {
+export function applyReadRule<T extends UnitInput>(
+  units: readonly T[],
+): (T & { readonly read: boolean })[] {
   let lastAssistant = -1;
   units.forEach((unit, index) => {
     if (unit.role === "assistant") lastAssistant = index;
@@ -74,4 +81,27 @@ export function protectedRequestId(units: readonly UnitInput[]): string | undefi
     if (unit?.role === "user" && !unit.injected) return unit.id;
   }
   return undefined;
+}
+
+/**
+ * B33 plus Decision 6: the units a prefix change pins raw, the protected request and the newest
+ * goal-continuation unit. They stay raw until the next prefix change re-pins.
+ */
+export function exemptUnitIds(units: readonly UnitInput[]): ReadonlySet<string> {
+  const exempt = new Set<string>();
+  const request = protectedRequestId(units);
+  if (request !== undefined) exempt.add(request);
+  const goal = units.findLast((unit) => unit.goal === true);
+  if (goal) exempt.add(goal.id);
+  return exempt;
+}
+
+/**
+ * Decision 2: the unit that starts the current run, the newest user-role unit (injected
+ * included) with no assistant unit after it. Undefined mid-run. Retries of a run's first step
+ * see the same anchor, so the runtime memoizes run start on this id.
+ */
+export function runAnchorId(units: readonly UnitInput[]): string | undefined {
+  const last = units.at(-1);
+  return last?.role === "user" ? last.id : undefined;
 }

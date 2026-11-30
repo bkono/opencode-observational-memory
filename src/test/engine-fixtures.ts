@@ -6,6 +6,7 @@ import {
   decideStep,
   EMPTY_STATE,
   type EngineState,
+  exemptUnitIds,
   type Gates,
   planBlocking,
   type StepAction,
@@ -125,14 +126,18 @@ export class Simulation {
         };
         return;
       case "activate":
-        this.state = applyActivation(this.state, action.chunks, units);
+        this.state = applyActivation(this.state, action.chunks, exemptUnitIds(units));
         return;
       case "block": {
         const plan = planBlocking(units, this.state, this.gates.canObserve);
-        this.state = applyActivation(this.state, plan.activate, units);
+        this.state = applyActivation(this.state, plan.activate, exemptUnitIds(units));
         const observed = plan.batches.map((batch) => this.observe(batch));
         this.state = { ...this.state, buffered: [...this.state.buffered, ...observed] };
-        this.state = applyActivation(this.state, activatableChunks(this.state, units), units);
+        this.state = applyActivation(
+          this.state,
+          activatableChunks(this.state, units),
+          exemptUnitIds(units),
+        );
         return;
       }
       case "reflect":

@@ -1,6 +1,6 @@
 import { calculateProjectedMessageRemoval } from "../upstream/thresholds.ts";
 import { THRESHOLDS, type Thresholds } from "./config.ts";
-import { protectedRequestId, type Unit } from "./units.ts";
+import type { Unit } from "./units.ts";
 
 /** One observer result covering a run of units. */
 export interface Chunk {
@@ -21,14 +21,18 @@ export interface EngineState {
   readonly buffered: readonly Chunk[];
   /** Size of active memory (reflection plus active chunks), in observation tokens. */
   readonly observationTokens: number;
-  /** The request that was protected at the latest prefix change (B33). */
-  readonly exemptUnitId?: string;
+  /**
+   * The units pinned raw at the latest prefix change: the protected request (B33) and the newest
+   * goal continuation (Decision 6).
+   */
+  readonly exemptUnitIds: ReadonlySet<string>;
 }
 
 export const EMPTY_STATE: EngineState = Object.freeze({
   observedUnitIds: new Set<string>(),
   buffered: [],
   observationTokens: 0,
+  exemptUnitIds: new Set<string>(),
 });
 
 export interface Status {
@@ -125,8 +129,11 @@ export function selectActivationCount(
  * cached prefix, so the omission set is refreshed with it: the request protected right now
  * becomes the exempt unit, and any request exempted earlier is omitted from here on.
  */
-export function applyPrefixChange(state: EngineState, units: readonly Unit[]): EngineState {
-  return { ...state, exemptUnitId: protectedRequestId(units) };
+export function applyPrefixChange(
+  state: EngineState,
+  exemptUnitIds: ReadonlySet<string>,
+): EngineState {
+  return { ...state, exemptUnitIds };
 }
 
 /**
@@ -136,7 +143,7 @@ export function applyPrefixChange(state: EngineState, units: readonly Unit[]): E
 export function applyActivation(
   state: EngineState,
   chunks: readonly Chunk[],
-  units: readonly Unit[],
+  exemptUnitIds: ReadonlySet<string>,
 ): EngineState {
   if (chunks.length === 0) return state;
   const ids = new Set(chunks.map((chunk) => chunk.id));
@@ -149,8 +156,9 @@ export function applyActivation(
       observationTokens:
         state.observationTokens +
         chunks.reduce((total, chunk) => total + chunk.observationTokens, 0),
+      exemptUnitIds: state.exemptUnitIds,
     },
-    units,
+    exemptUnitIds,
   );
 }
 
@@ -161,6 +169,6 @@ export function applyActivation(
  */
 export function omittedUnitIds(state: EngineState): Set<string> {
   const omitted = new Set(state.observedUnitIds);
-  if (state.exemptUnitId !== undefined) omitted.delete(state.exemptUnitId);
+  for (const id of state.exemptUnitIds) omitted.delete(id);
   return omitted;
 }

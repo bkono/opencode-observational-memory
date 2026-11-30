@@ -8,7 +8,7 @@ import {
   type Status,
   selectActivationCount,
 } from "./status.ts";
-import { selectSafePrefix, type Unit } from "./units.ts";
+import { exemptUnitIds, selectSafePrefix, type Unit } from "./units.ts";
 
 export type ActivationTrigger = "threshold" | "ttl" | "provider_change" | "block" | "compaction";
 
@@ -101,7 +101,7 @@ export function decideStep(
     const chunks = activation(state, units, status.pendingTokens, "threshold", t);
     if (chunks.length > 0) {
       actions.push({ kind: "activate", chunks, trigger: "threshold" });
-      status = computeStatus(units, applyActivation(state, chunks, units), t);
+      status = computeStatus(units, applyActivation(state, chunks, exemptUnitIds(units)), t);
     }
   }
 
@@ -209,7 +209,7 @@ export function planBlocking(
 ): BlockingPlan {
   const status = computeStatus(units, state, t);
   const activate = activation(state, units, status.pendingTokens, "block", t);
-  const after = computeStatus(units, applyActivation(state, activate, units), t);
+  const after = computeStatus(units, applyActivation(state, activate, exemptUnitIds(units)), t);
   if (!after.mustBlock || !canObserve) return { activate, batches: [] };
   const safe = selectSafePrefix(after.unbuffered.filter((unit) => unit.read));
   return { activate, batches: blockingBatches(safe, t) };
