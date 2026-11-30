@@ -92,6 +92,46 @@ for (const provider of [...new Set(samples.map((s) => s.provider))]) {
     ),
   };
 }
+// Held-out check of the slope: within one trial, consecutive requests share the harness overhead,
+// so the step-to-step change in provider tokens over the change in local tokens is the marginal cost
+// with no intercept to fit. Only pairs whose local count grew by at least 1,000 tokens are used.
+const deltas = [];
+for (const lane of readdirSync(path.join(runDir, "lanes"))) {
+  for (const sub of ["trials", "trials-b2", "trials-b3"]) {
+    const dir = path.join(runDir, "lanes", lane, sub);
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir).filter((f) => f.endsWith(".json"))) {
+      const t = JSON.parse(readFileSync(path.join(dir, f), "utf8"));
+      const logFile = path.join(out, `context-${t.fork}.jsonl`);
+      if (!existsSync(logFile) || (t.steps ?? []).length < 2) continue;
+      const records = readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      if (records.length !== t.steps.length) continue; // retries or uncounted calls: skip the trial
+      const xs = records.map((r) => {
+        const c = local(r.request);
+        return t.provider === "claude" ? c.messages + c.instructions : c.system + c.messages;
+      });
+      const ys = t.steps.map((s) => s.input + s.cache.read + s.cache.write);
+      for (let i = 1; i < xs.length; i++) {
+        const dx = xs[i] - xs[i - 1];
+        const dy = ys[i] - ys[i - 1];
+        if (dx >= 1000) deltas.push({ provider: t.provider, arm: t.arm, dx, dy, slope: dy / dx });
+      }
+    }
+  }
+}
+const quantile = (xs, q) => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(q * s.length))];
+};
+for (const provider of Object.keys(result)) {
+  const ds = deltas.filter((d) => d.provider === provider).map((d) => d.slope);
+  result[provider].stepDeltas = ds.length
+    ? { n: ds.length, median: quantile(ds, 0.5), p10: quantile(ds, 0.1), p90: quantile(ds, 0.9) }
+    : { n: 0 };
+}
 writeFileSync(
   path.join(runDir, "calibration.json"),
   `${JSON.stringify({ samples: samples.length, result }, null, 2)}\n`,

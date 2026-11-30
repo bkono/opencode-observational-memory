@@ -12,7 +12,17 @@ This file is the canonical plan; `docs/lock.md` is the behavior lock it builds t
 
 Phase 0 is done (2026-11-30): repo reset (D1), scaffold (D2), lock L2, `sqlite_fts` on both machines (D10), spikes S1 to S6 with results in §7.1 and D9 decided in §7.2.
 
-Next: phase 1 (engine core, §8). Open items for Bryan: the P rows in `docs/lock.md` (B24, B61, B62, B64) and a license for this public repo (none yet; vendored Mastra code is Apache-2.0 and needs its headers kept).
+Next: phase 1 (engine core, §8).
+
+Open items for Bryan:
+- **Lock L3**: the compaction-turn exceptions to B33 and B55 (`docs/lock.md`, plan §6.7). This gates the compaction path, phase 5.
+- **Proposed lock rows** B24, B61, B62 and B64 (`docs/lock.md`).
+- **A license** for this public repo. It has none yet; the vendored Mastra code is Apache-2.0 and its headers must be kept.
+
+Carried checks:
+- The rule over-application risk (§11) is a named probe in phase 2.
+- B51 and B52 are gated on phase-4 plugin-only tests (§6.8).
+- S1 mechanics criteria not yet exercised are deferred to phases 2 and 7 (§7.1).
 
 ## 1. Goal and done-predicate
 
@@ -80,9 +90,9 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F26 | One plugin instance per location per server; storage and bus are global. | I `core/src/plugin.ts:315-320`, `bus.ts:208`, `kv.ts:92` |
 | F27 | **Correction (2026-11-30):** the CLI resolves a plugin's `effect` and `@opencode/plugin` imports to the host's own module instances, so an Effect plugin shares the host runtime. An Effect plugin's `ctx.session.generate` reaches core `SessionGenerate` with `history:false`, `system` and `model` passed through (untyped). This path fires the `generate` hook and adds usage to the session. The earlier "no module aliasing" note was an investigator inference and is wrong. **Live (S5a):** `history:false` and `model` pass through, but the built-in `optimize` and `identity` hooks replace `system[0]` on `generate` requests; only a config-loaded plugin's own `generate` hook (it runs after the built-ins) can restore the intended system. | R `packages/plugin/README.md` (Packaging And Runtime `effect`), `core/src/session.ts:514-518`, `core/src/session/generate.ts:41-51` |
 | F28 | OpenCode's runtime is Bun 1.4.4 and loads TypeScript plugin sources directly; a local directory plugin resolves `exports["./server"]`. | R binary strings; `packages/plugin/src/host.ts:24-66` |
-| F29 | The first `generate.text` calls into a location on a freshly started server fail with `ModelNotFoundError` (every provider, `claude-agent` included), even after `GET /api/model` lists the model; the same request succeeds once the location has served a call. | L S5 (`spike/s5-observer/README.md`) |
-| F30 | Provider-measured prompt tokens are exactly linear in OM's local o200k count of the projected request, with a large fixed intercept: `openai/gpt-6.1-sol` 3,245 + 0.924 × local; `claude-agent/opus` 9,728 + 1.298 × local (messages plus `claudeCodeInstructions`). r² = 1.000, n = 79 and 90. | L S5 calibration (`spike/s5-observer/README.md`) |
-| F31 | Fork message ids are `msg_<forkEventID without evt_>_<seq>`; the suffix is the source and destination SQLite `seq`, not the list index. Forks copy settled rows (not unfinished assistants, running shells or running compactions), including rows before a compaction checkpoint. The fork notice is queued and delivered on first wake as a `synthetic` row; a nested fork copies it under an ordinary id. | L S4 (`spike/s4-fork-revert/README.md`) |
+| F29 | On a freshly started server the first `generate.text` call fails with `ModelNotFoundError` even after `GET /api/model` lists the model; the second call succeeds. Reproduced twice each for `claude-agent/haiku` and `openai/gpt-6.1-terra`; other models untested. | L S5 (`spike/s5-observer/first-call.mjs`, `s5-first-call/run-*`) |
+| F30 | Provider-measured prompt tokens against OM's local o200k count of the projected request (540 D9 trials): pooled affine fits `openai/gpt-6.1-sol` 3,247 + 0.924 × local (n 306, r² 0.999992) and `claude-agent/opus` 9,727 + 1.298 × local over messages plus `claudeCodeInstructions` (n 234, r² 0.99977; two size bands, so the fit rests on two clusters). Held-out step-to-step marginal slope, which needs no intercept: openai median 0.907 (n 185, p10–p90 0.906–0.908), Claude median 1.263 (n 67, 1.240–1.306). Fixture values, priors only. | L S5 calibration (`spike/s5-observer/README.md`) |
+| F31 | Fork message ids are `msg_<forkEventID without evt_>_<seq>`; the suffix is the SQLite `seq`, not the list index. **The source rows' `seq` was read with direct SQL in the probe; no released plugin API exposes it.** Forks copy settled rows (not unfinished assistants, running shells or running compactions), including rows before a compaction checkpoint, which the plugin's windowed context then cannot see. The fork notice is queued and delivered on first wake as a `synthetic` row; a nested fork copies it under an ordinary id. | L S4 (`spike/s4-fork-revert/README.md`) |
 | F32 | Bus events reach every location's plugin instance: one `session.revert.committed` was delivered to the owner and to a second location. The commit event carries no location. Revert commit deletes the boundary row and every later row; stage and clear delete nothing. | L S4 |
 | F33 | A compaction `result` with `metadata.keepID` is honored for manual, automatic and background-precompute compaction: one checkpoint, zero summarizer sends, no repeat. The kept tail, including an automatic trigger's own request, is rendered as text inside one checkpoint user message. Background precompute's hook sees only an earlier prefix and is not re-run at commit. Compaction folds a pending instruction update into the standalone instruction part. | L S2 (`spike/s2-compaction/README.md`) |
 | F34 | `ctx.storage`: p95 set 0.10 to 0.17 ms at 20 KiB, 0.44 to 0.50 ms at 200 KiB, round trips to 64 MiB, survives restart; scans page at 100 (max 1,000) with an exclusive `after` cursor. | L S3 (`spike/s3-storage/README.md`) |
@@ -217,8 +227,7 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 ### 6.5 Tokens and calibration
 
 - Local counts: o200k (`js-tiktoken`), images flat, cached per message identity.
-- Measured (F30): provider tokens are linear in local counts with a large fixed intercept (tool schemas; Claude Code's own prompt on `claude-agent`). The fit is two-parameter per model (slope and intercept); only the slope scales OM's message thresholds. Samples from a narrow prompt-size range make slope and intercept trade off (per-arm fits in S5 disagree), so the online fit starts from a prior (the F30 values, else 1.0 and 0) and moves only once samples span a wide enough range.
-- Calibration: OpenCode records provider usage per assistant message (`input + cache.read + cache.write`, F8). OM knows the exact projected request it sent, so it fits a per-model ratio (provider tokens / local count of the projected request), smoothed and clamped, and scales the message thresholds by it. This replaces Pi's static 1.40 Opus table. On `claude-agent` the measured prompt includes Claude Code's own system prompt and tools; the fit is on the message portion only (subtract the first-request baseline). *Spike S5.*
+- **Threshold equation (one).** OM compares `pendingLocal × slope` against the provider-token thresholds (B1 to B4), where `slope` is the marginal provider cost of one local token. OM estimates `slope` online, per model, as the median of `Δprovider / Δlocal` over consecutive append-only steps of a session whose local growth is at least 1,000 tokens. Differencing cancels the harness overhead (tool schemas, Claude Code's own prompt), so no intercept is fitted. Provider usage comes from each step's `input + cache.read + cache.write` (F8). Until a model has enough steps, `slope` starts from a prior: the F30 step medians (0.907 for `openai/gpt-6.1-sol`, 1.263 for `claude-agent/opus`), else 1.0. This replaces Pi's static 1.40 Opus ratio, which folds the intercept in and is off by 10% to 16% on these fixtures.
 - Cache TTL: `model.cache.ttl` when configured, else the Mastra table; last activity = latest assistant message time or the latest warming request OM shaped (F23).
 
 ### 6.6 Recall (D4)
@@ -230,24 +239,29 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 
 ### 6.7 Compaction (D5)
 
-The `compaction` hook, for every trigger:
+Preparation and publication are separate, because the hook can run early (background precompute) and a compaction can be cancelled (S2, F33).
 
-1. Bring memory up to date: bounded wait on in-flight buffering, activate ready chunks, blocking-observe the remaining read units (batched).
-2. Set `result.summary` to a short pointer to observational memory (unique per generation and activation count) and `result.metadata.keepID` to the first unobserved unit (the protected request at minimum).
-3. No summarizer call (F9).
+**Prepare, in the `compaction` hook, for every trigger:**
+
+1. Bring memory up to date as of the hook: bounded wait on in-flight buffering, then blocking-observe the remaining read units (batched). The resulting chunks are stored as buffered chunks; no activation record is written here.
+2. Write a pending-compaction record: the chunks to activate, `keepID` = the first unit not covered by them (the protected request at minimum), and the hook's anchor.
+3. Return `result.summary` = a short pointer to observational memory (unique per generation and activation count) and `result.metadata.keepID`. No summarizer call (F9).
+
+**Publish, when the compaction is observed complete:** a completed checkpoint row appears in a later `context` hook (or the owner's `session.compaction.ended` event). Only then is the pending record turned into an activation record. A cancelled compaction never completes, so its pending record expires on the next request and nothing is committed (B56).
 
 Fires in practice on a provider switch with no same-provider anchor (F8), on overflow, on manual `/compact`, and in background precompute near the ceiling. After it, the kept tail is text in the checkpoint (F10); OM treats the checkpoint message as an id-bearing unit.
 
-Measured in S2 (F33):
+**Measured in S2 (F33), and what it costs the lock:**
 
-- The kept tail, including an automatic compaction's own triggering request, becomes text inside the checkpoint. B33 (the latest request stays raw) cannot hold through a compaction by `keepID` alone. OM sets `keepID` to the first unobserved unit and accepts that the protected request becomes checkpoint text on the rare compaction turn; the model followed it in both S2 trials. Revisit only if a live run shows the model ignoring it.
-- Background precompute calls the hook early, on a prefix, and reuses the result at commit without calling it again. OM's result must therefore be valid for any later commit: a pointer summary plus a `keepID` no later than the first unobserved unit at hook time.
-- Compaction moves pending instruction updates into the standalone instruction part, a prefix change OM does not cause and does not need to handle.
+- The kept tail, including the request that triggered an automatic compaction, becomes text inside the checkpoint. **B33 (the latest request stays raw) cannot hold across a compaction.**
+- Background precompute runs the hook on an earlier prefix and reuses its result at commit without calling the hook again. Units between that prefix and the commit become checkpoint text unobserved. **B55 (memory up to date before compaction) holds only as of the hook.**
+- These are lock exceptions, not design choices OM can make silently. They are proposed to Bryan as lock revision L3 (`docs/lock.md`). Until he decides, B33 and B55 stand, and the compaction path is built behind that decision.
+- Compaction moves pending instruction updates into the standalone instruction part. This is a prefix change OM does not cause and does not need to handle.
 
 ### 6.8 Fork and revert
 
-- **Revert:** anchors (§6.2) drop records written after the revert point; the `session.revert.committed` event bumps the epoch so in-flight results are discarded.
-- **Fork:** in `session.hook("fork")`, read `fork.sessionID` and the boundary, and map source unit ids to fork ids through the stored `seq` (the fork id suffix, F31), falling back to position over the shared eligible prefix checked by role and content hash. Copy every record whose anchor maps; drop records anchored past the boundary. Fork notices are recognized by type (`synthetic` fork notice), not by id prefix, because nested forks re-id them (F31).
+- **Revert:** a committed revert (`session.revert.committed {to}`) drops records anchored at or after `to` in OM's unit index (§6.2), and bumps the epoch so in-flight results are discarded. **Unresolved:** S4 did not show that the revert subscriber runs before the next `context` hook. Per-session serialization in arrival order does not guarantee it. Lock B51 is gated on a phase-4 test that commits a revert and prompts immediately after.
+- **Fork:** in `session.hook("fork")`, read `fork.sessionID` and the boundary, and map source unit ids to fork ids by position over the shared eligible prefix of `ctx.session.context` for both sessions, checked by role and content hash. Copy every record whose anchor maps; drop records anchored past the boundary. Fork notices are recognized by type (`synthetic` fork notice), not by id prefix, because nested forks re-id them (F31). **Unresolved:** after a compaction both contexts are windowed, so anchors before the checkpoint cannot be mapped through any released API (S4 read `seq` with direct SQL, F31). Lock B52 is gated on a phase-4 plugin-only test of a compacted fork. If no authoritative mapping exists, a fork after a compaction starts from memory rebuilt from the records that do map, and B52 is reported to Bryan as partial.
 
 ### 6.9 Subagents
 
@@ -280,16 +294,26 @@ Evidence directories are under `~/.local/state/opencode-om/spikes/`. Each spike'
 
 | # | Result | Evidence |
 |---|---|---|
-| S1 | **D9 decided: message placement** (§7.2). Mechanics pass on both providers: the OM block reaches `openai` through the request and `claude-agent` through the messages or `claudeCodeInstructions`; forks renumber ids, so trials address the cut by position. | `spike/s1-placement/README.md`, `s1a-mechanics/run-ixC1jq/` (regenerated after the original run's directory was deleted by an earlier version of `smoke.mjs`), `s1-d9/run1/` |
-| S2 | **Pass.** `keepID` honored for manual, automatic and precompute compaction; zero summarizer sends; no repeats. Kept tail becomes checkpoint text, including the triggering request; precompute's hook sees an early prefix and is not re-run at commit (F33, §6.7). | `spike/s2-compaction/README.md`, `s2/run-CDBSsz/` |
+| S1 | **D9 decided: message placement** (§7.2). Mechanics pass on both providers: the OM block reaches `openai` through the request and `claude-agent` through the messages or `claudeCodeInstructions`; forks renumber ids, so trials address the cut by position. **Deferred to phases 2 and 7:** mid-run activation, `claude-agent` native `continue`/`changed` across an activation, append-only bodies across an activation, and compaction `due` under OM. | `spike/s1-placement/README.md`, `s1a-mechanics/run-ixC1jq/` (regenerated after the original run's directory was deleted by an earlier version of `smoke.mjs`), `s1-d9/run1/` |
+| S2 | **Pass for manual, automatic and background-precompute compaction**: `keepID` honored, zero summarizer sends, no repeats. Kept tail becomes checkpoint text, including the triggering request; precompute's hook sees an early prefix and is not re-run at commit (F33, §6.7). **Not tested:** a provider switch and provider overflow; deferred to phase 5. | `spike/s2-compaction/README.md`, `s2/run-CDBSsz/` |
 | S3 | **Pass.** p95 set ≤ 0.17 ms at 20 KiB and ≤ 0.50 ms at 200 KiB; 64 MiB round trip; survives restart; scan paging documented (F34). | `spike/s3-storage/README.md`, `s3/run-27RKs3/`, `s3/run-wR04EH/` |
-| S4 | **Pass with design changes.** Fork mapping exact on full, `before`, nested, in-flight and compacted forks via the `seq` suffix; revert commit delivered once to the owner but also to another location; context absence is not deletion (F31, F32, §6.2, §6.8). | `spike/s4-fork-revert/README.md`, `s4/run-21hrMl/` |
-| S5 | **Pass; D7 stands.** Folded `generate.text` matched or beat a true system prompt for every observer model; slice latency p50/p95: terra 5.7/9.6 s, luna 7.1/10.2 s, `claude-agent/haiku` 4.8/7.9 s; first-use `ModelNotFoundError` race found (F29); calibration is a two-parameter linear fit (F30). | `spike/s5-observer/README.md`, `s5/run1/`, `s5/slices1/`, `s1-d9/run1/calibration.json` |
+| S4 | **Partial.** Stored-row mapping is exact on full, `before`, nested, in-flight and compacted forks, but only through `seq` read with direct SQL, which plugins lack. Revert commit was delivered once to the owner and also to another location. Context absence is not deletion. Revert-before-next-hook ordering is unproven. Fork parity after compaction and revert ordering are gated on phase-4 tests (F31, F32, §6.2, §6.8). | `spike/s4-fork-revert/README.md`, `s4/run-21hrMl/` |
+| S5 | **Pass; D7 stands.** On openai observers, folded `generate.text` matched or beat the Effect system path on mean facts (terra 16.25 against 15.67, luna 14.42 against 12.83 of 17); both placements have low outliers. The Haiku system arm is withdrawn (the observer prompt likely never reached Haiku). Slice latency p50/p95: terra 5.7/9.6 s, luna 7.1/10.2 s, `claude-agent/haiku` 4.8/7.9 s. First-call `ModelNotFoundError` (F29). Calibration via step-to-step slope (F30, §6.5). | `spike/s5-observer/README.md`, `s5/run1/`, `s5/slices1/`, `s5-first-call/`, `s1-d9/run1/calibration.json` |
 | S6 | **Pass.** History load adds 3 ms (200k) to 7 to 10 ms p50, 13 ms p95 (2M stored tokens); OM-triggered compaction not needed for v1 (F35). | `spike/s6-load/README.md`, `s6/run-EuR7I2/`, `s6/run-iFUgEX/` |
 
 ### 7.2 D9: behavioral A/B result
 
-540 trials on the real binary: 3 seed lanes per provider; arms off, system and message; batteries for basic behavior, sensitive behavior and confirmation; 0 failed runs. Every rule, fact, recency, distraction, continuation, conflict and multi-turn metric was at the ceiling in all arms on both providers, with one exception. On `gpt-6.1-sol`, asked to double-check a change it remembered, the model re-read the file 22/30 with system placement, against 3/30 with the raw history and 7/30 with message placement. System against off: p < 0.0001. Message against off: p = 0.30. `claude-agent/opus` showed no placement difference. Prompt size and cache reuse were identical across the two OM arms; system placement on `claude-agent` also costs a process restart (F21). **Decision: message placement** (`spike/s1-placement/README.md`).
+540 trials on the real binary, regraded with a revised, tested grader after review (`spike/s1-placement/regrade.mjs`, `grade-lib.mjs`). Setup: 3 seed lanes per provider; arms off, system and message; batteries for basic behavior, sensitive behavior and a held-out confirmation; 0 failed runs.
+
+Most behavior was at the ceiling in all arms on both providers: rules, facts, recency, distraction, continuation, conflict, multi-turn.
+
+**Held-out confirmation (battery 3, `gpt-6.1-sol`, n=24 per arm).** Asked to double-check a change it remembered, the model re-read the source 2/24 with the raw history, 17/24 with system placement and 6/24 with message placement. System against message: p = 0.0034. The effect varies by seed lane: one lane shows none, and in one lane message placement shifts too.
+
+**Exploratory.** On openai, both OM placements attached the remembered summary footer to answers that were not summaries (P9: 0/30 off, 24/30 system, 14/30 message). OM in either placement over-applies a remembered standing rule.
+
+**Claude.** `claude-agent/opus` showed no measurable placement difference.
+
+**Decision: message placement**, for a narrow reason. It diverged less than system placement on the held-out confirmation, it needs no provider-specific coupling, and its cost is the same. It does **not** reproduce baseline behavior (§11). Details: `spike/s1-placement/README.md`.
 
 ## 8. Phases
 
@@ -314,19 +338,20 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 
 | # | Decision |
 |---|---|
-| D9 | OM block placement is decided by a **behavioral** A/B on the real binary, not by cache numbers alone. Bryan has seen serious behavioral divergence between content in the system prompt and content outside it. Arms: system placement (on `claude-agent` through `claudeCodeInstructions`), message placement, and an OM-off baseline with the full raw history. Both `openai/gpt-6.1-sol` and `claude-agent`. Several tasks, repeated runs, per-task metrics, raw evidence kept. **Result (2026-11-30): message placement**: the only arm that matched the no-OM baseline on every measured behavior; system placement changed `gpt-6.1-sol`'s trust in its memory (22/30 re-reads against 3/30, p < 0.0001). §7.2. |
+| D9 | OM block placement is decided by a **behavioral** A/B on the real binary, not by cache numbers alone. Bryan has seen serious behavioral divergence between content in the system prompt and content outside it. Arms: system placement (on `claude-agent` through `claudeCodeInstructions`), message placement, and an OM-off baseline with the full raw history. Both `openai/gpt-6.1-sol` and `claude-agent`. Several tasks, repeated runs, per-task metrics, raw evidence kept. **Result (2026-11-30, regraded after review): message placement.** On the held-out confirmation it diverged less from the no-OM baseline than system placement (source re-reads 6/24 against 17/24, p = 0.0034, off 2/24); it needs no provider-specific coupling. Neither placement reproduces baseline behavior on openai (§7.2, §11). |
 | D10 | Yes: `experimental.sqlite_fts: true` on the Mac and agfly-1 (user config, backed up first). |
 | D11 | Install separately from `sbd-install`: its own `plugin` entry in `opencode.json`. |
 | D12 | No upstream PRs. Work only with released OpenCode plugin APIs. |
 
 ## 11. Risks
 
-- Folding the observer's system prompt into user text may lower observation quality (unmeasured). Gate: phase 7 (h).
-- `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Measured in S1.
+- **OM changes primary-model behavior on openai in either placement** (D9 A/B): it over-applies remembered standing rules (summary footer on non-summary answers: up to 24/30) and, in some seeds, shifts how often the model re-verifies remembered facts. This may come from how observations phrase standing rules, or from the OM context instructions. It is a named check in phase 2 (rule over-generalization probe) and phase 7, with the no-OM baseline as reference.
+- Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
+- `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Inferred from source; the native transition across an activation is deferred to phase 2 (S1 did not exercise it).
 - Per-step history load grows with raw size (F5). Measured in S6.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS cannot show OM status (no plugin UI source; unverified). Behavior is unaffected.
-- Global bus delivery to every location's plugin instance is inferred (S4).
+- Bus events reach every location's plugin instance (S4, F32); handlers check ownership first (§6.2).
 
 ## 12. Evidence log
 

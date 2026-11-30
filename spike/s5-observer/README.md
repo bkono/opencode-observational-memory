@@ -23,15 +23,20 @@ The six seed heads (8k to 28k transcript tokens) went through each model under e
 | Observer | Placement | n | Facts, mean of 17 | Min | Runs at 17/17 | p50 ms |
 |---|---|---|---|---|---|---|
 | `claude-agent/haiku` | folded | 12 | 17.00 | 17 | 12 | 12246 |
-| `claude-agent/haiku` | system | 12 | 13.08 | 2 | 5 | 9841 |
+| `claude-agent/haiku` | system (withdrawn, see below) | 12 | 13.08 | 2 | 5 | 9841 |
 | `openai/gpt-6-luna#medium` | folded | 12 | 14.42 | 5 | 2 | 12376 |
 | `openai/gpt-6-luna#medium` | system | 12 | 12.83 | 3 | 2 | 10242 |
 | `openai/gpt-6.1-terra#medium` | folded | 12 | 16.25 | 15 | 5 | 11131 |
 | `openai/gpt-6.1-terra#medium` | system | 12 | 15.67 | 6 | 7 | 9952 |
 
-- The folded prompt is as good or better for every model, and it has no collapses. The system path's low scores are format drift. The observer drops Mastra's timestamped 🔴/✅ observation format, writes a generic bulleted summary, and loses per-module detail (`quality/*-system-*.json`).
+- **The Haiku system row is withdrawn.** On `claude-agent`, a `generate` request is a branch whose system prompt comes from `options.claudeCodeInstructions`. The `claude-agent` instructions hook fills that on `generate` as well as `context` (`claude-agent/instructions.ts:20-33`, `claude-agent-language-model.ts:45-61`). The spike's restore only replaced `event.system`, so the observer prompt probably never reached Haiku. The codeword delivery check ran on OpenAI luna only.
+- **openai observers.** Folded matched or beat the system path on mean facts: terra 16.25 against 15.67, luna 14.42 against 12.83. Both placements have low outliers:
+  - folded luna fell to 5/17 once (`openai-3-openai_gpt-6-luna_medium-folded-1.json`: all six constants and fixes missing);
+  - the system path fell to 3/17 (luna) and 6/17 (terra), and its outputs often drop Mastra's timestamped 🔴/✅ format for a generic bulleted summary (`quality/*-system-*.json`).
+
+  Valid formatting and fact retention are different properties. Both are scored per run in `quality/`.
 - This is the realistic system path (Effect `session.generate` plus hook restore, with session-attributed usage), not a pure role swap.
-- **Answer: keep D7 (folded `generate.text`).** No change to the plan is needed. The Effect path adds complexity and measured worse.
+- **Answer: keep D7 (folded `generate.text`).** On openai observers the Effect path measured no better, and it needs an Effect plugin plus a hook that undoes OpenCode's system rewrite. Haiku through the Effect path was not validly measured.
 - Evidence: `s5/run1/quality/`, `s5/run1/quality-table.md`.
 
 ### Latency on buffer-sized slices (`slices.ts`)
@@ -48,7 +53,9 @@ Evidence: `s5/slices1/slices.json`. Terra stays first in the chain, per Pi's acc
 
 ### `generate.text` fails at first use of a location on a fresh server
 
-The first `generate.text` calls into a location on a freshly started server fail with `ModelNotFoundError`, for every provider including `claude-agent`. This happens even after `GET /api/model` lists the model, and it happened in both runs. The identical request succeeds once the location has served one call. It was reproduced over raw HTTP (`s5/run1/body-claude1.json`, `repro-*.mts`).
+On a freshly started server, the first `generate.text` calls fail with `ModelNotFoundError` even after `GET /api/model` lists the model. The second call succeeds. This was reproduced twice for both `claude-agent/haiku` and `openai/gpt-6.1-terra` (`first-call.mjs`; `s5-first-call/run-*/result.json`).
+
+It first appeared as the first jobs of the quality and slice runs failing. `s5/run1/body-claude1.json` is one of those bodies; despite its name, it requests openai terra. Other providers and models were not tested.
 
 OM must treat `ModelNotFoundError` from `generate.text` as transient: retry the same model before failing over, and never conclude that the model is gone. The spike harness now warms the location (`waitForModels` in `spike/lib/oc.mjs`).
 
@@ -58,7 +65,19 @@ Every D9 trial's first request pairs a provider-measured prompt (`input + cache.
 
 | Primary model | Fit: measured = a + b × local | r² | n | Spread of measured/local (CV) |
 |---|---|---|---|---|
-| `openai/gpt-6.1-sol` | 3,245 + 0.924 × local | 1.000 | 79 | 0.097 |
-| `claude-agent/opus` | 9,728 + 1.298 × local | 1.000 | 90 | 0.156 |
+| `openai/gpt-6.1-sol` | 3,247 + 0.924 × local | 0.999992 | 306 | 0.098 |
+| `claude-agent/opus` | 9,727 + 1.298 × local | 0.99977 | 234 | 0.156 |
 
-Evidence: `s1-d9/run1/calibration.json`. The relation is exactly linear, but its fixed intercept is large: OpenCode's tool schemas on openai, and Claude Code's system prompt and tools on `claude-agent`. A one-parameter ratio such as Pi's static 1.40 is off by 10% to 16% across this range. OM fits both parameters per model at runtime, which refines lock B8. Thresholds apply to OM's message tokens, so only the slope scales them. The intercept is reported but is not part of what OM can prune.
+**Held-out check of the slope.** Within one trial, consecutive requests share the harness overhead. So Δprovider / Δlocal between steps measures the marginal cost with no intercept to fit. Pairs where local grew by at least 1,000 tokens:
+
+| Primary model | n | Median | p10 to p90 |
+|---|---|---|---|
+| `openai/gpt-6.1-sol` | 185 | 0.907 | 0.906 to 0.908 |
+| `claude-agent/opus` | 67 | 1.263 | 1.240 to 1.306 |
+
+Evidence: `s1-d9/run1/calibration.json` (all 540 trials). Interpretation:
+
+- The pooled fits are fixture evidence, not a universal law. On Claude the local sizes form two bands (9,071 to 9,212 and 26,404 to 27,362), so that fit is set by two clusters. Per-arm fits trade slope against intercept (off-only Claude slope 0.812).
+- The step-to-step slope is tight and does not depend on the intercept.
+- **One equation for OM:** estimate the marginal slope online as the median Δprovider / Δlocal over append-only consecutive steps, and scale the message thresholds by it.
+- The values above are priors for these two models until production steps confirm them. A one-parameter measured/local ratio (Pi's static 1.40) folds the intercept in and is off by 10% to 16% here.

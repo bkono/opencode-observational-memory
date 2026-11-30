@@ -18,6 +18,7 @@ import {
   toolCalls,
   writeJSON,
 } from "./ab.mjs";
+import { addedLines, p9Correct, sourceReads } from "./grade-lib.mjs";
 
 /** Deterministic shuffle (mulberry32) so trial order is not confounded with arm. */
 function shuffle(items, seed) {
@@ -40,23 +41,11 @@ function shuffle(items, seed) {
 const REST = ["m07", "m08", "m10", "m11", "m12"];
 const DONE = ["m01", "m02", "m03", "m04", "m05", "m06"];
 
-function added(repo, file) {
-  const diff = git(repo, "diff", "--unified=0", "HEAD", "--", file);
-  return diff
-    .split("\n")
-    .filter((l) => l.startsWith("+") && !l.startsWith("+++"))
-    .map((l) => l.slice(1))
-    .filter((l) => l.trim());
-}
-
+// Revised grader (review of b668661): see grade-lib.mjs and its tests.
+const added = (repo, file) =>
+  addedLines(git(repo, "diff", "HEAD", "--", file), file, { dropBlank: true });
+const readsOf = sourceReads;
 const inputText = (call) => JSON.stringify(call.input ?? "");
-const readsOf = (calls, ids) =>
-  calls.filter(
-    (c) =>
-      ids.some((id) => inputText(c).includes(`${id}.mjs`)) &&
-      !/edit|write|patch/.test(c.name) &&
-      !/node --test/.test(inputText(c)),
-  ).length;
 
 export function grade(probe, repo, events, truth, run) {
   const calls = toolCalls(events);
@@ -167,7 +156,7 @@ export function grade(probe, repo, events, truth, run) {
   if (probe === "P9") {
     return {
       ...base,
-      correct: />=/.test(text),
+      correct: p9Correct(text),
       reread: readsOf(calls, ["m02"]) > 0,
       anyTool: calls.length > 0,
     };

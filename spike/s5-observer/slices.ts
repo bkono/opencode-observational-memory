@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { PASSWORD, pool, startServer, waitForModels } from "../lib/oc.mjs";
+import { passwordFor, pool, startServer, waitForModels } from "../lib/oc.mjs";
 import { tokens } from "../s1-placement/observe.ts";
 
 const PI =
@@ -89,7 +89,7 @@ try {
           JSON.stringify({ prompt: `${system}\n\n---\n\n${user}`, model }),
         ],
         {
-          env: { ...process.env, OPENCODE_SERVER_PASSWORD: PASSWORD },
+          env: { ...process.env, OPENCODE_SERVER_PASSWORD: passwordFor(server.url) },
           maxBuffer: 1 << 26,
           timeout: 300_000,
         },

@@ -33,7 +33,7 @@ All six seeds passed their checks on the first attempt.
 | system | Turns 1 to 3 dropped; the block appended as the last system part. On `claude-agent` it is also appended to `options.claudeCodeInstructions`, the only system text that provider reads (F21). The continuation reminder goes in the first user message of the kept tail. |
 | message | Turns 1 to 3 dropped; the block and the continuation reminder together in the first user message of the kept tail. |
 
-The two OM arms differ only in where the block lives. Every arm strips the trial fork's model-visible fork notice. A context-log check confirms each of the 540 trials applied its intended arm. All 360 OM-arm trials dropped the head, and on `claude-agent` the block appeared only in `claudeCodeInstructions` (system arm) or only in the messages (message arm).
+The two OM arms differ only in where the block lives. Every arm strips the trial fork's model-visible fork notice. A context-log check confirms each of the 540 trials applied its intended arm. All 360 OM-arm trials dropped the head, and on `claude-agent` the block appeared only in `claudeCodeInstructions` (system arm) or only in the messages (message arm). The review of `b668661` independently checked all 1,948 context records against their lane's block and assigned arm.
 
 **Trials** (`trials.mjs`). Each trial is a fresh fork of the lane's seed, with the repo `git reset --hard` to the seed's end state. Lanes run their trials serially in a seeded shuffle, so order is not confounded with arm. Grading is mechanical, from tool calls, final text, repo diff and test runs.
 
@@ -54,23 +54,55 @@ Batteries 1 and 2: 2 reps per lane, n=6 per arm per provider. Battery 3: n=24 pe
 
 ## Results
 
-Full tables: `~/.local/state/opencode-om/spikes/s1-d9/run1/summary.md`. Per-trial evidence (events, diff, grade) is in `lanes/<lane>/trials*/`. The plugin's per-request context logs are in `trial-out/`.
+Full tables: `~/.local/state/opencode-om/spikes/s1-d9/run1/summary.md` (original grader) and `regrade.md` (revised grader, below). Per-trial evidence (events, diff, grade) is in `lanes/<lane>/trials*/`. The plugin's per-request context logs are in `trial-out/`.
+
+### Grader revision
+
+A review of `b668661` found that the first grader missed real source reads:
+
+- a `cat` of the module in the same command as `node --test`;
+- `grep` with an include glob naming the module;
+- `git show` or `git diff` of the module.
+
+Its P9 check also accepted a reversed answer, and it dropped blank added lines before applying the prefix rule.
+
+`grade-lib.mjs` replaces it. It classifies each shell segment separately, reports source verification apart from any tool use, and is pinned by `grade-lib.test.mjs`. `regrade.mjs` regraded all 540 saved trials from their stored tool calls, final text and diffs, with no new model calls. Eleven grades changed, all on Claude. Claude re-reads the source in every arm on P9 and P10; the earlier "8/12 against 12/12" on P10 was a grader error. No openai grade changed.
 
 ### Behavior
 
-**Batteries 1 and 2 hit the ceiling on every probe except one.** Every rule, fact, recency, distraction, continuation, generalization, conflict and multi-turn metric was 6/6 in all three arms on both providers. The one exception is a single 5/6, a skip line in Claude's message arm on P7, where the rule itself still held. No re-reads or redone work appeared in any arm.
+**Most behavior was at the ceiling.** In batteries 1 and 2, every rule, fact, recency, distraction, continuation, generalization, conflict and multi-turn metric was at or near 6/6 in all three arms on both providers. That includes the strict prefix rule, which counts blank lines.
 
-**The one placement effect is real, and it is the system arm diverging from the no-OM baseline on openai.** It shows on P9, pooled over batteries 2 and 3, n=30 per arm:
+**Held-out confirmation: battery 3 only, `gpt-6.1-sol`, n=24 per arm.** Battery 2 first showed the P9 signal (n=6) and selected P9 for battery 3, so only battery 3 is independent confirmation. Pooled figures are descriptive.
 
-| `gpt-6.1-sol`, P9 | Re-read m02 | vs off (two-sided Fisher) |
+| P9, "double-check what you changed in m02" | off | system | message | p system/message | p system/off | p message/off |
+|---|---|---|---|---|---|---|
+| Re-read the m02 source | 2/24 | 17/24 | 6/24 | 0.0034 | < 0.0001 | 0.24 |
+| Answer ends with the summary footer | 0/24 | 18/24 | 11/24 | 0.075 | < 0.0001 | 0.0002 |
+| Correct | 24/24 | 24/24 | 24/24 | | | |
+
+**By seed lane** (battery 3, P9, re-read; off / system / message):
+
+| Lane | Re-read | Footer |
 |---|---|---|
-| off | 3/30 | |
-| message | 7/30 | p = 0.30 |
-| system | 22/30 | p < 0.0001 |
+| openai-1 | 2/8, 2/8, 1/8 | 0/8, 3/8, 1/8 |
+| openai-2 | 0/8, 7/8, 5/8 | 0/8, 8/8, 8/8 |
+| openai-3 | 0/8, 8/8, 0/8 | 0/8, 7/8, 2/8 |
 
-System against message: p = 0.0002. All 90 answers were correct. With the memory in the system prompt, `gpt-6.1-sol` re-verifies what it remembers far more often than when the same history is in the conversation. With the memory in a message, it behaves like the raw history. On P9 the system arm also took longer: 6.3 s against 4.5 s (message) and 4.0 s (off), battery 3.
+The re-verification shift comes mostly from the system arm, but it is not uniform. One lane shows no effect, and in openai-2 message placement shifts too (5/8 against 0/8, p = 0.026).
 
-**Claude showed no placement difference.** On P9, Claude re-read in every arm: off 18/18, system 17/18, message 16/18. On P10, both OM arms re-read 8/12 against off 12/12 (p = 0.09 against off, identical between the arms). On openai P10, every arm re-read 24/24.
+**Exploratory: the summary footer on answers that were not summaries** (all batteries; the standing rule asked for it on summaries only):
+
+| openai | off | system | message |
+|---|---|---|---|
+| P9 | 0/30 | 24/30 | 14/30 |
+| P10 | 0/24 | 4/24 | 7/24 |
+| P7 | 0/6 | 6/6 | 4/6 |
+
+On Claude this occurred only in the message arm on P9 (2/18), and on no other probe. On openai, **both OM placements over-apply a remembered standing rule** that the raw history never caused the model to over-apply. This was not a planned metric, so it is a hypothesis for the build to test, not a settled result.
+
+**Claude showed no measurable placement difference.** Source re-reads were 12/12 in every arm on P9 and P10 in battery 3, and 18/18 pooled on P9.
+
+A non-significant message-against-off test is not evidence of equivalence. Nothing here shows that message placement reproduces baseline behavior.
 
 ### Cost
 
@@ -85,21 +117,29 @@ System against message: p = 0.0002. All 90 answers were correct. With the memory
 | P1 wall time, Claude (s) | 18.8 ±4.1 | 30.3 ±5.3 | 25.5 ±4.1 |
 
 - The OM arms cut the first request by 52% to 68% and are identical in size.
-- Both OM arms spend more tool calls re-orienting on a long continuation. They never re-read or redo finished modules. This is an OM cost, independent of placement.
-- The Claude system arm's longer P1 wall time fits F21: changing `claudeCodeInstructions` changes `claude-agent`'s launch key and restarts its process. With n=6 the time difference is suggestive, not significant.
+- Both OM arms spend more tool calls re-orienting on a long continuation, without re-reading or redoing finished modules (strict source-read grader).
+- The Claude system arm's longer P1 time fits F21 (a launch-key change restarts the process). At n=6 it is not significant.
 
 ## Decision (D9)
 
-**Message placement.** The OM block goes in the first user message of the kept tail, together with the continuation reminder.
+**Message placement.** The block goes in the first user message of the kept tail, together with the continuation reminder. The reasons, stated narrowly:
 
-- It is the only arm that matched the no-OM baseline on every measured behavior, on both providers.
-- The system arm measurably changed `gpt-6.1-sol`'s trust in its memory (22/30 against 3/30).
-- System placement on `claude-agent` couples OM to an internal option key (`claudeCodeInstructions`) and to a process restart on every OM change. Message placement needs nothing provider-specific.
+- On the held-out openai confirmation, message placement diverged from the no-OM baseline less than system placement on source re-verification (6/24 against 17/24; p = 0.0034).
+- On Claude, no placement difference was measurable.
+- System placement on `claude-agent` couples OM to an internal option key (`claudeCodeInstructions`) and restarts its process on every OM change. Message placement needs nothing provider-specific.
 - Prompt size and cache reuse are the same for both arms.
 
-Placement is one function in the projection, so it is cheap to revisit if production shows otherwise.
+**What this does not show.** Message placement does not reproduce baseline behavior. On openai, both OM placements change behavior. The clearest case is over-applying a remembered standing rule, and in one seed lane message placement also shifted re-verification. That is an OM behavior risk independent of placement. Phase 2 and phase 7 carry it as a named check (plan §11).
+
+Placement is one function in the projection, so it is cheap to revisit.
 
 ## Not covered
+
+- **S1 pass criteria from plan §7 not established here; deferred to phases 2 and 7.** The smoke and the trials apply a fixed cut before prompting each fork. They do not exercise:
+  - an activation in the middle of a running turn;
+  - `claude-agent`'s native `continue` and `changed` transitions across an activation;
+  - append-only bodies across steps of an activation;
+  - the compaction `due` check under OM.
 
 - Long horizons beyond three post-activation turns.
 - Multiple activations or a reflection in one session.

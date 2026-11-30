@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { PASSWORD, pool, prompt, sessionOf, startServer, waitForModels } from "../lib/oc.mjs";
+import { passwordFor, pool, prompt, sessionOf, startServer, waitForModels } from "../lib/oc.mjs";
 import { observerPrompt, tokens } from "../s1-placement/observe.ts";
 
 const PI =
@@ -84,7 +84,7 @@ async function folded(model: Ref, system: string, user: string) {
       JSON.stringify({ prompt: `${system}\n\n---\n\n${user}`, model }),
     ],
     {
-      env: { ...process.env, OPENCODE_SERVER_PASSWORD: PASSWORD },
+      env: { ...process.env, OPENCODE_SERVER_PASSWORD: passwordFor(server.url) },
       maxBuffer: 64 * 1024 * 1024,
       timeout: 300_000,
     },

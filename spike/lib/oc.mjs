@@ -1,20 +1,31 @@
 // Throwaway spike helpers: a private OpenCode server with spike plugins, driven through the CLI.
 import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdirSync, openSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
-export const PASSWORD = "om-spike-local";
+// Each server gets a random password; clients look it up by URL.
+const passwords = new Map();
+export const passwordFor = (url) =>
+  passwords.get(url) ?? process.env.OPENCODE_SERVER_PASSWORD ?? "";
+
+const listening = (port) =>
+  new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => resolve(false));
+  });
 
 /** Starts `opencode serve` with an isolated config dir that loads the given plugin dirs. */
 export async function startServer({ dir, port, plugins, env = {}, experimental }) {
-  try {
-    await api(`http://127.0.0.1:${port}`, "GET", "/api/session?limit=1");
-    throw new Error(`port ${port} already serves OpenCode; stop that server first`);
-  } catch (error) {
-    if (String(error.message).startsWith("port ")) throw error;
-  }
+  if (await listening(port)) throw new Error(`port ${port} is in use; stop that server first`);
+  const password = randomBytes(24).toString("base64url");
   const config = path.join(dir, "config");
   mkdirSync(config, { recursive: true });
   writeFileSync(
@@ -28,12 +39,13 @@ export async function startServer({ dir, port, plugins, env = {}, experimental }
       ...process.env,
       ...env,
       OPENCODE_CONFIG_DIR: config,
-      OPENCODE_SERVER_PASSWORD: PASSWORD,
+      OPENCODE_SERVER_PASSWORD: password,
     },
     stdio: ["ignore", log, log],
     detached: true,
   });
   const url = `http://127.0.0.1:${port}`;
+  passwords.set(url, password);
   for (let i = 0; i < 60; i++) {
     try {
       await api(url, "GET", "/api/session?limit=1");
@@ -52,7 +64,7 @@ export async function startServer({ dir, port, plugins, env = {}, experimental }
   throw new Error(`server on ${port} did not start; see ${dir}/server.log`);
 }
 
-const cliEnv = () => ({ ...process.env, OPENCODE_SERVER_PASSWORD: PASSWORD });
+const cliEnv = (url) => ({ ...process.env, OPENCODE_SERVER_PASSWORD: passwordFor(url) });
 
 /**
  * A fresh server answers before its model catalog has loaded; calls in that window fail with
@@ -86,7 +98,10 @@ export async function waitForModels(url, models, timeoutMs = 120_000) {
 export async function api(url, method, route, body) {
   const args = ["api", "--server", url, method, route];
   if (body !== undefined) args.push("-d", JSON.stringify(body));
-  const { stdout } = await run("opencode", args, { env: cliEnv(), maxBuffer: 512 * 1024 * 1024 });
+  const { stdout } = await run("opencode", args, {
+    env: cliEnv(url),
+    maxBuffer: 512 * 1024 * 1024,
+  });
   return stdout.trim() ? JSON.parse(stdout) : undefined;
 }
 
@@ -100,7 +115,7 @@ export async function prompt(url, { cwd, session, model, text, timeoutMs = 20 * 
   try {
     const { stdout, stderr } = await run("opencode", args, {
       cwd,
-      env: cliEnv(),
+      env: cliEnv(url),
       maxBuffer: 512 * 1024 * 1024,
       timeout: timeoutMs,
     });

@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L1** (2026-11-30). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L2** (2026-11-30). A proposed **L3** awaits Bryan (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -29,7 +29,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B5 | Reflection: background from 20,000 observation tokens, activation at 40,000, blocking at 44,000. | `engine.ts:237-277` | keep | H | `units.test.ts:245` |
 | B6 | The observer sees about 1,000 tokens of prior observations, truncated so 🔴 and ✅ lines are kept. | `observer.ts:77`, `upstream/truncate.ts` | keep | H | `parity.test.ts` |
 | B7 | Tool results are capped at 5,000 tokens in the observer transcript. String argument preview 400 chars, argument JSON 2,000 chars, reasoning 2,000 chars. | `transcript.ts:29-31,167` | keep | H | `units.test.ts:90` |
-| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | change: a runtime fit of provider usage against OM's local count of the exact projected request, smoothed and clamped, replacing the static per-model divisor (Opus 5.5 ÷ 1.40). | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
+| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | change: an online per-model marginal slope (median Δprovider / Δlocal over append-only steps) replaces the static per-model divisor (Opus 5.5 ÷ 1.40); priors from S5 (plan §6.5, F30). | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
 
 ## Observation lifecycle
 
@@ -102,8 +102,8 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
-| B51 | Going back in history (Pi `/tree`) restores that point's memory. Background results from the old history are dropped. | `runtime.ts:251-261`, `state.ts:107` | change: anchored records plus the revert event (plan §6.8) | D3, H | regression 4 |
-| B52 | A fork carries the memory of its fork point. | branch replay | change: copy and remap in the `fork` hook | H | new |
+| B51 | Going back in history (Pi `/tree`) restores that point's memory. Background results from the old history are dropped. | `runtime.ts:251-261`, `state.ts:107` | change: anchored records plus the revert event (plan §6.8). **Gated:** revert-before-next-hook ordering is unproven (S4); a phase-4 test commits a revert and prompts immediately after. | D3, H | regression 4 |
+| B52 | A fork carries the memory of its fork point. | branch replay | change: copy and remap in the `fork` hook. **Gated:** after a compaction no released API maps pre-checkpoint anchors (S4, F31); a phase-4 plugin-only compacted-fork test decides whether parity holds or is reported as partial. | H | new |
 | B53 | OM never runs in subagent sessions. | pi-minions path filter, `subsessions/manager.ts:35-44` | change: checked inside OM by session identity (`parentID`). `om_recall` is removed for subagents. | H | new |
 | B54 | Raw history is never deleted, only omitted from the model's context. | design | keep (host rows; compaction never deletes) | H, D4 | n/a |
 
@@ -145,3 +145,10 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 - **L1** (2026-11-30): initial lock. Open P rows: B24, B61, B62, B64.
 - **L2** (2026-11-30): B30 placement decided by D9 (Bryan required a behavioral measurement; the A/B in plan §7.2 chose message placement).
+- **L3, proposed, awaiting Bryan.** OpenCode's native compaction (S2, F33) makes two kept rows impossible to hold on a compaction turn:
+  - **B33** (the newest request stays raw): on a compaction, the kept tail, including the triggering request, is rendered as checkpoint text.
+  - **B55** (memory up to date before compaction): background precompute runs the hook on an earlier prefix and reuses the result at commit, so units after that prefix enter the checkpoint unobserved.
+
+  Proposed: keep both rows, with the exception "except across a native compaction turn (provider switch without an anchor, overflow, manual `/compact`, precompute reuse)". OM does what it can within that: preparation and publication are separate, and a cancelled compaction commits nothing (B56, plan §6.7).
+
+  The alternative is `compaction.auto: false`, which avoids the exception but disables overflow recovery (D5 rejected it). Until Bryan decides, B33 and B55 stand unchanged and the compaction path waits on his decision.

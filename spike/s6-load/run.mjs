@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getEncoding } from "js-tiktoken";
-import { PASSWORD, startServer } from "../lib/oc.mjs";
+import { passwordFor, startServer } from "../lib/oc.mjs";
 import { bulk, tool } from "./plugin/fixture.ts";
 
 const model = { providerID: "simulation", id: "gpt-sim-model" };
@@ -75,7 +75,7 @@ const server = await startServer({
   env: { OM_S6_HOOKS: hookFile },
 });
 const headers = {
-  authorization: `Basic ${Buffer.from(`opencode:${PASSWORD}`).toString("base64")}`,
+  authorization: `Basic ${Buffer.from(`opencode:${passwordFor(server.url)}`).toString("base64")}`,
   "content-type": "application/json",
 };
 const api = async (method, route, body) => {
