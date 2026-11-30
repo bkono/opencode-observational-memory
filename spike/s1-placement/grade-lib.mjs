@@ -35,8 +35,20 @@ const unquote = (w) => w.replace(/^['"]|['"]$/g, "");
  */
 function searchReads({ pattern, targets, include }, id) {
   if (targets.some((t) => namesSource(t, id)) || (include && namesSource(include, id))) return true;
-  if (include && /\.test\./.test(include)) return false;
+  // An include filter must admit the module's file name (`m02.mjs`), e.g. `*.mjs`; `AUDIT.md` and
+  // `*.test.mjs` do not.
+  if (include && !globAdmits(include, `${id}.mjs`)) return false;
   return targets.some((t) => SOURCE_ROOT.test(t)) && mentions(pattern, id);
+}
+
+/** Whether a simple file glob (`*`, `?`, `{a,b}`) matches a file name. */
+function globAdmits(glob, file) {
+  const body = unquote(glob)
+    .replace(/[.+^$()|[\]\\]/g, "\\$&")
+    .replace(/\{([^}]*)\}/g, (_, alts) => `(${alts.split(",").join("|")})`)
+    .replace(/\*/g, "[^/]*")
+    .replace(/\?/g, "[^/]");
+  return new RegExp(`(^|/)${body}$`, "i").test(file);
 }
 
 /** Whether one tool call reads the content of module `id`'s source (not only its test, not a listing). */
@@ -60,13 +72,19 @@ export function readsSource(call, id) {
     return segments(String(input.command ?? "")).some((segment) => {
       if (SHELL_SEARCH.test(segment)) {
         // Options are skipped; the first operand is the pattern, the rest are targets (none: cwd).
-        const operands = segment
-          .split(/\s+/)
-          .slice(1)
-          .filter((w) => !w.startsWith("-"))
-          .map(unquote);
+        const words = segment.split(/\s+/).slice(1);
+        // `--include=G`, `--glob=G`, `-g G` restrict the files searched.
+        let include;
+        const operands = [];
+        for (let i = 0; i < words.length; i++) {
+          const w = words[i] ?? "";
+          const eq = /^--(?:include|glob)=(.*)$/.exec(w);
+          if (eq) include = eq[1];
+          else if (w === "-g" || w === "--glob" || w === "--include") include = words[++i];
+          else if (!w.startsWith("-")) operands.push(unquote(w));
+        }
         const [pattern = "", ...targets] = operands;
-        return searchReads({ pattern, targets: targets.length ? targets : ["."] }, id);
+        return searchReads({ pattern, targets: targets.length ? targets : ["."], include }, id);
       }
       return SHELL_READ.test(segment) && namesSource(segment, id);
     });

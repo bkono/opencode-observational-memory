@@ -62,6 +62,24 @@ describe("readsSource", () => {
       ),
     ).toBe(false);
   });
+  it("does not count searches whose include filter excludes the module file", () => {
+    expect(
+      readsSource(
+        { name: "grep", input: { pattern: "m02", path: ".", include: "AUDIT.md" } },
+        "m02",
+      ),
+    ).toBe(false);
+    expect(readsSource(shell("rg --glob='*.test.mjs' m02 ."), "m02")).toBe(false);
+  });
+  it("counts searches whose include filter admits the module file", () => {
+    expect(
+      readsSource(
+        { name: "grep", input: { pattern: "M02_", path: "src", include: "*.mjs" } },
+        "m02",
+      ),
+    ).toBe(true);
+    expect(readsSource(shell("grep -rn --include='*.{mjs,ts}' M02_ src/"), "m02")).toBe(true);
+  });
   it("counts a structured grep over the sources whose pattern names the module", () => {
     expect(
       readsSource({ name: "grep", input: { pattern: "M04_STATUS", path: "src/modules" } }, "m04"),
