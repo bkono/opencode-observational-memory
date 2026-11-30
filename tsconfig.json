@@ -13,5 +13,5 @@
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true
   },
-  "include": ["src", "spike", "vitest.config.ts"]
+  "include": ["src", "vitest.config.ts"]
 }

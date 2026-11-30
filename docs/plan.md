@@ -1,6 +1,6 @@
 # Observational Memory for OpenCode v2: rebuild plan
 
-**Status:** Planned 2026-11-30. Decisions D1 to D8 locked by Bryan the same day. No code written yet.
+**Status:** Phase 0 complete 2026-11-30 (reset, scaffold, lock, spikes S1 to S6, D9 measured). Decisions D1 to D12 recorded.
 **Repo:** `bkono/opencode-observational-memory` (to be reset, D1).
 **Behavioral reference:** `bkono/sbd-pi-extensions` `packages/pi-om-extension` (Pi OM v2), itself a port of `@mastra/memory@1.41.0`.
 **Target host:** OpenCode v2.4.3 (installed binary; source at tag `v2.4.3`, commit `4e517ca498`).
@@ -10,9 +10,9 @@ This file is the canonical plan; `docs/lock.md` is the behavior lock it builds t
 
 ## Resume here
 
-1. Reset the repo (D1), scaffold the package (D2).
-2. Run spikes S1 to S6 (§7). Each settles a design point marked *spike* below. Do not build past a spike that is still open.
-3. Build phases 1 to 7 (§8), each with its done-predicate, review and verifier.
+Phase 0 is done (2026-11-30): repo reset (D1), scaffold (D2), lock L2, `sqlite_fts` on both machines (D10), spikes S1 to S6 with results in §7.1 and D9 decided in §7.2.
+
+Next: phase 1 (engine core, §8). Open items for Bryan: the P rows in `docs/lock.md` (B24, B61, B62, B64) and a license for this public repo (none yet; vendored Mastra code is Apache-2.0 and needs its headers kept).
 
 ## 1. Goal and done-predicate
 
@@ -66,7 +66,7 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F12 | Revert is staged, then hard-deletes rows with `seq >= boundary` on commit. No hook; event `session.revert.committed {to}`. | R `schema/src/session-event.ts:651-662`; I `projector.ts:1150-1181` |
 | F13 | `ctx.experimental.generate.text({prompt, model})` is stateless, runs no session hooks, resolves host auth (OAuth included), and folds a stream internally. `model` is a `Model.Ref` object `{providerID, id, variant?}`. | R `core/src/generate.ts:151-189`, `protocol/src/groups/generate.ts:26-35`, `schema/src/model.ts:20-40` |
 | F14 | Live: `generate.text` on Codex subscription, `openai/gpt-6.1-terra#medium` 2.75s and `openai/gpt-6-luna` 1.47s; on Claude subscription, `claude-agent/haiku` 2.16s. Trivial prompts. | L (2026-11-30, `opencode api POST /api/experimental/generate/text`) |
-| F15 | The promise adapter decodes `session.generate` input against `{prompt}`, so `history`, `system`, `model` are unreachable from a promise plugin even though core supports them. | R `plugin/src/promise/adapter.ts:299-320`, `protocol/src/groups/session.ts:709-711`, `core/src/session/generate.ts:41-51` |
+| F15 | The promise adapter decodes `session.generate` input against `{prompt}`, so `history`, `system`, `model` are unreachable from a promise plugin even though core supports them. **Verified live (S5a):** the call ran on the session's model with full history and OpenCode's agent prompt. | R `plugin/src/promise/adapter.ts:299-320`, `protocol/src/groups/session.ts:709-711`, `core/src/session/generate.ts:41-51`; L `spikes/s5a-passthrough` |
 | F16 | `ctx.storage` is `get`/`set`/`remove`/`scan` over JSON values in a global SQLite KV, namespaced per plugin. No compare-and-set. | R `plugin/src/promise/storage.ts`; I `core/src/plugin/host.ts:683-707`, `core/src/kv.ts:92` |
 | F17 | `ctx.session.context({sessionID})` returns messages after the last compaction, with tool calls and reasoning. Full-history endpoints (`session.messages`, `log`, `export`) are not on the plugin ctx. | I `protocol/src/groups/session.ts:577-585`, `promise/adapter.ts:680-717` |
 | F18 | Native `opencode.session.search` and `opencode.session.read` tools read raw history including before compaction ("Read messages from one session, including history from before compaction"). Code-mode tools, registered only when flag `sqlite_fts` is on. Flags are off in release builds unless named in `experimental.<key>` or `OPENCODE_FLAGS`. Bryan's configs set only `experimental.todo`. | R `core/src/tool/plugin/session-search.ts:55-94`, `schema/src/config/flag.ts:7-34`, both `opencode.json` files |
@@ -78,8 +78,15 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F24 | Server plugins have no UI API. Status reaches clients through `ctx.rpc` plus a `./tui` plugin entry (footer slot, toasts) and a `./gui-experimental` bundle (desktop). No iOS client source in the tree. | I `plugin/goal.ts:47-59`, `tui/context.ts:276-287,497-546`, `protocol/src/groups/plugin.ts:38` |
 | F25 | `experimental.idle` hook fires before the session goes idle after model work (not after interrupt, failure or manual compaction). Step and execution ends are events: `session.step.ended`, `session.execution.succeeded`. | I `plugin/src/effect/session.ts:190-205`, `schema/src/session-event.ts` |
 | F26 | One plugin instance per location per server; storage and bus are global. | I `core/src/plugin.ts:315-320`, `bus.ts:208`, `kv.ts:92` |
-| F27 | **Correction (2026-11-30):** the CLI resolves a plugin's `effect` and `@opencode/plugin` imports to the host's own module instances, so an Effect plugin shares the host runtime. An Effect plugin's `ctx.session.generate` reaches core `SessionGenerate` with `history:false`, `system` and `model` passed through (untyped). This path fires the `generate` hook and adds usage to the session. The earlier "no module aliasing" note was an investigator inference and is wrong. | R `packages/plugin/README.md` (Packaging And Runtime `effect`), `core/src/session.ts:514-518`, `core/src/session/generate.ts:41-51` |
+| F27 | **Correction (2026-11-30):** the CLI resolves a plugin's `effect` and `@opencode/plugin` imports to the host's own module instances, so an Effect plugin shares the host runtime. An Effect plugin's `ctx.session.generate` reaches core `SessionGenerate` with `history:false`, `system` and `model` passed through (untyped). This path fires the `generate` hook and adds usage to the session. The earlier "no module aliasing" note was an investigator inference and is wrong. **Live (S5a):** `history:false` and `model` pass through, but the built-in `optimize` and `identity` hooks replace `system[0]` on `generate` requests; only a config-loaded plugin's own `generate` hook (it runs after the built-ins) can restore the intended system. | R `packages/plugin/README.md` (Packaging And Runtime `effect`), `core/src/session.ts:514-518`, `core/src/session/generate.ts:41-51` |
 | F28 | OpenCode's runtime is Bun 1.4.4 and loads TypeScript plugin sources directly; a local directory plugin resolves `exports["./server"]`. | R binary strings; `packages/plugin/src/host.ts:24-66` |
+| F29 | The first `generate.text` calls into a location on a freshly started server fail with `ModelNotFoundError` (every provider, `claude-agent` included), even after `GET /api/model` lists the model; the same request succeeds once the location has served a call. | L S5 (`spike/s5-observer/README.md`) |
+| F30 | Provider-measured prompt tokens are exactly linear in OM's local o200k count of the projected request, with a large fixed intercept: `openai/gpt-6.1-sol` 3,245 + 0.924 × local; `claude-agent/opus` 9,728 + 1.298 × local (messages plus `claudeCodeInstructions`). r² = 1.000, n = 79 and 90. | L S5 calibration (`spike/s5-observer/README.md`) |
+| F31 | Fork message ids are `msg_<forkEventID without evt_>_<seq>`; the suffix is the source and destination SQLite `seq`, not the list index. Forks copy settled rows (not unfinished assistants, running shells or running compactions), including rows before a compaction checkpoint. The fork notice is queued and delivered on first wake as a `synthetic` row; a nested fork copies it under an ordinary id. | L S4 (`spike/s4-fork-revert/README.md`) |
+| F32 | Bus events reach every location's plugin instance: one `session.revert.committed` was delivered to the owner and to a second location. The commit event carries no location. Revert commit deletes the boundary row and every later row; stage and clear delete nothing. | L S4 |
+| F33 | A compaction `result` with `metadata.keepID` is honored for manual, automatic and background-precompute compaction: one checkpoint, zero summarizer sends, no repeat. The kept tail, including an automatic trigger's own request, is rendered as text inside one checkpoint user message. Background precompute's hook sees only an earlier prefix and is not re-run at commit. Compaction folds a pending instruction update into the standalone instruction part. | L S2 (`spike/s2-compaction/README.md`) |
+| F34 | `ctx.storage`: p95 set 0.10 to 0.17 ms at 20 KiB, 0.44 to 0.50 ms at 200 KiB, round trips to 64 MiB, survives restart; scans page at 100 (max 1,000) with an exclusive `after` cursor. | L S3 (`spike/s3-storage/README.md`) |
+| F35 | Tool completion to the next `context` hook grows from about 3 ms (200k stored tokens) to 7 to 10 ms p50, 13 ms p95 (2M); `ctx.session.context` 0.9 to 5.5 ms. | L S6 (`spike/s6-load/README.md`) |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -176,9 +183,9 @@ All state is in `ctx.storage`, key prefix `om/v1/<sessionID>/`.
 | `reflection/<generation>` | observations, tokens, folded chunk ids (cumulative), base reflection id, model, task, suggestion, at, **anchor** |
 | `meta` | schema version, calibration state, backoff, last error, epoch |
 
-- **Anchor** = the id of the newest unit present when the record was written. Replay keeps a record only while its anchor is present. This reproduces Pi's branch-relative replay without a branch log: a revert that deletes the anchor removes the record and everything it implied.
+- **Anchor** = the id of the newest unit present when the record was written. OM keeps its own unit index (id, order, time; metadata only, no content) for every unit it has seen. A committed revert (`session.revert.committed {to}`, F32) drops every record anchored at or after `to` in that index. Absence from the hook's messages or `ctx.session.context` is **not** deletion: after a compaction both are windowed (S4). This reproduces Pi's branch-relative replay without a branch log.
 - Active memory = latest live reflection plus live activated chunks not folded into it, in activation order (Pi replay rule).
-- Single writer: one plugin instance per location (F26); per-session work is serialized in-process. No CAS needed (F16).
+- Single writer: one plugin instance per location (F26); per-session work is serialized in-process. No CAS needed (F16). Events reach every location's instance (F32), so an event handler first checks that the session belongs to this instance's location (`ctx.session.get` against `ctx.location`) and runs through the same per-session serialization as the hooks.
 - Writes complete before the hook that depends on them returns. An activation is applied to a request only after its record is stored, so activation and omission are atomic by construction (the omission is request-local, recomputed from state every call).
 
 ### 6.3 Projection (deterministic)
@@ -191,7 +198,7 @@ Built from `(state, visible messages, model, day)` only. Same inputs, same bytes
 4. Insert temporal markers before user messages that follow a ≥ 10-minute gap, computed over the full visible history.
 5. Remove `om_recall` from `tools` for subagents (they never reach this point; the gate returns earlier).
 
-**Placement of the OM block (decided by the D9 behavioral A/B; message placement is only the working default):** OM renders observations as the first user-role block of the kept tail, not as a system part. Reasons: `claude-agent` drops system parts added after its `pre` hook (F21), and a stable system plus tools prefix is the best cache case on API providers (F7). On `claude-agent` an OM change rewrites the head, which the provider handles as `fresh` or `changed` and replays as a checkpoint (F20), the same moment an API provider loses its cache. The alternative is a system part plus writing `options.claudeCodeInstructions` on `claude-agent` routes, which couples to an internal option key. S1 measures both; the decision is recorded here as D9.
+**Placement of the OM block (D9, decided by the behavioral A/B in §7.2: message placement):** OM renders observations as the first user-role block of the kept tail, not as a system part. Reasons: `claude-agent` drops system parts added after its `pre` hook (F21), and a stable system plus tools prefix is the best cache case on API providers (F7). On `claude-agent` an OM change rewrites the head, which the provider handles as `fresh` or `changed` and replays as a checkpoint (F20), the same moment an API provider loses its cache. The alternative is a system part plus writing `options.claudeCodeInstructions` on `claude-agent` routes, which couples to an internal option key. The A/B measured both; message placement won (§7.2).
 
 The block content, the section cache key (activated ids, reflection id, task, suggestion, day) and relative-time annotation follow Pi (§4 invariant 7).
 
@@ -210,6 +217,7 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 ### 6.5 Tokens and calibration
 
 - Local counts: o200k (`js-tiktoken`), images flat, cached per message identity.
+- Measured (F30): provider tokens are linear in local counts with a large fixed intercept (tool schemas; Claude Code's own prompt on `claude-agent`). The fit is two-parameter per model (slope and intercept); only the slope scales OM's message thresholds. Samples from a narrow prompt-size range make slope and intercept trade off (per-arm fits in S5 disagree), so the online fit starts from a prior (the F30 values, else 1.0 and 0) and moves only once samples span a wide enough range.
 - Calibration: OpenCode records provider usage per assistant message (`input + cache.read + cache.write`, F8). OM knows the exact projected request it sent, so it fits a per-model ratio (provider tokens / local count of the projected request), smoothed and clamped, and scales the message thresholds by it. This replaces Pi's static 1.40 Opus table. On `claude-agent` the measured prompt includes Claude Code's own system prompt and tools; the fit is on the message portion only (subtract the first-request baseline). *Spike S5.*
 - Cache TTL: `model.cache.ttl` when configured, else the Mastra table; last activity = latest assistant message time or the latest warming request OM shaped (F23).
 
@@ -230,10 +238,16 @@ The `compaction` hook, for every trigger:
 
 Fires in practice on a provider switch with no same-provider anchor (F8), on overflow, on manual `/compact`, and in background precompute near the ceiling. After it, the kept tail is text in the checkpoint (F10); OM treats the checkpoint message as an id-bearing unit.
 
+Measured in S2 (F33):
+
+- The kept tail, including an automatic compaction's own triggering request, becomes text inside the checkpoint. B33 (the latest request stays raw) cannot hold through a compaction by `keepID` alone. OM sets `keepID` to the first unobserved unit and accepts that the protected request becomes checkpoint text on the rare compaction turn; the model followed it in both S2 trials. Revisit only if a live run shows the model ignoring it.
+- Background precompute calls the hook early, on a prefix, and reuses the result at commit without calling it again. OM's result must therefore be valid for any later commit: a pointer summary plus a `keepID` no later than the first unobserved unit at hook time.
+- Compaction moves pending instruction updates into the standalone instruction part, a prefix change OM does not cause and does not need to handle.
+
 ### 6.8 Fork and revert
 
 - **Revert:** anchors (§6.2) drop records written after the revert point; the `session.revert.committed` event bumps the epoch so in-flight results are discarded.
-- **Fork:** in `session.hook("fork")`, read `fork.sessionID` and the boundary, map source unit ids to fork unit ids by position over the shared prefix (checked by role and a content hash), and copy every record whose anchor maps. Records whose anchor is past the boundary are dropped. *Spike S4.*
+- **Fork:** in `session.hook("fork")`, read `fork.sessionID` and the boundary, and map source unit ids to fork ids through the stored `seq` (the fork id suffix, F31), falling back to position over the shared eligible prefix checked by role and content hash. Copy every record whose anchor maps; drop records anchored past the boundary. Fork notices are recognized by type (`synthetic` fork notice), not by id prefix, because nested forks re-id them (F31).
 
 ### 6.9 Subagents
 
@@ -243,7 +257,8 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 - Chain: plugin option `model` first (D6), then the default chain, filtered by availability (`ctx.model.list`).
 - Prompt: system text plus transcript folded into one `prompt` string (F13). Quality gate in phase 7 (h).
-- Same-model retries 1 s and 4 s on transient errors, then the next candidate, then per-kind backoff. 120 s timeout through the call's abort signal.
+- Same-model retries 1 s and 4 s on transient errors, then the next candidate, then per-kind backoff. 120 s timeout through the call's abort signal. `ModelNotFoundError` from `generate.text` counts as transient (F29): retry before failing over, never mark the model gone.
+- Observer prompt placement measured in S5: folded `generate.text` matched or beat a true system prompt (Effect path) for terra, luna and `claude-agent/haiku`; the system path collapsed to generic summaries in some runs. D7 stands.
 - No available model: stop new observer work, keep injecting existing memory, show the reason in status.
 
 ## 7. Spikes (phase 0)
@@ -258,6 +273,23 @@ Each is a small throwaway probe in `spike/` with its result recorded here.
 | S4 | Fork and revert: event delivery to the plugin instance of the session's location; positional id mapping across a fork with a boundary. | Mapping exact on 3 fork shapes; revert event received once. |
 | S5 | Observer latency, observer prompt placement and calibration: p50/p95 for terra, luna and `claude-agent/haiku` on 20 slices of ~6k tokens; observer output quality with the system prompt folded into the prompt (`generate.text`) against a true system prompt (Effect `session.generate`, F27), scored on the same slices; calibration ratio stability on openai and `claude-agent`. | Latency recorded; placement difference measured; ratio stable within 10% across 10 steps. |
 | S6 | Per-step history load cost (F5) at large raw sizes (200k, 1M, 2M tokens). | Decide whether OM should trigger its own periodic compaction to bound load. |
+
+### 7.1 Spike results (2026-11-30)
+
+Evidence directories are under `~/.local/state/opencode-om/spikes/`. Each spike's README in `spike/` maps every claim to its evidence file.
+
+| # | Result | Evidence |
+|---|---|---|
+| S1 | **D9 decided: message placement** (§7.2). Mechanics pass on both providers: the OM block reaches `openai` through the request and `claude-agent` through the messages or `claudeCodeInstructions`; forks renumber ids, so trials address the cut by position. | `spike/s1-placement/README.md`, `s1a-mechanics/`, `s1-d9/run1/` |
+| S2 | **Pass.** `keepID` honored for manual, automatic and precompute compaction; zero summarizer sends; no repeats. Kept tail becomes checkpoint text, including the triggering request; precompute's hook sees an early prefix and is not re-run at commit (F33, §6.7). | `spike/s2-compaction/README.md`, `s2/run-CDBSsz/` |
+| S3 | **Pass.** p95 set ≤ 0.17 ms at 20 KiB and ≤ 0.50 ms at 200 KiB; 64 MiB round trip; survives restart; scan paging documented (F34). | `spike/s3-storage/README.md`, `s3/run-27RKs3/`, `s3/run-wR04EH/` |
+| S4 | **Pass with design changes.** Fork mapping exact on full, `before`, nested, in-flight and compacted forks via the `seq` suffix; revert commit delivered once to the owner but also to another location; context absence is not deletion (F31, F32, §6.2, §6.8). | `spike/s4-fork-revert/README.md`, `s4/run-21hrMl/` |
+| S5 | **Pass; D7 stands.** Folded `generate.text` matched or beat a true system prompt for every observer model; slice latency p50/p95: terra 5.7/9.6 s, luna 7.1/10.2 s, `claude-agent/haiku` 4.8/7.9 s; first-use `ModelNotFoundError` race found (F29); calibration is a two-parameter linear fit (F30). | `spike/s5-observer/README.md`, `s5/run1/`, `s5/slices1/`, `s1-d9/run1/calibration.json` |
+| S6 | **Pass.** History load adds 3 ms (200k) to 7 to 10 ms p50, 13 ms p95 (2M stored tokens); OM-triggered compaction not needed for v1 (F35). | `spike/s6-load/README.md`, `s6/run-EuR7I2/`, `s6/run-iFUgEX/` |
+
+### 7.2 D9: behavioral A/B result
+
+540 trials on the real binary: 3 seed lanes per provider; arms off, system and message; batteries for basic behavior, sensitive behavior and confirmation; 0 failed runs. Every rule, fact, recency, distraction, continuation, conflict and multi-turn metric was at the ceiling in all arms on both providers, with one exception. On `gpt-6.1-sol`, asked to double-check a change it remembered, the model re-read the file 22/30 with system placement, against 3/30 with the raw history and 7/30 with message placement. System against off: p < 0.0001. Message against off: p = 0.30. `claude-agent/opus` showed no placement difference. Prompt size and cache reuse were identical across the two OM arms; system placement on `claude-agent` also costs a process restart (F21). **Decision: message placement** (`spike/s1-placement/README.md`).
 
 ## 8. Phases
 
@@ -282,7 +314,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 
 | # | Decision |
 |---|---|
-| D9 | OM block placement is decided by a **behavioral** A/B on the real binary, not by cache numbers alone. Bryan has seen serious behavioral divergence between content in the system prompt and content outside it. Arms: system placement (on `claude-agent` through `claudeCodeInstructions`), message placement, and an OM-off baseline with the full raw history. Both `openai/gpt-6.1-sol` and `claude-agent`. Several tasks, repeated runs, per-task metrics, raw evidence kept. Result recorded in §7 S1. |
+| D9 | OM block placement is decided by a **behavioral** A/B on the real binary, not by cache numbers alone. Bryan has seen serious behavioral divergence between content in the system prompt and content outside it. Arms: system placement (on `claude-agent` through `claudeCodeInstructions`), message placement, and an OM-off baseline with the full raw history. Both `openai/gpt-6.1-sol` and `claude-agent`. Several tasks, repeated runs, per-task metrics, raw evidence kept. **Result (2026-11-30): message placement**: the only arm that matched the no-OM baseline on every measured behavior; system placement changed `gpt-6.1-sol`'s trust in its memory (22/30 re-reads against 3/30, p < 0.0001). §7.2. |
 | D10 | Yes: `experimental.sqlite_fts: true` on the Mac and agfly-1 (user config, backed up first). |
 | D11 | Install separately from `sbd-install`: its own `plugin` entry in `opencode.json`. |
 | D12 | No upstream PRs. Work only with released OpenCode plugin APIs. |
@@ -292,7 +324,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - Folding the observer's system prompt into user text may lower observation quality (unmeasured). Gate: phase 7 (h).
 - `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Measured in S1.
 - Per-step history load grows with raw size (F5). Measured in S6.
-- Coupling to OpenCode internals is limited to public plugin APIs, plus, only if D9 picks system placement, the `claudeCodeInstructions` option key.
+- Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS cannot show OM status (no plugin UI source; unverified). Behavior is unaffected.
 - Global bus delivery to every location's plugin instance is inferred (S4).
 
@@ -300,4 +332,4 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 
 - 2026-11-30 source investigation: three read-only investigators (context lifecycle, plugin API, Pi inventory) plus direct reads listed in §3.
 - 2026-11-30 live probes on Bryan's Mac (F14). No files changed.
-- v2.4.3 source worktree used for this plan: `/private/tmp/claude-501/-Users-bkonowitz-src-github-com-bkono-sbd-mastra-factory/9b6a1fe2-444e-4a2a-ba73-1d489a983af6/scratchpad/oc-v2.4.3` (scratch; recreate from tag `v2.4.3` if gone).
+- The v2.4.3 source was read from a scratch worktree of `anomalyco/opencode` at tag `v2.4.3` (`4e517ca498`); recreate it from the tag.

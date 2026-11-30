@@ -1,0 +1,8 @@
+{
+  "name": "opencode-om-s2-compaction-spike",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./server": "./server.ts"
+  }
+}

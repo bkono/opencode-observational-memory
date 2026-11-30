@@ -66,7 +66,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
-| B30 | Memory is rendered as one OM block: context prompt, instructions, recall instructions, `<observations>` with groups and relative time, `<current-task>` and `<suggested-response>`. | `context.ts`, `runtime.ts:279-356` | keep content. **Placement is open: D9, the behavioral A/B.** | D9 | `parity.test.ts:43,65` |
+| B30 | Memory is rendered as one OM block: context prompt, instructions, recall instructions, `<observations>` with groups and relative time, `<current-task>` and `<suggested-response>`. | `context.ts`, `runtime.ts:279-356` | keep content. change placement: the block goes in the first user message of the kept tail, with the continuation reminder (Pi used a system section). | D9 (behavioral A/B, plan §7.2) | `parity.test.ts:43,65` |
 | B31 | A continuation reminder goes immediately after the OM block whenever memory exists. | `runtime.ts:352-355` | keep | H | `parity.test.ts` |
 | B32 | Units covered by activations are omitted from the request. | `runtime.ts:305-323` | change: the omission is request-local, recomputed every call from stored state, instead of Pi `context_edit` entries. An activation applies only after its record is stored. | D3, plan §6.2 | regression 6 |
 | B33 | The newest user request stays raw even after it is observed. Its omission waits until a newer request exists. | `runtime.ts:156-164`, `281e9c4` | keep | H | regression `:316` |
@@ -144,3 +144,4 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 ## Revisions
 
 - **L1** (2026-11-30): initial lock. Open P rows: B24, B61, B62, B64.
+- **L2** (2026-11-30): B30 placement decided by D9 (Bryan required a behavioral measurement; the A/B in plan §7.2 chose message placement).
