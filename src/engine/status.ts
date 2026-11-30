@@ -21,10 +21,7 @@ export interface EngineState<Buffered extends Chunk = Chunk> {
   readonly buffered: readonly Buffered[];
   /** Size of active memory (reflection plus active chunks), in observation tokens. */
   readonly observationTokens: number;
-  /**
-   * The units pinned raw at the latest prefix change: the protected request (B33) and the newest
-   * goal continuation (Decision 6).
-   */
+  /** Units pinned raw at the latest prefix change (B33), as {@link exemptUnitIds} picks them. */
   readonly exemptUnitIds: ReadonlySet<string>;
 }
 
