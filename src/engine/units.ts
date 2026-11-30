@@ -4,8 +4,8 @@
  * adapter builds units from OpenCode messages and counts their tokens.
  */
 export interface UnitInput {
-  /** Stored message id of the unit's head message. Coverage is by this id only (B9). */
   readonly id: string;
+  readonly revision: string;
   readonly role: "user" | "assistant";
   readonly tokens: number;
   /** Whether the observer may ever see this unit. Unobservable units stay raw. */

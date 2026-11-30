@@ -3,7 +3,7 @@ import type { SessionContext } from "@opencode/plugin/promise/session";
 import type { ContextHost, ModelRef, RowFact } from "../host.ts";
 import { createContext } from "../plugin.ts";
 import { createMemoryStore, type MemoryStore } from "../store.ts";
-import type { RequestMessage } from "../units.ts";
+import { type RequestMessage, transcriptTape, unitRevision } from "../units.ts";
 
 export const SID = "ses_primary" as SessionContext["sessionID"];
 export const CHILD = "ses_child" as SessionContext["sessionID"];
@@ -76,7 +76,7 @@ export function fixture(options: HarnessOptions = {}) {
       rows.set(id, { kind: "assistant", createdAt: now, provider, failed: false });
       return id;
     },
-    tool(tokens: number, between?: RequestMessage) {
+    tool(value: number | string, between?: RequestMessage) {
       const id = `a${++seq}`;
       const call = `call-${id}`;
       raw.push({
@@ -92,7 +92,7 @@ export function fixture(options: HarnessOptions = {}) {
             type: "tool-result",
             name: "read",
             id: call,
-            result: { type: "text", value: bulk(tokens) },
+            result: { type: "text", value: typeof value === "number" ? bulk(value) : value },
           },
         ],
       });
@@ -110,6 +110,14 @@ export function fixture(options: HarnessOptions = {}) {
       return event;
     },
     buffer(id: string, unitIds: readonly string[], messageTokens: number, observationTokens = 100) {
+      const { heads } = transcriptTape(raw);
+      const unitRevisions = Object.fromEntries(
+        unitIds.map((id) => {
+          const head = heads.get(id);
+          if (!head) throw new Error(`Missing unit ${id} in fixture`);
+          return [id, unitRevision(head)];
+        }),
+      );
       return store.commit({
         sessionId: SID,
         anchor: raw.at(-1)?.id ?? unitIds.at(-1) ?? "fixture",
@@ -119,6 +127,7 @@ export function fixture(options: HarnessOptions = {}) {
           chunk: {
             id,
             unitIds,
+            unitRevisions,
             range: `${unitIds[0]}:${unitIds.at(-1)}`,
             messageTokens,
             observationTokens,

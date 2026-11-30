@@ -78,11 +78,15 @@ type BufferWork = Work & {
   readonly settle: () => void;
 };
 type BlockWork = Work & { readonly kind: "block" };
-type Slot = { readonly kind: "idle" } | BufferWork | BlockWork;
+type Idle = { readonly kind: "idle" };
+type Slot<Buffered extends BufferWork = BufferWork> = Idle | Buffered | BlockWork;
+type BackgroundJob =
+  | { readonly kind: "reflect" }
+  | ({ readonly kind: "buffer" } & Pick<Chunk, "unitRevisions">);
 type Candidate = Omit<ReflectionCandidate, keyof ObservationText>;
 type ModelOutcome = { readonly ok: true; readonly text: ObservationText } | { readonly ok: false };
 
-const IDLE: Slot = { kind: "idle" };
+const IDLE: Idle = { kind: "idle" };
 
 class Lock {
   private tail: Promise<unknown> = Promise.resolve();
@@ -136,6 +140,7 @@ function observationChunk(units: readonly Unit[]) {
   return {
     id: randomUUID(),
     unitIds,
+    unitRevisions: Object.fromEntries(units.map(({ id, revision }) => [id, revision])),
     range: `${first}:${last}`,
     messageTokens: units.reduce((total, unit) => total + unit.tokens, 0),
   };
@@ -167,7 +172,7 @@ export class Session {
   private anchor?: string;
   private epoch = 0;
   private disposed = false;
-  private observation: Slot = IDLE;
+  private observation: Slot<BufferWork & Pick<Chunk, "unitRevisions">> = IDLE;
   private reflection: Slot = IDLE;
   private reflected?: ReflectionCandidate;
   private backoff: Backoff = {};
@@ -201,6 +206,14 @@ export class Session {
         observedUnitIds: engine.observedUnitIds,
         memo: this.tokens,
       });
+      if (
+        this.observation.kind === "buffer" &&
+        Object.entries(this.observation.unitRevisions).some(
+          ([id, revision]) => transcript.unitsById.get(id)?.revision !== revision,
+        )
+      ) {
+        this.retire("observation");
+      }
       this.anchor = transcript.units.at(-1)?.id;
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
@@ -327,21 +340,28 @@ export class Session {
   }
 
   private detach<Input>(
-    key: "observation" | "reflection",
-    kind: "buffer" | "reflect",
+    job: BackgroundJob,
     port: ModelPort<Input>,
     request: Input,
     accept: (text: ObservationText) => Promise<unknown> | undefined,
   ): void {
     const { promise, resolve } = Promise.withResolvers<void>();
-    const work: BufferWork = {
+    const { kind } = job;
+    const key = kind === "reflect" ? "reflection" : "observation";
+    const buffer: BufferWork = {
       kind: "buffer",
       epoch: this.epoch,
       abort: new AbortController(),
       committed: promise,
       settle: resolve,
     };
-    this[key] = work;
+    let work = buffer;
+    if (kind === "buffer") {
+      this.observation = { ...buffer, unitRevisions: job.unitRevisions };
+      work = this.observation;
+    } else {
+      this.reflection = work;
+    }
     setImmediate(() => {
       if (!this.isCurrent(this[key], work)) return;
       void invoke(port, request, work.abort.signal).then((outcome) =>
@@ -384,7 +404,7 @@ export class Session {
       ),
     };
     const chunk = observationChunk(units);
-    this.detach("observation", "buffer", port, request, (text) =>
+    this.detach({ kind: "buffer", unitRevisions: chunk.unitRevisions }, port, request, (text) =>
       this.commit({ kind: "buffer", chunk: { ...text, ...chunk } }),
     );
   }
@@ -472,7 +492,7 @@ export class Session {
       } else if (port?.available() && !isBackedOff(this.backoff, "reflect", this.deps.clock())) {
         if (action === "start-buffer") {
           const { request, candidate } = this.reflectionJob(section, "buffer");
-          this.detach("reflection", "reflect", port, request, (text) => {
+          this.detach({ kind: "reflect" }, port, request, (text) => {
             this.reflected = { ...text, ...candidate };
             return undefined;
           });

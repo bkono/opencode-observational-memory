@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   activatableChunks,
   computeStatus,
+  decideStep,
   liveBufferedChunks,
   selectActivationCount,
 } from "../../engine/index.ts";
-import { assistant, chunk, read, user, withState } from "../engine-fixtures.ts";
+import { assistant, chunk, OPEN, read, user, withState } from "../engine-fixtures.ts";
 
 const ids = (items: readonly { id: string }[]) => items.map((item) => item.id);
 
@@ -52,6 +53,16 @@ describe("B11: chunk liveness", () => {
       ],
     });
     expect(ids(liveBufferedChunks(state, units))).toEqual(["live"]);
+  });
+
+  it("a revised unit makes the whole chunk stale and eligible for rebuffering", () => {
+    const units = read(user("u1"), { ...assistant("a1", 7_000), revision: "revised" });
+    const old = chunk("old", ["u1", "a1"], 7_010);
+    const state = withState({ buffered: [old] });
+
+    expect(liveBufferedChunks(state, units)).toEqual([]);
+    expect(computeStatus(units, state).unbuffered).toEqual(units);
+    expect(decideStep(units, state, OPEN)).toContainEqual({ kind: "buffer", units });
   });
 
   it("a stale chunk is skipped, not a stop: later live chunks still activate", () => {

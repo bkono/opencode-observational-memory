@@ -7,6 +7,7 @@ export interface Chunk {
   readonly id: string;
   /** Covered unit ids, in order (B9). */
   readonly unitIds: readonly string[];
+  readonly unitRevisions: Readonly<Record<string, string>>;
   /** Message tokens of the covered units when observed. */
   readonly messageTokens: number;
   /** Tokens of the observations themselves. */
@@ -75,14 +76,16 @@ export function computeStatus(
   };
 }
 
-/**
- * B11: a buffered chunk is live only while every unit it covers is present and observable.
- * A chunk that lost a unit (a revert, an edit, a cut through it) is stale; its remaining units
- * count as unbuffered again and get buffered again, so nothing is stranded.
- */
 export function liveBufferedChunks(state: EngineState, units: readonly Unit[]): Chunk[] {
-  const present = new Set(units.filter((unit) => unit.observable).map((unit) => unit.id));
-  return state.buffered.filter((chunk) => chunk.unitIds.every((id) => present.has(id)));
+  const present = new Map(
+    units.filter((unit) => unit.observable).map(({ id, revision }) => [id, revision]),
+  );
+  return state.buffered.filter((chunk) =>
+    chunk.unitIds.every((id) => {
+      const revision = present.get(id);
+      return revision !== undefined && revision === chunk.unitRevisions[id];
+    }),
+  );
 }
 
 /** B14/B15: live buffered chunks, in order, up to the first one that covers an unread unit. */

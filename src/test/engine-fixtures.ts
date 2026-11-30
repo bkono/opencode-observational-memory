@@ -17,6 +17,7 @@ import {
 export function user(id: string, tokens = 10, extra: Partial<UnitInput> = {}): UnitInput {
   return {
     id,
+    revision: id,
     role: "user",
     tokens,
     observable: true,
@@ -35,6 +36,7 @@ export function assistant(
   const { tool, ...rest } = extra;
   return {
     id,
+    revision: id,
     role: "assistant",
     tokens,
     observable: true,
@@ -55,7 +57,13 @@ export function chunk(
   messageTokens: number,
   observationTokens = 100,
 ): Chunk {
-  return { id, unitIds, messageTokens, observationTokens };
+  return {
+    id,
+    unitIds,
+    unitRevisions: Object.fromEntries(unitIds.map((id) => [id, id])),
+    messageTokens,
+    observationTokens,
+  };
 }
 
 export function withState(partial: Partial<EngineState> & { observed?: string[] }): EngineState {
@@ -108,12 +116,13 @@ export class Simulation {
   private observe(units: readonly Unit[]): Chunk {
     const tokens = units.reduce((total, unit) => total + unit.tokens, 0);
     this.seq += 1;
-    return chunk(
-      `c${this.seq}`,
-      units.map((unit) => unit.id),
-      tokens,
-      Math.ceil(tokens / 10),
-    );
+    return {
+      id: `c${this.seq}`,
+      unitIds: units.map(({ id }) => id),
+      unitRevisions: Object.fromEntries(units.map(({ id, revision }) => [id, revision])),
+      messageTokens: tokens,
+      observationTokens: Math.ceil(tokens / 10),
+    };
   }
 
   private perform(action: StepAction, units: Unit[]): void {

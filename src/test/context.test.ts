@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { setImmediate } from "node:timers/promises";
@@ -74,6 +75,53 @@ test("a hung observer leaves every call below 50 ms over 54k tool tokens", async
   }
   expect(signals[0]?.aborted).toBe(true);
 });
+
+const pathologicalToolResults = [
+  { name: "8,192 x characters", result: () => "x".repeat(8_192) },
+  {
+    name: "64 KiB of base64",
+    result: () =>
+      Buffer.concat(
+        Array.from({ length: 768 }, (_, i) => createHash("sha512").update(String(i)).digest()),
+      ).toString("base64"),
+  },
+  {
+    name: "a long minified JS line",
+    result: () =>
+      "function(t){return{status:t.ready?200:503,rows:t.items.map(({id,name})=>({id,name}))}};".repeat(
+        600,
+      ),
+  },
+  { name: "32 KiB of one character", result: () => "a".repeat(32_768) },
+];
+
+test.each(pathologicalToolResults)(
+  "cold hook stays below 50 ms for $name",
+  async ({ name, result }) => {
+    const run = vi.fn(() => new Promise<ObservationText>(() => {}));
+    const f = fixture({ observer: { available: () => true, run } });
+    try {
+      f.user();
+      f.tool(7_000);
+      await f.send();
+      await flushWork();
+      expect(run).toHaveBeenCalledTimes(1);
+      f.tool(result());
+      const event = requestEvent(f.raw);
+      const cpuStart = process.threadCpuUsage();
+      await expectNoWait(f.context(event));
+      const cpuMs = hookCpuMs(cpuStart);
+      console.info("Cold tool result:", JSON.stringify({ name, cpuMs }));
+      expect(f.lastFailure(SID)).toBeUndefined();
+      expect(event.messages).toEqual(f.raw);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(f.store.records(SID)).toEqual([]);
+      expect(cpuMs).toBeLessThan(50);
+    } finally {
+      f.dispose();
+    }
+  },
+);
 
 test("a large activated prefix leaves cold and warm hook calls below 50 ms", async () => {
   const run = vi.fn(() => new Promise<ObservationText>(() => {}));
@@ -225,6 +273,63 @@ test("an in-flight observation cannot commit after a unit disappears", async () 
     await flushWork();
     expect(f.store.records(SID)).toEqual([]);
     expect(signal.aborted).toBe(true);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("an in-flight observation cannot hide a revised owned tool result", async () => {
+  const old = Promise.withResolvers<ObservationText>();
+  const fresh = Promise.withResolvers<ObservationText>();
+  const seen: { transcript: string; signal: AbortSignal }[] = [];
+  const f = fixture({
+    observer: {
+      available: () => true,
+      run: (request) => {
+        seen.push(request);
+        return seen.length === 1 ? old.promise : fresh.promise;
+      },
+    },
+  });
+  try {
+    f.user();
+    const owner = f.tool(`original result${bulk(7_000)}`);
+    const result = f.raw.at(-1);
+    if (result?.role !== "tool" || !result.content[0]) throw new Error("Expected a tool result");
+    await f.send();
+    await flushWork();
+    expect(seen.map(({ transcript }) => transcript)).toEqual([
+      expect.stringContaining("original result"),
+    ]);
+
+    const revised: RequestMessage = {
+      ...result,
+      content: [
+        { ...result.content[0], result: { type: "text", value: `revised result${bulk(7_000)}` } },
+      ],
+    };
+    f.raw[f.raw.length - 1] = revised;
+    expect((await f.send()).messages).toContainEqual(revised);
+    old.resolve({ observations: "old summary", observationTokens: 50 });
+    await flushWork();
+
+    f.assistant(bulk(25_000));
+    expect((await f.send()).messages).toContainEqual(revised);
+    expect(f.store.records(SID)).toEqual([]);
+    expect(seen[0]?.signal.aborted).toBe(true);
+    expect(seen.map(({ transcript }) => transcript)).toEqual([
+      expect.stringContaining("original result"),
+      expect.stringContaining("revised result"),
+    ]);
+
+    fresh.resolve({ observations: "new summary", observationTokens: 50 });
+    await flushWork();
+    const records = f.store.records(SID);
+    expect(replay(JSON.parse(JSON.stringify(records))).engine.buffered).toEqual(records);
+    const observed = await f.send();
+    expect(observed.messages).not.toContainEqual(revised);
+    expect(omittedUnitIds((await f.store.read(SID)).engine)).toContain(owner);
+    expect(JSON.stringify(observed.messages)).toContain("new summary");
   } finally {
     f.dispose();
   }
