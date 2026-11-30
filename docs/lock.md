@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L3** (2026-11-30). A proposed **L4** awaits Bryan (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L5** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -50,7 +50,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B21 | Pi `!cmd` bash entries are not observable and stay raw permanently. | `runtime.ts:566-584` | change: OpenCode shell messages are ordinary units and are observable. The Pi limit came from Pi's context-edit rules, which OpenCode lacks. | plan §6.1 | regression 1 |
 | B22 | Images go to observers whose model accepts images, up to 8 per call. | `observer.ts:27` | change: `generate.text` takes text only (F13), so images appear as placeholders naming mime and file. Revisit if S5 adopts the Effect path. | D7 | `parity.test.ts` |
 | B23 | Temporal markers: a reminder line goes before any user message that follows ≥ 10 minutes of silence, computed over the full history. The observer transcript shows the same line. | `runtime.ts:133-147,324-332` | keep | H | `parity.test.ts` |
-| B24 | The observer's thread title renames the session unless the user named it. | `runtime.ts:814-826` | P: drop. OpenCode generates titles natively, and a second writer would fight it. | P | n/a |
+| B24 | The observer's thread title renames the session unless the user named it. | `runtime.ts:814-826` | drop: OpenCode generates titles natively, and a second writer would fight it. | Bryan (L5) | n/a |
 
 ## Reflection
 
@@ -111,7 +111,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
-| B55 | OM owns compaction. Memory is brought up to date first, the kept tail starts at the first unobserved unit, the summary is a pointer to memory, and no second summarizer runs. | `index.ts`, `runtime.ts` (`session_before_compact`) | keep through the `compaction` hook `result` with `metadata.keepID`. Manual `/compact` included. | D5 | regression 6, R2 |
+| B55 | OM owns compaction. Memory is brought up to date first, the kept tail starts at the first unobserved unit, the summary is a pointer to memory, and no second summarizer runs. | `index.ts`, `runtime.ts` (`session_before_compact`) | keep through the `compaction` hook `result` with `metadata.keepID`. Manual `/compact` included. The install docs require `compaction.background: false`, so the hook runs at commit time (L5, from proposed L4b). | D5, Bryan (L5) | regression 6, R2 |
 | B56 | A cancelled compaction commits nothing. | `runtime.ts` (signal) | keep | H | regression 6 |
 
 ## State
@@ -128,9 +128,9 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 |---|---|---|---|---|---|
 | B60 | A footer status line: pending/threshold, memory/40k, paused reason, in-flight work, last failure or fallback. | `runtime.ts:1209-1233` | change: `ctx.rpc` plus a `./tui` footer slot. Desktop later. iOS not covered (F24). | plan phase 6 | `activation-ui.test.ts` |
 | B61 | Transcript rows for activation (`✓ Activated N observations…`) and reflection (`◆ reflection generation N`). | `ui.ts:30-62` | drop (L3): no toasts or per-event notices; the status footer (B60) is the only visible surface. | Bryan | `activation-ui.test.ts` |
-| B62 | `/om` and `/om observations`. | `index.ts` | P: change to an RPC method the TUI plugin exposes as a command | P | n/a |
+| B62 | `/om` and `/om observations`. | `index.ts` | deferred until there is a TUI plugin (phase 6). | Bryan (L5) | n/a |
 | B63 | `PI_OM_DISABLE=1` disables OM. | `config.ts:79-81` | change: `OPENCODE_OM_DISABLE=1` | D6 | n/a |
-| B64 | `PI_OM_TRACE=path.jsonl` writes the event trace. | `runtime.ts` | P: keep as `OPENCODE_OM_TRACE`. It is a debugging aid, not a behavior knob. | P | n/a |
+| B64 | `PI_OM_TRACE=path.jsonl` writes the event trace. | `runtime.ts` | change: `OPENCODE_OM_TRACE`. It is a debugging aid, not a behavior knob. | Bryan (L5) | n/a |
 | B65 | `PI_OM_MODEL` overrides the model. | `config.ts:79` | change: plugin option `model` | D6 | n/a |
 | B66 | `PI_CACHE_RETENTION=long`. | `runtime.ts:532` | drop: OpenCode configures cache TTL per model | plan | n/a |
 | B67 | A version gate refuses to run on a host too old for safe activation. | `index.ts:27-56` | change: refuse on OpenCode older than 2.4.3 (the source this lock was built against) | plan | n/a |
@@ -146,6 +146,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 - **L1** (2026-11-30): initial lock. Open P rows: B24, B61, B62, B64 (B61 resolved in L3).
 - **L2** (2026-11-30): B30 placement decided by D9 (Bryan required a behavioral measurement; the A/B in plan §7.2 chose message placement).
 - **L3** (2026-11-30, Bryan): B8 deferred (no calibration; factor 1 until real-world testing). B61 dropped (no toasts).
+- **L5** (2026-11-30, Bryan): L4b accepted: require `compaction.background: false` (B55 kept whole). B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. No proposed rows remain except L4a.
 - **L4, proposed: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.

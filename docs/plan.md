@@ -12,11 +12,9 @@ This file is the canonical plan; `docs/lock.md` is the behavior lock it builds t
 
 Phase 0 is done (2026-11-30): repo reset (D1), scaffold (D2), lock L2, `sqlite_fts` on both machines (D10), spikes S1 to S6 with results in §7.1 and D9 decided in §7.2.
 
-Next: phase 1 (engine core, §8).
+Next: phase 1 (engine core, §8), in progress.
 
-Open items for Bryan:
-- **L4b** (`docs/lock.md`, plan §6.7): require `compaction.background: false` (recommended), or accept a precompute-reuse exception to B55. It gates the compaction path, phase 5. L4a (keeping the triggering request raw) comes back only if spike S7 forces a tradeoff.
-- **Proposed lock rows** B24, B62 and B64 (`docs/lock.md`).
+Open items for Bryan: none. L4a (keeping the triggering request raw on a compaction turn) returns only if spike S7 forces a tradeoff.
 
 Carried checks:
 - The rule over-application risk (§11) is a named probe in phase 2.
@@ -351,6 +349,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | D10 | Yes: `experimental.sqlite_fts: true` on the Mac and agfly-1 (user config, backed up first). |
 | D11 | Install separately from `sbd-install`: its own `plugin` entry in `opencode.json`. |
 | D12 | No upstream PRs. Work only with released OpenCode plugin APIs. |
+| D14 | Install docs require `compaction.background: false` (lock L5). Lock rows B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. |
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
 
 ## 11. Risks
