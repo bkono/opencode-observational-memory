@@ -14,11 +14,11 @@ export interface Chunk {
 }
 
 /** The slice of OM state the decisions read. The store (phase 4) replays it from records. */
-export interface EngineState {
+export interface EngineState<Buffered extends Chunk = Chunk> {
   /** Units covered by any activated chunk, folded into a reflection or not. */
   readonly observedUnitIds: ReadonlySet<string>;
   /** Buffered chunks not yet activated, in creation order. */
-  readonly buffered: readonly Chunk[];
+  readonly buffered: readonly Buffered[];
   /** Size of active memory (reflection plus active chunks), in observation tokens. */
   readonly observationTokens: number;
   /**
@@ -124,27 +124,18 @@ export function selectActivationCount(
   return chunks.length;
 }
 
-/**
- * B33: a change the model sees anyway (an activation, a reflection, a compaction) moves the
- * cached prefix, so the omission set is refreshed with it: the request protected right now
- * becomes the exempt unit, and any request exempted earlier is omitted from here on.
- */
-export function applyPrefixChange(
-  state: EngineState,
+export function applyPrefixChange<Buffered extends Chunk>(
+  state: EngineState<Buffered>,
   exemptUnitIds: ReadonlySet<string>,
-): EngineState {
+): EngineState<Buffered> {
   return { ...state, exemptUnitIds };
 }
 
-/**
- * Applies an activation: the chunks move from buffered to active memory, their units become
- * observed, and the exempt unit is refreshed (an activation is a prefix change).
- */
-export function applyActivation(
-  state: EngineState,
+export function applyActivation<Buffered extends Chunk>(
+  state: EngineState<Buffered>,
   chunks: readonly Chunk[],
   exemptUnitIds: ReadonlySet<string>,
-): EngineState {
+): EngineState<Buffered> {
   if (chunks.length === 0) return state;
   const ids = new Set(chunks.map((chunk) => chunk.id));
   const observed = new Set(state.observedUnitIds);
@@ -162,11 +153,6 @@ export function applyActivation(
   );
 }
 
-/**
- * B33: units the request omits. Observed units go, except the request that was protected at
- * the latest prefix change. Its omission waits for the next prefix change, even once a newer
- * request exists, so a new run's first request still extends the previous one (B34).
- */
 export function omittedUnitIds(state: EngineState): Set<string> {
   const omitted = new Set(state.observedUnitIds);
   for (const id of state.exemptUnitIds) omitted.delete(id);

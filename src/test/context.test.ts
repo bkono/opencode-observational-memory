@@ -1,0 +1,482 @@
+import { readFileSync } from "node:fs";
+import type { SessionContext } from "@opencode/plugin/promise/session";
+import { expect, test, vi } from "vitest";
+import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
+import type { ObservationText } from "../store.ts";
+import { replay } from "../store.ts";
+import type { RequestMessage } from "../units.ts";
+import {
+  bulk,
+  bytes,
+  CHILD,
+  fixture,
+  flushWork,
+  MINUTE,
+  MODEL,
+  requestEvent,
+  SID,
+  text,
+} from "./context-fixtures.ts";
+import { assistant, user } from "./engine-fixtures.ts";
+
+const OTHER = { ...MODEL, providerID: "other" } as typeof MODEL;
+const hasOM = (messages: readonly RequestMessage[]) => {
+  const first = messages[0]?.content[0];
+  return first?.type === "text" && first.text.startsWith("<observational-memory>");
+};
+
+test("a hung observer leaves every call below 50 ms over 54k tool tokens", async () => {
+  const signals: AbortSignal[] = [];
+  const f = fixture({
+    observer: {
+      available: () => true,
+      run: ({ signal }) => {
+        signals.push(signal);
+        return new Promise(() => {});
+      },
+    },
+  });
+  try {
+    f.user();
+    await f.send();
+    const timings = [];
+    for (let i = 0; i < 9; i++) {
+      f.tool(6_000);
+      const started = performance.now();
+      expect((await f.send()).messages).toEqual(f.raw);
+      timings.push(performance.now() - started);
+      await flushWork();
+    }
+    expect(Math.max(...timings)).toBeLessThan(50);
+    expect(signals).toHaveLength(1);
+    expect(f.store.records(SID)).toEqual([]);
+  } finally {
+    f.dispose();
+  }
+  expect(signals[0]?.aborted).toBe(true);
+});
+
+test("the backstop retires its timed-out buffer before blocking and drops late outcomes", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const late = Promise.withResolvers<ObservationText>();
+  const seen: { mode: string; signal: AbortSignal }[] = [];
+  const f = fixture({
+    observer: {
+      available: () => true,
+      run: ({ mode, signal }) => {
+        seen.push({ mode, signal });
+        return mode === "buffer"
+          ? late.promise
+          : Promise.resolve({ observations: "blocking result", observationTokens: 100 });
+      },
+    },
+  });
+  try {
+    f.assistant(bulk(6_001));
+    await f.send();
+    await flushWork();
+    expect(seen.map(({ mode }) => mode)).toEqual(["buffer"]);
+    f.assistant(bulk(54_001));
+    const blocking = f.send();
+    await flushWork();
+    expect(seen.map(({ mode }) => mode)).toEqual(["buffer"]);
+    await vi.advanceTimersByTimeAsync(BUFFER_WAIT_MS);
+    expect(hasOM((await blocking).messages)).toBe(true);
+    expect(seen.map(({ mode }) => mode)).toEqual(["buffer", "block"]);
+    expect(seen[0]?.signal.aborted).toBe(true);
+    const committed = f.store.records(SID);
+    expect(committed.map(({ kind }) => kind)).toEqual(["chunk", "activation"]);
+    late.resolve({ observations: "late result", observationTokens: 50 });
+    await flushWork();
+    expect(f.store.records(SID)).toEqual(committed);
+  } finally {
+    f.dispose();
+    vi.useRealTimers();
+  }
+});
+
+test("the head layout preserves bytes and tool ownership around id-less messages", async () => {
+  const f = fixture();
+  const checkpoint = f.user("checkpoint", "injected");
+  const reminder: RequestMessage = { role: "user", content: [text("goal reminder")] };
+  const early: RequestMessage = { role: "system", content: [text("early instructions")] };
+  const late: RequestMessage = { role: "system", content: [text("later instructions")] };
+  const limit: RequestMessage = { role: "assistant", content: [text("step limit")] };
+  f.raw.push(reminder);
+  const old = f.tool(1, early);
+  f.advance(MINUTE);
+  f.rows.set(old, {
+    kind: "assistant",
+    provider: MODEL.providerID,
+    createdAt: f.now - MINUTE,
+    completedAt: f.now,
+    failed: false,
+  });
+  f.advance(10 * MINUTE);
+  const ask = f.user("person's request");
+  f.raw.push(late);
+  const goal = f.user("goal objective", "injected", true);
+  const omitted = f.tool(2);
+  const kept = f.tool(3, { role: "system", content: [text("between the kept call and result")] });
+  f.raw.push(limit);
+  await f.buffer("history", [checkpoint, old, ask, goal, omitted], 200);
+  await f.store.commit({
+    sessionId: SID,
+    anchor: kept,
+    at: f.now,
+    change: {
+      kind: "activate",
+      chunkIds: ["history"],
+      trigger: "threshold",
+      visibleUnits: [user(ask), user(goal, 10, { injected: true, goal: true }), assistant(kept)],
+    },
+  });
+
+  const first = await f.send();
+  expect(first.messages.slice(1, 3)).toEqual([reminder, early]);
+  const original = JSON.stringify(first.messages);
+  const golden = readFileSync(new URL("./fixtures/phase2-head.json", import.meta.url), "utf8");
+  expect(original).toBe(JSON.stringify(JSON.parse(golden)));
+  Object.assign(first.messages[0]?.content[0] ?? {}, { text: "later hook edited the OM message" });
+  expect(JSON.stringify((await f.send()).messages)).toBe(original);
+  expect(replay(JSON.parse(JSON.stringify(f.store.records(SID))))).toEqual(await f.store.read(SID));
+});
+
+test("host goal and step-limit rewrites pass through without memory", async () => {
+  const f = fixture();
+  f.user();
+  f.assistant();
+  const reminder: RequestMessage = { role: "user", content: [text("goal reminder")] };
+  const limit: RequestMessage = { role: "assistant", content: [text("step limit")] };
+  for (const messages of [
+    f.raw,
+    [...f.raw.slice(0, 1), reminder, ...f.raw.slice(1), limit],
+    f.raw,
+  ]) {
+    const event = requestEvent(messages);
+    const input = event.messages;
+    const before = structuredClone(event);
+    await f.context(event);
+    expect(event).toStrictEqual(before);
+    expect(event.messages).toBe(input);
+  }
+});
+
+test("with memory, a host rewrite preserves the order and bytes of surviving messages", async () => {
+  const f = fixture();
+  const old = f.user(bulk(6_000));
+  const reply = f.assistant();
+  f.user("new request");
+  await f.buffer("history", [old, reply], 6_001);
+  const first = await f.send({ model: OTHER });
+  const head = bytes(first.messages.slice(0, 1));
+  expect(hasOM(first.messages)).toBe(true);
+  const reminder: RequestMessage = { role: "user", content: [text("goal reminder")] };
+  const limit: RequestMessage = { role: "assistant", content: [text("step limit")] };
+  const tail = f.raw.slice(-1);
+  for (const edit of [[...f.raw.slice(0, 1), reminder, ...f.raw.slice(1), limit], f.raw]) {
+    const event = await f.send({ model: OTHER, messages: edit.slice() });
+    const expectedTail = edit === f.raw ? tail : [reminder, ...tail, limit];
+    expect(bytes(event.messages)).toEqual([...head, ...bytes(expectedTail)]);
+  }
+});
+
+test("an emitted unit never gains a marker after its time resolves", async () => {
+  const f = fixture();
+  f.assistant();
+  f.advance(11 * MINUTE);
+  const knownLater = f.user();
+  f.rows.delete(knownLater);
+  const before = await f.send();
+  f.rows.set(knownLater, { kind: "request", goal: false, createdAt: f.now });
+  f.assistant();
+  expect(bytes((await f.send()).messages.slice(0, before.messages.length))).toEqual(
+    bytes(before.messages),
+  );
+});
+
+test("a missing user fact resolves to synthetic before the next activation pins units", async () => {
+  const f = fixture();
+  const ask = f.user(bulk(6_000));
+  const injected = f.user("completed in the background", "injected");
+  f.rows.delete(injected);
+  const reply = f.assistant();
+  expect((await f.send()).messages).toEqual(f.raw);
+  f.rows.set(injected, { kind: "injected", goal: false, createdAt: f.now });
+  const anchor = f.user("wake", "injected");
+  await f.buffer("history", [ask, injected, reply], 6_050);
+  const { messages } = await f.send({ model: OTHER });
+  expect(hasOM(messages)).toBe(true);
+  expect(messages.flatMap(({ id }) => id ?? [])).toEqual([ask, anchor]);
+});
+
+test("a missing assistant fact resolves to failed and releases the safe prefix", async () => {
+  const run = vi.fn(async () => ({ observations: "recovered", observationTokens: 100 }));
+  const f = fixture({ observer: { available: () => true, run } });
+  const id = "failed-assistant";
+  f.raw.push({
+    id,
+    role: "assistant",
+    content: [
+      text(bulk(6_100)),
+      { type: "tool-call", name: "read", id: "aborted-call", input: {} },
+    ],
+  });
+  await f.send();
+  await flushWork();
+  expect(run).not.toHaveBeenCalled();
+  f.rows.set(id, {
+    kind: "assistant",
+    provider: MODEL.providerID,
+    createdAt: f.now,
+    failed: true,
+  });
+  await f.send();
+  await flushWork();
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(f.store.records(SID).at(-1)).toMatchObject({ kind: "chunk", unitIds: [id] });
+});
+
+test("child events lose only om_recall and a failed parent lookup is not cached", async () => {
+  const parent = vi.fn().mockRejectedValueOnce(new Error("lookup failed")).mockResolvedValue(SID);
+  const rows = vi.fn(async () => new Map());
+  const f = fixture({ host: { parentOf: parent, rows } });
+  f.user();
+  const tools = { om_recall: { description: "recall", input: {} } };
+  const event = requestEvent(f.raw, {
+    sessionID: CHILD,
+    tools: { ...tools, other: tools.om_recall },
+  });
+  const before: SessionContext = structuredClone(event);
+  await f.context(event);
+  expect(event).toStrictEqual(before);
+  expect(f.lastFailure(CHILD)).toMatchObject({ stage: "gate", code: "PARENT_LOOKUP_FAILED" });
+  await f.context(event);
+  delete before.tools.om_recall;
+  expect(event).toStrictEqual(before);
+  await f.context(event);
+  expect(event).toStrictEqual(before);
+  expect(parent).toHaveBeenCalledTimes(2);
+  expect(rows).not.toHaveBeenCalled();
+});
+
+test("a store rejection after a successful block fails open instead of starting model backoff", async () => {
+  let fail = false;
+  const run = vi.fn(
+    async (): Promise<ObservationText> => ({
+      observations: "model succeeded",
+      observationTokens: 50,
+    }),
+  );
+  const f = fixture({
+    observer: { available: () => fail, run },
+    store: (store) => ({
+      ...store,
+      commit: (input) =>
+        fail && input.change.kind === "buffer"
+          ? Promise.reject(new Error("private store details"))
+          : store.commit(input),
+    }),
+  });
+  const ask = f.user(bulk(5_000));
+  const history = f.assistant(bulk(1_000));
+  const anchor = f.user("next");
+  await f.buffer("history", [ask, history], 6_000);
+  expect(hasOM((await f.send({ model: OTHER })).messages)).toBe(true);
+  fail = true;
+  f.assistant(bulk(60_001));
+  const event = requestEvent(f.raw, { model: OTHER });
+  const before = structuredClone(event);
+  await f.context(event);
+  expect(event).toStrictEqual(before);
+  expect(f.lastFailure(SID)).toMatchObject({ stage: "context", code: "CONTEXT_SHAPING_FAILED" });
+  expect(f.store.records(SID).at(-1)).toMatchObject({ kind: "activation", anchor });
+  const attempts = run.mock.calls.length;
+  expect(attempts).toBeGreaterThan(0);
+  await f.context(event);
+  expect(event).toStrictEqual(before);
+  expect(run.mock.calls.length).toBeGreaterThan(attempts);
+});
+
+test("a rejected model call backs off and projects committed memory with a sanitized diagnostic", async () => {
+  const run = vi.fn(async (): Promise<ObservationText> => {
+    throw new Error("model rejected: excerpt from the private transcript");
+  });
+  const f = fixture({ observer: { available: () => true, run } });
+  const ask = f.user(bulk(5_000));
+  const history = f.assistant(bulk(1_000));
+  f.user("next");
+  await f.buffer("history", [ask, history], 6_000);
+  expect(hasOM((await f.send({ model: OTHER })).messages)).toBe(true);
+  f.assistant(bulk(60_001));
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  const reported = await f.send().finally(() => {
+    const lines = stderr.mock.calls.map(([line]) => line);
+    stderr.mockRestore();
+    expect(lines).toEqual(["[opencode-om] block: OBSERVER_CALL_FAILED\n"]);
+  });
+  expect(hasOM(reported.messages)).toBe(true);
+  expect(reported.messages.some(({ id }) => id === history)).toBe(false);
+  expect(f.lastFailure(SID)).toMatchObject({ stage: "block", code: "OBSERVER_CALL_FAILED" });
+  const attempts = run.mock.calls.length;
+  expect(attempts).toBeGreaterThan(0);
+  expect(bytes((await f.send()).messages)).toEqual(bytes(reported.messages));
+  expect(run).toHaveBeenCalledTimes(attempts);
+  f.advance(MINUTE);
+  await f.send();
+  expect(run.mock.calls.length).toBeGreaterThan(attempts);
+});
+
+test.each(["provider_change", "ttl", "threshold"] as const)(
+  "run start publishes once on %s and a retry does not move the prefix",
+  async (trigger) => {
+    const f = fixture();
+    const request = f.user();
+    const first = f.assistant(bulk(trigger === "threshold" ? 30_001 : 6_000));
+    const last = f.assistant(bulk(500));
+    const prior = f.now;
+    if (trigger !== "threshold") f.advance(10 * MINUTE);
+    f.rows.set(last, {
+      kind: "assistant",
+      provider: MODEL.providerID,
+      createdAt: prior,
+      completedAt: f.now,
+      failed: false,
+    });
+    const anchor = f.user();
+    await f.buffer("first", [request, first], trigger === "threshold" ? 30_002 : 6_001);
+    await f.buffer("last", [last], 500);
+    const model = trigger === "provider_change" ? OTHER : MODEL;
+    const one = await f.send({ model });
+    expect(hasOM(one.messages)).toBe(true);
+    expect(f.store.records(SID).at(-1)).toMatchObject({
+      kind: "activation",
+      trigger,
+      anchor,
+      chunkIds: ["first"],
+    });
+    expect(bytes((await f.send({ model })).messages)).toEqual(bytes(one.messages));
+    expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(1);
+  },
+);
+
+test("an activation does not reach the request until the store commit returns", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const f = fixture({
+    store: (store) => ({
+      ...store,
+      async commit(input) {
+        if (input.change.kind === "activate") {
+          entered.resolve();
+          await release.promise;
+        }
+        return store.commit(input);
+      },
+    }),
+  });
+  const ask = f.user(bulk(6_000));
+  const reply = f.assistant();
+  f.user("next");
+  await f.buffer("history", [ask, reply], 6_001);
+  const event = requestEvent(f.raw, { model: OTHER });
+  const before = structuredClone(event);
+  const work = f.context(event);
+  await entered.promise;
+  expect(event).toStrictEqual(before);
+  expect(f.store.records(SID).at(-1)?.kind).toBe("chunk");
+  release.resolve();
+  await work;
+  expect(hasOM(event.messages)).toBe(true);
+});
+
+test("only the person's request and newest goal stay raw until the next publication", async () => {
+  const f = fixture();
+  const ask = f.user(bulk(6_000));
+  const oldGoal = f.user("old goal", "injected", true);
+  const goal = f.user("goal", "injected", true);
+  const inbox = f.user("inbox", "injected");
+  const reply = f.assistant();
+  const wake = f.user("wake", "injected");
+  await f.buffer("history", [ask, oldGoal, goal, inbox], 6_100);
+  const first = await f.send({ model: OTHER });
+  const ids = (event: SessionContext) => event.messages.flatMap(({ id }) => id ?? []);
+  expect(ids(first)).toEqual([ask, goal, reply, wake]);
+  const nextAsk = f.user("next ask");
+  const nextGoal = f.user("next goal", "injected", true);
+  const between = await f.send();
+  expect(ids(between)).toEqual([...ids(first), nextAsk, nextGoal]);
+  const large = f.assistant(bulk(5_500));
+  const anchor = f.user("new wake", "injected");
+  await f.buffer("more", [reply, nextAsk, nextGoal], 100);
+  const last = await f.send({ model: OTHER });
+  expect(ids(last)).toEqual([wake, nextAsk, nextGoal, large, anchor]);
+});
+
+test("JSON replay of the private journal preserves the human and goal omissions", async () => {
+  const f = fixture();
+  const ask = f.user(bulk(6_000));
+  const goal = f.user("goal", "injected", true);
+  const old = f.assistant();
+  f.user("wake", "injected");
+  await f.buffer("history", [ask, goal, old], 6_100);
+  await f.send({ model: OTHER });
+  const snapshot = await f.store.read(SID);
+  const replayed = replay(JSON.parse(JSON.stringify(f.store.records(SID))));
+  expect(omittedUnitIds(snapshot.engine)).toEqual(new Set([old]));
+  expect(omittedUnitIds(replayed.engine)).toEqual(new Set([old]));
+  expect(replayed.engine.exemptUnitIds).toEqual(new Set([ask, goal]));
+});
+
+test("a buffered reflection changes no request bytes and writes no record until publication", async () => {
+  const pending = Promise.withResolvers<ObservationText>();
+  const reflect = vi.fn(() => pending.promise);
+  const f = fixture({ reflector: { available: () => true, run: reflect } });
+  const ask = f.user(bulk(6_000));
+  const old = f.assistant();
+  const newer = f.user("continue");
+  await f.buffer("first", [ask, old], 6_100, 20_100);
+  const first = await f.send({ model: OTHER });
+  await flushWork();
+  expect(reflect).toHaveBeenCalledTimes(1);
+  const records = f.store.records(SID);
+  pending.resolve({ observations: "Consolidated history", observationTokens: 5_000 });
+  await flushWork();
+  expect(f.store.records(SID)).toEqual(records);
+  expect(bytes((await f.send({ model: OTHER })).messages)).toEqual(bytes(first.messages));
+  expect(f.store.records(SID)).toEqual(records);
+
+  const middle = f.assistant(bulk(6_000));
+  const newest = f.user();
+  await f.buffer("second", [newer, middle], 6_100, 20_100);
+  const projected = await f.send({ model: OTHER });
+  expect(f.store.records(SID).at(-1)).toMatchObject({
+    kind: "reflection",
+    foldedChunkIds: ["first"],
+    exempt: [newest],
+  });
+  expect(bytes(projected.messages)[0]).toContain("Consolidated history");
+});
+
+test("a projection failure does not repeat the completed run-start pass on retry", async () => {
+  let rejectProjection = false;
+  const f = fixture({
+    clock: (): number =>
+      rejectProjection && f.store.records(SID).at(-1)?.kind === "activation" ? NaN : f.now,
+  });
+  const ask = f.user(bulk(4_000));
+  const reply = f.assistant();
+  const later = f.assistant(bulk(5_000));
+  f.user("next");
+  await f.buffer("first", [ask, reply], 4_000);
+  await f.buffer("second", [later], 5_000);
+  rejectProjection = true;
+  const event = await f.send({ model: OTHER });
+  expect(event).toStrictEqual(requestEvent(f.raw, { model: OTHER }));
+  expect(f.lastFailure(SID)).toMatchObject({ stage: "context" });
+  const records = f.store.records(SID);
+  expect(records.at(-1)).toMatchObject({ kind: "activation", chunkIds: ["first"] });
+  rejectProjection = false;
+  expect(hasOM((await f.send({ model: OTHER })).messages)).toBe(true);
+  expect(f.store.records(SID)).toEqual(records);
+});

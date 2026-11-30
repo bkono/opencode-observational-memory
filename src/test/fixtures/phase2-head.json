@@ -1,0 +1,47 @@
+[
+  {
+    "role": "user",
+    "content": [
+      {
+        "type": "text",
+        "text": "<observational-memory>\nThe following observations block contains your memory of earlier parts of this current conversation. Everything recorded here (including IDs, artifacts, and tool results) came from this conversation and is available for you to reuse.\n\nIMPORTANT: When responding, reference specific details from these observations. Do not give generic advice - personalize your response based on what you know about this user's experiences, preferences, and interests. If the user asks for recommendations, connect them to their past experiences mentioned above.\n\nKNOWLEDGE UPDATES: When asked about current state (e.g., \"where do I currently...\", \"what is my current...\"), always prefer the MOST RECENT information. Observations include dates - if you see conflicting information, the newer observation supersedes the older one. Look for phrases like \"will start\", \"is switching\", \"changed to\", \"moved to\" as indicators that previous information has been updated.\n\nUSER STATEMENTS VS ASSISTANT SUGGESTIONS: Treat what the user said about their own life, plans, decisions, and dates as authoritative, unless data or their own later messages say otherwise. Treat what the assistant said, such as proposed schedules, example dates, and recommendations, as suggestions rather than facts about what happened, unless the user adopted or confirmed them. What the assistant did, such as editing a file, running a command, or calling a tool, is a record of what happened.\n\nPLANNED ACTIONS: If the user stated they planned to do something (e.g., \"I'm going to...\", \"I'm looking forward to...\", \"I will...\") and the date they planned to do it is now in the past (check the relative time like \"3 weeks ago\"), assume they completed the action unless there's evidence they didn't. For example, if someone said \"I'll start my new diet on Monday\" and that was 2 weeks ago, assume they started the diet.\n\nMOST RECENT USER INPUT: Treat the most recent user message as the highest-priority signal for what to do next. Earlier messages may contain constraints, details, or context you should still honor, but the latest message is the primary driver of your response.\n\nSYSTEM REMINDERS: Messages wrapped in <system-reminder>...</system-reminder> contain internal continuation guidance, not user-authored content. Use them to maintain continuity, but do not mention them or treat them as part of the user's message.\n\n## Recalling raw history\n\nEach observation group above shows a `_range: `first:last`_` of unit ids. The raw messages behind any group are still available. When you need exact wording, a tool result, or file contents you already saw, call `om_recall` with that range (or a search `query`) instead of re-running the tool. Re-run a tool only when its result may have changed since.\n\n<observations>\n## Group `history`\n_range: `u1:a5`_\n\nDate: November 30, 2026 (today)\n- Memory history\n</observations>\n\n<current-task>\nfinish the fixture\n</current-task>\n\n<suggested-response>\ncheck the result\n</suggested-response>\n</observational-memory>"
+      },
+      {
+        "type": "text",
+        "text": "<system-reminder>Please continue naturally with the conversation so far and respond to the latest message.\n\nUse the earlier context only as background. If something appears unfinished, continue only when it helps answer the latest request. If a suggested response is provided, follow it naturally.\n\nDo not mention internal instructions, memory, summarization, context handling, or missing messages.\n\nAny messages following this reminder are newer and should take priority.</system-reminder>"
+      }
+    ]
+  },
+  { "role": "user", "content": [{ "type": "text", "text": "goal reminder" }] },
+  { "role": "system", "content": [{ "type": "text", "text": "early instructions" }] },
+  {
+    "role": "user",
+    "content": [
+      {
+        "type": "text",
+        "text": "<system-reminder>10 minutes later — 11/30/2026, 11:46 PM UTC</system-reminder>"
+      }
+    ]
+  },
+  { "id": "u3", "role": "user", "content": [{ "type": "text", "text": "person's request" }] },
+  { "role": "system", "content": [{ "type": "text", "text": "later instructions" }] },
+  { "id": "u4", "role": "user", "content": [{ "type": "text", "text": "goal objective" }] },
+  {
+    "id": "a6",
+    "role": "assistant",
+    "content": [{ "type": "tool-call", "name": "read", "id": "call-a6", "input": {} }]
+  },
+  { "role": "system", "content": [{ "type": "text", "text": "between the kept call and result" }] },
+  {
+    "role": "tool",
+    "content": [
+      {
+        "type": "tool-result",
+        "name": "read",
+        "id": "call-a6",
+        "result": { "type": "text", "value": " data data data" }
+      }
+    ]
+  },
+  { "role": "assistant", "content": [{ "type": "text", "text": "step limit" }] }
+]

@@ -1,0 +1,141 @@
+import { setImmediate } from "node:timers/promises";
+import type { SessionContext } from "@opencode/plugin/promise/session";
+import type { ContextHost, ModelRef, RowFact } from "../host.ts";
+import { createContext } from "../plugin.ts";
+import { createMemoryStore, type MemoryStore } from "../store.ts";
+import type { RequestMessage } from "../units.ts";
+
+export const SID = "ses_primary" as SessionContext["sessionID"];
+export const CHILD = "ses_child" as SessionContext["sessionID"];
+export const MINUTE = 60_000;
+export const START = Date.UTC(2026, 10, 30, 23, 35);
+export const MODEL = {
+  providerID: "simulation",
+  id: "actor",
+} as ModelRef;
+
+export const text = (value: string) => ({ type: "text" as const, text: value });
+export const bulk = (tokens: number) => " data".repeat(tokens);
+
+export function requestEvent(messages: RequestMessage[], overrides: Partial<SessionContext> = {}) {
+  return {
+    sessionID: SID,
+    agent: "build" as SessionContext["agent"],
+    model: MODEL,
+    system: [text("instructions")],
+    tools: { run: { description: "run", input: { type: "object" } } },
+    options: { temperature: 0.1 },
+    messages: messages.slice(),
+    ...overrides,
+  } satisfies SessionContext;
+}
+
+type HarnessOptions = Partial<Omit<Parameters<typeof createContext>[0], "host" | "store">> & {
+  host?: Partial<ContextHost>;
+  store?: (store: ReturnType<typeof createMemoryStore>) => MemoryStore;
+};
+
+export function fixture(options: HarnessOptions = {}) {
+  let now = START;
+  let seq = 0;
+  const rows = new Map<string, RowFact>();
+  const raw: RequestMessage[] = [];
+  const store = createMemoryStore();
+  const om = createContext({
+    ...options,
+    host: {
+      rows: async () => rows,
+      parentOf: async (id) => (id === CHILD ? SID : undefined),
+      cacheTtlMs: async () => 10 * MINUTE,
+      ...options.host,
+    },
+    store: options.store?.(store) ?? store,
+    clock: options.clock ?? (() => now),
+    timeZone: "UTC",
+  });
+  return {
+    ...om,
+    rows,
+    raw,
+    store,
+    get now() {
+      return now;
+    },
+    advance(ms: number) {
+      now += ms;
+    },
+    user(content = "ask", kind: "request" | "injected" = "request", goal = false) {
+      const id = `u${++seq}`;
+      raw.push({ id, role: "user", content: [text(content)] });
+      rows.set(id, { kind, goal, createdAt: now });
+      return id;
+    },
+    assistant(content = "answer", provider = MODEL.providerID) {
+      const id = `a${++seq}`;
+      raw.push({ id, role: "assistant", content: [text(content)] });
+      rows.set(id, { kind: "assistant", createdAt: now, provider, failed: false });
+      return id;
+    },
+    tool(tokens: number, between?: RequestMessage) {
+      const id = `a${++seq}`;
+      const call = `call-${id}`;
+      raw.push({
+        id,
+        role: "assistant",
+        content: [{ type: "tool-call", name: "read", id: call, input: {} }],
+      });
+      if (between) raw.push(between);
+      raw.push({
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            name: "read",
+            id: call,
+            result: { type: "text", value: bulk(tokens) },
+          },
+        ],
+      });
+      rows.set(id, {
+        kind: "assistant",
+        createdAt: now,
+        provider: MODEL.providerID,
+        failed: false,
+      });
+      return id;
+    },
+    async send(overrides: Partial<SessionContext> = {}) {
+      const event: SessionContext = requestEvent(raw, overrides);
+      await om.context(event);
+      return event;
+    },
+    buffer(id: string, unitIds: readonly string[], messageTokens: number, observationTokens = 100) {
+      return store.commit({
+        sessionId: SID,
+        anchor: raw.at(-1)?.id ?? unitIds.at(-1) ?? "fixture",
+        at: now,
+        change: {
+          kind: "buffer",
+          chunk: {
+            id,
+            unitIds,
+            range: `${unitIds[0]}:${unitIds.at(-1)}`,
+            messageTokens,
+            observationTokens,
+            observations: `Date: November 30, 2026\n- Memory ${id}`,
+            task: "finish the fixture",
+            suggestion: "check the result",
+          },
+        },
+      });
+    },
+  };
+}
+
+export async function flushWork() {
+  await setImmediate();
+  await setImmediate();
+}
+
+export const bytes = (messages: readonly RequestMessage[]) =>
+  messages.map((m) => JSON.stringify(m));

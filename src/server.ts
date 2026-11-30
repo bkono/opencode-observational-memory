@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import type { Plugin } from "@opencode/plugin";
 
 type Definition = Plugin.Plugin;
@@ -10,9 +11,19 @@ export const disabled = (env: NodeJS.ProcessEnv = process.env): boolean =>
 
 const plugin: Definition = {
   id: PLUGIN_ID,
-  setup: () => {
+  async setup(ctx) {
     if (disabled()) return;
-    // Phase 0: the engine is not built yet. The plugin loads and registers nothing.
+    const [{ attachContext }, { createMemoryStore }] = await Promise.all([
+      import("./plugin.ts"),
+      import("./store.ts"),
+    ]);
+    const file = process.env.OPENCODE_OM_TRACE;
+    const timeZone = ctx.options.timeZone;
+    return attachContext(ctx, {
+      store: createMemoryStore(),
+      timeZone: typeof timeZone === "string" ? timeZone : undefined,
+      trace: file ? (entry) => appendFileSync(file, `${JSON.stringify(entry)}\n`) : undefined,
+    });
   },
 };
 
