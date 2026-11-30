@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { assistant, chunk, read, user, withState } from "../test/engine-fixtures.ts";
 import {
   applyActivation,
+  applyPrefixChange,
   computeStatus,
   omittedUnitIds,
   protectedRequestId,
   selectSafePrefix,
-} from "./index.ts";
+} from "../../engine/index.ts";
+import { assistant, chunk, read, user, withState } from "../engine-fixtures.ts";
 
 const ids = (units: { id: string }[]) => units.map((unit) => unit.id);
 
@@ -93,6 +94,29 @@ describe("B14: the read rule", () => {
 });
 
 describe("B33: the latest request stays raw", () => {
+  it("a user-role row the host injected is never the protected request", () => {
+    const units = read(
+      user("ask"),
+      assistant("a1"),
+      user("inbox", 10, { injected: true }),
+      assistant("a2"),
+    );
+    expect(protectedRequestId(units)).toBe("ask");
+  });
+
+  it("an activation after an injected row keeps the person's observed request raw", () => {
+    const units = read(
+      user("ask", 5_000),
+      assistant("a1", 5_000),
+      user("inbox", 100, { injected: true }),
+      assistant("a2", 100),
+    );
+    const c1 = chunk("c1", ["ask", "a1", "inbox"], 10_100);
+    const state = applyActivation(withState({ buffered: [c1] }), [c1], units);
+    expect(omittedUnitIds(state).has("ask")).toBe(false);
+    expect(omittedUnitIds(state).has("inbox")).toBe(true);
+  });
+
   it("the protected request is the newest user unit", () => {
     expect(protectedRequestId(read(user("u1"), assistant("a1"), user("u2"), assistant("a2")))).toBe(
       "u2",
@@ -116,5 +140,18 @@ describe("B33: the latest request stays raw", () => {
 
     state = applyActivation(state, [c2], run2);
     expect(omittedUnitIds(state)).toEqual(new Set(["u1", "a1", "a2"]));
+  });
+
+  it("a reflection-only prefix change also omits the earlier request (Pi sweeps on reflection)", () => {
+    const run1 = read(user("u1", 5_000), assistant("a1", 5_000));
+    const c1 = chunk("c1", ["u1", "a1"], 10_000);
+    let state = applyActivation(withState({ buffered: [c1] }), [c1], run1);
+    const run2 = read(...run1, user("u2", 100));
+    // The new request's first projection is append-only: u1 stays.
+    expect(omittedUnitIds(state).has("u1")).toBe(false);
+    // A reflection becomes active with no activation: the prefix moves, and u1 goes with it.
+    state = applyPrefixChange(state, run2);
+    expect(omittedUnitIds(state).has("u1")).toBe(true);
+    expect(omittedUnitIds(state).has("u2")).toBe(false);
   });
 });

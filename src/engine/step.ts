@@ -150,36 +150,42 @@ export function runStartTrigger(
 }
 
 /**
- * B36, the first `context` call of a run: activate on the run-start trigger when a chunk is
- * ready, decide reflection, then block at the backstop (unless backed off) or else maybe buffer.
+ * B36, the first `context` call of a run, part one: activate on the run-start trigger when a
+ * chunk is ready, then reflect. Reflection can wait on the model and change the state and
+ * gates, so the rest of run start is {@link continueRunStart}, decided afterwards on fresh
+ * inputs.
  */
 export function decideRunStart(
   units: readonly Unit[],
   state: EngineState,
   run: RunStart,
-  gates: Gates,
   t: Thresholds = THRESHOLDS,
 ): StepAction[] {
   const actions: StepAction[] = [];
-  let status = computeStatus(units, state, t);
-  let current = state;
+  const status = computeStatus(units, state, t);
   const trigger = runStartTrigger(run, status, t);
   if (trigger && status.canActivate) {
     const chunks = activation(state, units, status.pendingTokens, trigger, t);
-    if (chunks.length > 0) {
-      actions.push({ kind: "activate", chunks, trigger });
-      current = applyActivation(state, chunks, units);
-      status = computeStatus(units, current, t);
-    }
+    if (chunks.length > 0) actions.push({ kind: "activate", chunks, trigger });
   }
   actions.push({ kind: "reflect" });
-  if (status.mustBlock && !gates.blockBackedOff) {
-    actions.push({ kind: "block" });
-  } else {
-    const slice = planBuffer(status, gates, t);
-    if (slice) actions.push({ kind: "buffer", units: slice });
-  }
   return actions;
+}
+
+/**
+ * B36, part two, after the run-start reflection settled: block at the backstop unless backed
+ * off, or else maybe buffer.
+ */
+export function continueRunStart(
+  units: readonly Unit[],
+  state: EngineState,
+  gates: Gates,
+  t: Thresholds = THRESHOLDS,
+): StepAction[] {
+  const status = computeStatus(units, state, t);
+  if (status.mustBlock && !gates.blockBackedOff) return [{ kind: "block" }];
+  const slice = planBuffer(status, gates, t);
+  return slice ? [{ kind: "buffer", units: slice }] : [];
 }
 
 /** The blocking path's plan on fresh state, after the bounded wait for in-flight buffering. */

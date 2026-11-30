@@ -1,18 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { assistant, read, user } from "../test/engine-fixtures.ts";
-import {
-  calculateProjectedMessageRemoval,
-  resolveBlockAfter,
-  resolveBufferTokens,
-  resolveRetentionFloor,
-} from "../upstream/thresholds.ts";
 import {
   BLOCKING_CONCURRENCY,
   BUFFER_WAIT_MS,
   computeStatus,
   EMPTY_STATE,
   THRESHOLDS,
-} from "./index.ts";
+} from "../../engine/index.ts";
+import {
+  calculateProjectedMessageRemoval,
+  resolveBlockAfter,
+  resolveBufferTokens,
+  resolveRetentionFloor,
+} from "../../upstream/thresholds.ts";
+import { assistant, read, user } from "../engine-fixtures.ts";
 
 describe("thresholds (Mastra Code's numbers, factor 1 per D13)", () => {
   it("B1: activation threshold is 30,000 pending message tokens", () => {

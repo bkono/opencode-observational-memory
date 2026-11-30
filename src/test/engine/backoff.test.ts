@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Backoff, isBackedOff, recordFailure, recordSuccess } from "./index.ts";
+import { type Backoff, isBackedOff, recordFailure, recordSuccess } from "../../engine/index.ts";
 
 describe("B44: failures back off per kind", () => {
   it("waits 60 s after the first failure, doubling to a 15-minute cap", () => {

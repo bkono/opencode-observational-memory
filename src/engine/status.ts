@@ -21,7 +21,7 @@ export interface EngineState {
   readonly buffered: readonly Chunk[];
   /** Size of active memory (reflection plus active chunks), in observation tokens. */
   readonly observationTokens: number;
-  /** The request that was protected when the latest activation applied (B33). */
+  /** The request that was protected at the latest prefix change (B33). */
   readonly exemptUnitId?: string;
 }
 
@@ -121,8 +121,17 @@ export function selectActivationCount(
 }
 
 /**
+ * B33: a change the model sees anyway (an activation, a reflection, a compaction) moves the
+ * cached prefix, so the omission set is refreshed with it: the request protected right now
+ * becomes the exempt unit, and any request exempted earlier is omitted from here on.
+ */
+export function applyPrefixChange(state: EngineState, units: readonly Unit[]): EngineState {
+  return { ...state, exemptUnitId: protectedRequestId(units) };
+}
+
+/**
  * Applies an activation: the chunks move from buffered to active memory, their units become
- * observed, and the request protected right now is pinned as the exempt unit (B33).
+ * observed, and the exempt unit is refreshed (an activation is a prefix change).
  */
 export function applyActivation(
   state: EngineState,
@@ -133,19 +142,22 @@ export function applyActivation(
   const ids = new Set(chunks.map((chunk) => chunk.id));
   const observed = new Set(state.observedUnitIds);
   for (const chunk of chunks) for (const id of chunk.unitIds) observed.add(id);
-  return {
-    observedUnitIds: observed,
-    buffered: state.buffered.filter((chunk) => !ids.has(chunk.id)),
-    observationTokens:
-      state.observationTokens + chunks.reduce((total, chunk) => total + chunk.observationTokens, 0),
-    exemptUnitId: protectedRequestId(units),
-  };
+  return applyPrefixChange(
+    {
+      observedUnitIds: observed,
+      buffered: state.buffered.filter((chunk) => !ids.has(chunk.id)),
+      observationTokens:
+        state.observationTokens +
+        chunks.reduce((total, chunk) => total + chunk.observationTokens, 0),
+    },
+    units,
+  );
 }
 
 /**
- * B33: units the request omits. Observed units go, except the request that was protected
- * when the latest activation applied. Its omission waits for the next activation, even once a
- * newer request exists, so a new run's first request still extends the previous one (B34).
+ * B33: units the request omits. Observed units go, except the request that was protected at
+ * the latest prefix change. Its omission waits for the next prefix change, even once a newer
+ * request exists, so a new run's first request still extends the previous one (B34).
  */
 export function omittedUnitIds(state: EngineState): Set<string> {
   const omitted = new Set(state.observedUnitIds);

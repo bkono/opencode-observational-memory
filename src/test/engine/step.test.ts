@@ -1,16 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  assistant,
-  chunk,
-  OPEN,
-  read,
-  Simulation,
-  user,
-  withState,
-} from "../test/engine-fixtures.ts";
-import {
   blockingBatches,
   computeStatus,
+  continueRunStart,
   decideRunStart,
   decideStep,
   EMPTY_STATE,
@@ -20,7 +12,8 @@ import {
   type RunStart,
   runStartTrigger,
   shouldBuffer,
-} from "./index.ts";
+} from "../../engine/index.ts";
+import { assistant, chunk, OPEN, read, Simulation, user, withState } from "../engine-fixtures.ts";
 
 const ids = (items: readonly { id: string }[]) => items.map((item) => item.id);
 const kinds = (actions: { kind: string }[]) => actions.map((action) => action.kind);
@@ -235,12 +228,27 @@ describe("B36: run start", () => {
     lastProvider: "openai",
   };
 
-  it("activates on a provider change, before any other trigger", () => {
+  it("activates on a provider change", () => {
     const run = { ...warm, provider: "claude-agent" };
     expect(runStartTrigger(run, computeStatus(units, ready))).toBe("provider_change");
-    const actions = decideRunStart(units, ready, run, OPEN);
+    const actions = decideRunStart(units, ready, run);
     expect(kinds(actions)).toEqual(["activate", "reflect"]);
     expect(actions[0]).toMatchObject({ trigger: "provider_change" });
+  });
+
+  it("orders the triggers provider change, then TTL, then threshold", () => {
+    const big = read(
+      user("u1", 100),
+      assistant("a1", 30_000, { tool: true }),
+      assistant("a2", 50),
+      user("u2", 50),
+    );
+    const status = computeStatus(big, EMPTY_STATE);
+    expect(status.shouldObserve).toBe(true);
+    const idle = { ...warm, now: 9_000 + 300_000 };
+    expect(runStartTrigger({ ...idle, provider: "claude-agent" }, status)).toBe("provider_change");
+    expect(runStartTrigger(idle, status)).toBe("ttl");
+    expect(runStartTrigger(warm, status)).toBe("threshold");
   });
 
   it("activates once idle reaches the cache TTL", () => {
@@ -252,7 +260,7 @@ describe("B36: run start", () => {
   });
 
   it("does not activate below the threshold while the cache is warm", () => {
-    expect(kinds(decideRunStart(units, ready, warm, OPEN))).toEqual(["reflect"]);
+    expect(kinds(decideRunStart(units, ready, warm))).toEqual(["reflect"]);
   });
 
   it("activates at the threshold", () => {
@@ -263,18 +271,30 @@ describe("B36: run start", () => {
       user("u2", 50),
     );
     const state = withState({ buffered: [chunk("c1", ["u1", "a1"], 30_100)] });
-    expect(decideRunStart(big, state, warm, OPEN)[0]).toMatchObject({ trigger: "threshold" });
+    expect(decideRunStart(big, state, warm)[0]).toMatchObject({ trigger: "threshold" });
   });
 
-  it("then blocks at the backstop, or else maybe buffers", () => {
+  it("after reflection: blocks at the backstop, or else maybe buffers", () => {
     const huge = read(
       user("u1", 100),
       assistant("a1", 70_000, { tool: true }),
       assistant("a2", 50),
       user("u2", 50),
     );
-    expect(kinds(decideRunStart(huge, EMPTY_STATE, warm, OPEN))).toEqual(["reflect", "block"]);
-    expect(kinds(decideRunStart(units, EMPTY_STATE, warm, OPEN))).toEqual(["reflect", "buffer"]);
+    expect(kinds(decideRunStart(huge, EMPTY_STATE, warm))).toEqual(["reflect"]);
+    expect(kinds(continueRunStart(huge, EMPTY_STATE, OPEN))).toEqual(["block"]);
+    expect(kinds(continueRunStart(huge, EMPTY_STATE, { ...OPEN, blockBackedOff: true }))).toEqual(
+      [],
+    );
+    expect(kinds(continueRunStart(units, EMPTY_STATE, OPEN))).toEqual(["buffer"]);
+  });
+
+  it("decides buffering on the gates as they are after reflection", () => {
+    // Buffering was in flight when the run started and finished while reflection ran.
+    expect(kinds(continueRunStart(units, EMPTY_STATE, { ...OPEN, bufferInFlight: true }))).toEqual(
+      [],
+    );
+    expect(kinds(continueRunStart(units, EMPTY_STATE, OPEN))).toEqual(["buffer"]);
   });
 });
 
@@ -320,12 +340,11 @@ describe("scenarios over tool steps (Pi runtime and regression specs)", () => {
     };
     sim.units.push(user("continue", 10));
     const units = sim.view();
-    const actions = decideRunStart(
-      units,
-      sim.state,
-      { now: 10 * 3_600_000, lastActivityAt: 1, cacheTtlMs: 300_000 },
-      OPEN,
-    );
+    const actions = decideRunStart(units, sim.state, {
+      now: 10 * 3_600_000,
+      lastActivityAt: 1,
+      cacheTtlMs: 300_000,
+    });
     const activated = actions.flatMap((action) =>
       action.kind === "activate" ? ids(action.chunks) : [],
     );

@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { assistant, chunk, read, user, withState } from "../test/engine-fixtures.ts";
 import {
   activatableChunks,
   computeStatus,
   liveBufferedChunks,
   selectActivationCount,
-} from "./index.ts";
+} from "../../engine/index.ts";
+import { assistant, chunk, read, user, withState } from "../engine-fixtures.ts";
 
 const ids = (items: readonly { id: string }[]) => items.map((item) => item.id);
 

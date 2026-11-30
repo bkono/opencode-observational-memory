@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { decideReflection } from "./index.ts";
+import { decideReflection } from "../../engine/index.ts";
 
 const decide = (
   observationTokens: number,

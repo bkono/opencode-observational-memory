@@ -16,6 +16,11 @@ export interface UnitInput {
   readonly toolResultIds: readonly string[];
   /** The assistant response was aborted or errored, so its calls will never get results (B13). */
   readonly failed?: boolean;
+  /**
+   * A user-role row the host added rather than the person (fork notice, inbox, background
+   * result, other synthetic rows). It is never the protected request (B33).
+   */
+  readonly injected?: boolean;
 }
 
 export interface Unit extends UnitInput {
@@ -60,13 +65,13 @@ export function selectSafePrefix<T extends UnitInput>(units: readonly T[]): T[] 
 }
 
 /**
- * B33: the request that started the current (or last) run, the newest user unit. It stays
- * raw while the run works, even once observed.
+ * B33: the request that started the current (or last) run, the newest user unit the person
+ * wrote. It stays raw while the run works, even once observed.
  */
 export function protectedRequestId(units: readonly UnitInput[]): string | undefined {
   for (let index = units.length - 1; index >= 0; index -= 1) {
     const unit = units[index];
-    if (unit?.role === "user") return unit.id;
+    if (unit?.role === "user" && !unit.injected) return unit.id;
   }
   return undefined;
 }
