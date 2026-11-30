@@ -1,0 +1,6 @@
+node_modules/
+coverage/
+*.log
+.DS_Store
+# Spike and eval output stays out of the tree; evidence goes to ~/.local/state/opencode-om/
+spike/**/out/

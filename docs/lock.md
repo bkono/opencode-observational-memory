@@ -1,0 +1,146 @@
+# Behavior lock: OM for OpenCode v2
+
+Lock revision **L1** (2026-11-30). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+
+Each row is one behavior of the source with its decision:
+
+- **keep**: OpenCode must behave the same.
+- **change**: new behavior, stated in the row.
+- **drop**: not built.
+
+The ref column names who decided:
+
+- **H** is the handoff's list of behaviors to preserve (Bryan, `sbd-mastra-factory/docs/om-opencode-handoff.md`).
+- **D#** is a decision in `docs/plan.md` §2 and §10.
+- **P** is proposed and still needs Bryan's call. It is built only after he decides.
+
+Changing a locked row takes Bryan's decision, recorded as a new revision (L2, ...) at the bottom.
+
+Every kept or changed row gets a behavior test in this repo that names the row (`B12: ...`). The pin column lists the Pi test that pinned it in the source.
+
+## Thresholds
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B1 | Activation threshold: 30,000 pending message tokens. | `src/config.ts:14-83`, `engine.ts:103,112` | keep | H | `units.test.ts:76` |
+| B2 | Buffer interval 6,000 tokens (1/5 of B1), halving to 3,000 once pending ≥ B1 − 1.1 × interval. | `engine.ts:129-138` | keep | H | `units.test.ts:211` |
+| B3 | Activation keeps a ~2,000-token raw tail (Mastra projected-removal math). | `engine.ts:188-225` | keep | H | `units.test.ts:231` |
+| B4 | Observation blocking backstop at 60,000 (2 × B1). | `engine.ts:114` | keep | H | `runtime.test.ts` "blocks only at blockAfter" |
+| B5 | Reflection: background from 20,000 observation tokens, activation at 40,000, blocking at 44,000. | `engine.ts:237-277` | keep | H | `units.test.ts:245` |
+| B6 | The observer sees about 1,000 tokens of prior observations, truncated so 🔴 and ✅ lines are kept. | `observer.ts:77`, `upstream/truncate.ts` | keep | H | `parity.test.ts` |
+| B7 | Tool results are capped at 5,000 tokens in the observer transcript. String argument preview 400 chars, argument JSON 2,000 chars, reasoning 2,000 chars. | `transcript.ts:29-31,167` | keep | H | `units.test.ts:90` |
+| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | change: a runtime fit of provider usage against OM's local count of the exact projected request, smoothed and clamped, replacing the static per-model divisor (Opus 5.5 ÷ 1.40). | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
+
+## Observation lifecycle
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B9 | Coverage is tracked by message id, never by timestamp. | `runtime.ts:116-125` | keep (OpenCode stored message ids) | H | regression set |
+| B10 | Pending tokens are summed over observable units not yet observed. Unbuffered tokens exclude units covered by live buffered chunks. | `engine.ts:96-101` | keep | H | `units.test.ts` |
+| B11 | A buffered chunk is live only while every unit it covers is present. Otherwise it is stale and its units are buffered again. | `engine.ts:167-170` | keep | H | regression R1 |
+| B12 | Buffering runs in the background on the whole safe prefix of unbuffered units, one call in flight at a time. It is never awaited below B4. | `runtime.ts:716-758` | keep | H | `runtime.test.ts` P1 and P3 |
+| B13 | The safe prefix is the longest prefix with no open tool call. A new user or assistant unit clears open calls, and calls on aborted or errored responses are ignored. | `engine.ts:144-158,46` | keep | H | regressions 2 and 2b |
+| B14 | A unit is read if it is assistant output or an assistant unit follows it. Unread units are never activated. | `runtime.ts:566-584` | keep | H | regression 7 |
+| B15 | Activation is a swap with no model call. Ready chunks activate in order and stop at the first chunk covering an unread unit. The count follows Mastra's projected removal toward pending − B3. | `runtime.ts:675-714`, `engine.ts:173-225` | keep | H | `units.test.ts:231` |
+| B16 | Step order: skip buffering when band activation is possible, else maybe buffer; activate at ≥ B1; block at ≥ B4 unless backed off; then decide reflection. | `runtime.ts:359-391` | keep | H | `runtime.test.ts` |
+| B17 | Blocking observation: wait up to 60 s for in-flight buffering, activate everything ready, then observe the remaining read units in about 12k batches at safe boundaries, 4 in parallel. | `runtime.ts:834-896` | keep | H | `runtime.test.ts` |
+| B18 | Buffered observers see earlier buffered chunks (`combineObservationsForBuffering`). | commit `674934d` | keep | H | regression `:376` |
+| B19 | Prompts are exact per path. Buffered calls get no current-task or suggested-response extractors. Synchronous calls get the full extractor set plus prior blocks. | commit `c851956` | keep | H | regressions `:290`, `:300` |
+| B20 | The observer instruction labels host-injected messages and keeps its own job out of current-task. | `observer.ts:34-41`, `870db6d` | change: labels for OpenCode's synthetic, skill, inbox, background-result and shell messages | H | n/a |
+| B21 | Pi `!cmd` bash entries are not observable and stay raw permanently. | `runtime.ts:566-584` | change: OpenCode shell messages are ordinary units and are observable. The Pi limit came from Pi's context-edit rules, which OpenCode lacks. | plan §6.1 | regression 1 |
+| B22 | Images go to observers whose model accepts images, up to 8 per call. | `observer.ts:27` | change: `generate.text` takes text only (F13), so images appear as placeholders naming mime and file. Revisit if S5 adopts the Effect path. | D7 | `parity.test.ts` |
+| B23 | Temporal markers: a reminder line goes before any user message that follows ≥ 10 minutes of silence, computed over the full history. The observer transcript shows the same line. | `runtime.ts:133-147,324-332` | keep | H | `parity.test.ts` |
+| B24 | The observer's thread title renames the session unless the user named it. | `runtime.ts:814-826` | P: drop. OpenCode generates titles natively, and a second writer would fight it. | P | n/a |
+
+## Reflection
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B25 | The reflection decision table: activate a buffered reflection at ≥ 40k, block at ≥ 44k with none buffered, and start buffering from 20k. | `engine.ts:237-277` | keep | H | `units.test.ts:245` |
+| B26 | A buffered reflection slices the existing reflection plus the oldest active chunks up to 20k, targeting 0.75 × the slice. A synchronous reflection takes everything, targeting 40k. | `runtime.ts:931-1100` | keep | H | `runtime.test.ts` |
+| B27 | Compression levels 1 to 4: take the first result under the target, else the smallest. Degenerate or empty output skips the level. | `reflector.ts:80-134` | keep | H | `parity.test.ts:97` |
+| B28 | A buffered reflection is discarded unless its base reflection is current and every chunk in it is still active. | `runtime.ts:1011-1015` | keep | H | `parity.test.ts:203` |
+| B29 | Reflection keeps group provenance (`reconcileObservationGroupsFromReflection`), so recall ranges survive. | `reflector.ts:117` | keep | H | `parity.test.ts` |
+
+## Projection and cache
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B30 | Memory is rendered as one OM block: context prompt, instructions, recall instructions, `<observations>` with groups and relative time, `<current-task>` and `<suggested-response>`. | `context.ts`, `runtime.ts:279-356` | keep content. **Placement is open: D9, the behavioral A/B.** | D9 | `parity.test.ts:43,65` |
+| B31 | A continuation reminder goes immediately after the OM block whenever memory exists. | `runtime.ts:352-355` | keep | H | `parity.test.ts` |
+| B32 | Units covered by activations are omitted from the request. | `runtime.ts:305-323` | change: the omission is request-local, recomputed every call from stored state, instead of Pi `context_edit` entries. An activation applies only after its record is stored. | D3, plan §6.2 | regression 6 |
+| B33 | The newest user request stays raw even after it is observed. Its omission waits until a newer request exists. | `runtime.ts:156-164`, `281e9c4` | keep | H | regression `:316` |
+| B34 | The prompt prefix changes only on activation, reflection, or a day rollover while memory exists. Between them every request is an append-only extension of the one before. | `runtime.ts:587-604,1106-1156` | keep | H | `prefix-signal.test.ts:96` (property) |
+| B35 | One run-start activation plus deferred edits changes the prefix on one request, not two. | `c5c0ffc`, `fb6d528` | keep | H | regression A2 |
+| B36 | At run start, activate on a provider change, on idle ≥ the cache TTL, or at ≥ B1, in that order. | `runtime.ts:617-673` | keep | H | `runtime.test.ts` P5, "provider change" |
+| B37 | The cache TTL is the model's prompt-cache lifetime, else Mastra's `activation-ttl.ts` table. Idle cache warming counts as activity. | `upstream/activation-ttl.ts:84-103`, `runtime.ts:532` | change: the TTL comes from OpenCode `model.cache.ttl`, else the table. Activity includes OpenCode warming requests OM shapes. | plan §6.5 | `runtime.test.ts` |
+| B38 | A `context:prefix` signal is emitted for pi-hashline-readmap's stale-mask gate. | `runtime.ts:482-492` | drop: no consumer in OpenCode | plan | `prefix-signal.test.ts` (the property in B34 is kept) |
+| B39 | Requests from OpenCode's own `generate` path (goal judge, cache warming) get the same projection. | n/a (Pi has no equivalent) | change: new | plan §6.4, F23 | new |
+| B40 | Messages that are not units (instruction updates, the goal reminder) are never omitted and keep their relative order. | n/a | change: new, OpenCode-specific | plan §6.3, F6 | new |
+
+## Models and failure handling
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B41 | The observer and reflector take the first available candidate from a fixed chain, with an override placed first. | `models.ts` | change: chain `openai/gpt-6.1-terra#medium`, `openai/gpt-6-luna#medium`, `openai/gpt-5.6-luna`, `claude-agent/haiku`. Override is plugin option `model`. Zen excluded. | D6, D7 | `units.test.ts:158,174,182` |
+| B42 | Calls stream (Codex OAuth). Each attempt has a 120 s timeout. | `models.ts:84-93,145` | keep (`generate.text` folds a stream, F13) | H | n/a |
+| B43 | Transient errors retry on the same model at 1 s and 4 s, then fail over to the next candidate. An unparseable or degenerate result also fails over. | `models.ts:80-82`, `observer.ts:157-186` | keep | H | `parity.test.ts:118,178` |
+| B44 | Failures back off per kind (buffer, block, reflect): 60 s doubling to 15 min, reset on success. A failure never fails the user's turn. | `runtime.ts:109-110,606-615` | keep | H | regression 8 |
+| B45 | With no model available, new observer work stops and existing memory is still injected. | `runtime.ts:191-192,543-555` | keep | H | regression 3 |
+| B46 | Failover is visible (an event plus a status warning). | `0191d1f` | keep | H | `parity.test.ts:248` |
+| B47 | Reasoning effort is medium on OpenAI reasoning models and unset on Anthropic. | `models.ts:84-93` | change: expressed as the model ref variant (`#medium`) | D7 | n/a |
+
+## Recall
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B48 | `om_recall({range} \| {query})`. A range returns an inclusive slice. A query is a case-insensitive substring match, newest first, up to 5 hits with ±1 neighbour each. | `recall.ts` | keep | H | none in Pi; new tests here |
+| B49 | Recall caps: 20k tokens total, 8k per tool result, 4k chars of reasoning. | `recall.ts:7-8,28` | keep | H | new |
+| B50 | Recall reads the full raw history, including omitted units. | `recall.ts` | change: reads `ctx.session.context` (since the last compaction). For older ranges it returns ids and points to `opencode.session.read` (`sqlite_fts` on). | D4, D10 | new |
+
+## History changes and scope
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B51 | Going back in history (Pi `/tree`) restores that point's memory. Background results from the old history are dropped. | `runtime.ts:251-261`, `state.ts:107` | change: anchored records plus the revert event (plan §6.8) | D3, H | regression 4 |
+| B52 | A fork carries the memory of its fork point. | branch replay | change: copy and remap in the `fork` hook | H | new |
+| B53 | OM never runs in subagent sessions. | pi-minions path filter, `subsessions/manager.ts:35-44` | change: checked inside OM by session identity (`parentID`). `om_recall` is removed for subagents. | H | new |
+| B54 | Raw history is never deleted, only omitted from the model's context. | design | keep (host rows; compaction never deletes) | H, D4 | n/a |
+
+## Compaction
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B55 | OM owns compaction. Memory is brought up to date first, the kept tail starts at the first unobserved unit, the summary is a pointer to memory, and no second summarizer runs. | `index.ts`, `runtime.ts` (`session_before_compact`) | keep through the `compaction` hook `result` with `metadata.keepID`. Manual `/compact` included. | D5 | regression 6, R2 |
+| B56 | A cancelled compaction commits nothing. | `runtime.ts` (signal) | keep | H | regression 6 |
+
+## State
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B57 | State is versioned records (chunk, activation, reflection), and active memory is replayed from them. | `state.ts:16-209` | change: records in `ctx.storage`, each anchored to the newest unit present at write time | D3 | `runtime.test.ts` restart |
+| B58 | A restart restores the identical OM block. | `runtime.test.ts` | keep | H | `runtime.test.ts` |
+| B59 | No migration from older OM state. | D1 (Pi) | keep (old OpenCode OM state is not read) | D2 | n/a |
+
+## Visibility and configuration
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B60 | A footer status line: pending/threshold, memory/40k, paused reason, in-flight work, last failure or fallback. | `runtime.ts:1209-1233` | change: `ctx.rpc` plus a `./tui` footer slot. Desktop later. iOS not covered (F24). | plan phase 6 | `activation-ui.test.ts` |
+| B61 | Transcript rows for activation (`✓ Activated N observations…`) and reflection (`◆ reflection generation N`). | `ui.ts:30-62` | P: change to TUI toasts on activation and reflection. OpenCode has no hidden transcript entries. | P | `activation-ui.test.ts` |
+| B62 | `/om` and `/om observations`. | `index.ts` | P: change to an RPC method the TUI plugin exposes as a command | P | n/a |
+| B63 | `PI_OM_DISABLE=1` disables OM. | `config.ts:79-81` | change: `OPENCODE_OM_DISABLE=1` | D6 | n/a |
+| B64 | `PI_OM_TRACE=path.jsonl` writes the event trace. | `runtime.ts` | P: keep as `OPENCODE_OM_TRACE`. It is a debugging aid, not a behavior knob. | P | n/a |
+| B65 | `PI_OM_MODEL` overrides the model. | `config.ts:79` | change: plugin option `model` | D6 | n/a |
+| B66 | `PI_CACHE_RETENTION=long`. | `runtime.ts:532` | drop: OpenCode configures cache TTL per model | plan | n/a |
+| B67 | A version gate refuses to run on a host too old for safe activation. | `index.ts:27-56` | change: refuse on OpenCode older than 2.4.3 (the source this lock was built against) | plan | n/a |
+
+## Upstream code
+
+| # | Behavior | Pi source | Decision | Ref | Pi pin |
+|---|---|---|---|---|---|
+| B68 | Prompts, parser, thresholds, activation TTL table, date utils, observation groups and truncation are vendored verbatim from `@mastra/memory` with Apache-2.0 headers, plus a drift check. | `src/upstream/*`, `scripts/upstream-diff.mjs` | change: vendored fresh from the current `@mastra/memory`, not copied from Pi. The drift check covers the parser and thresholds too, not only the prompts. | plan §5 | `upstream-diff.mjs` |
+
+## Revisions
+
+- **L1** (2026-11-30): initial lock. Open P rows: B24, B61, B62, B64.
