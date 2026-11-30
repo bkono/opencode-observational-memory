@@ -1,12 +1,15 @@
 // S5a: does a promise plugin's ctx.session.generate honor `system`, `history: false` and `model`?
 // The system prompt carries a codeword the user prompt never mentions; history must be absent.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { prompt, sessionOf, startServer } from "../lib/oc.mjs";
 
-const dir = path.join(homedir(), ".local/state/opencode-om/spikes/s5a-passthrough");
-rmSync(dir, { recursive: true, force: true });
+// Each run gets its own directory; earlier evidence is never removed.
+const base = path.join(homedir(), ".local/state/opencode-om/spikes/s5a-passthrough");
+mkdirSync(base, { recursive: true });
+const dir = mkdtempSync(path.join(base, "run-"));
+console.error(`evidence: ${dir}`);
 const jobs = path.join(dir, "jobs");
 const repo = path.join(dir, "repo");
 mkdirSync(jobs, { recursive: true });

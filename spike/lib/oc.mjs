@@ -9,6 +9,12 @@ export const PASSWORD = "om-spike-local";
 
 /** Starts `opencode serve` with an isolated config dir that loads the given plugin dirs. */
 export async function startServer({ dir, port, plugins, env = {}, experimental }) {
+  try {
+    await api(`http://127.0.0.1:${port}`, "GET", "/api/session?limit=1");
+    throw new Error(`port ${port} already serves OpenCode; stop that server first`);
+  } catch (error) {
+    if (String(error.message).startsWith("port ")) throw error;
+  }
   const config = path.join(dir, "config");
   mkdirSync(config, { recursive: true });
   writeFileSync(
@@ -31,7 +37,14 @@ export async function startServer({ dir, port, plugins, env = {}, experimental }
   for (let i = 0; i < 60; i++) {
     try {
       await api(url, "GET", "/api/session?limit=1");
-      return { url, child, stop: () => process.kill(-child.pid, "SIGTERM") };
+      const stop = () => {
+        try {
+          process.kill(-child.pid, "SIGTERM");
+        } catch (error) {
+          if (error.code !== "ESRCH") throw error;
+        }
+      };
+      return { url, child, stop };
     } catch {
       await new Promise((r) => setTimeout(r, 500));
     }

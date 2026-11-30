@@ -280,7 +280,7 @@ Evidence directories are under `~/.local/state/opencode-om/spikes/`. Each spike'
 
 | # | Result | Evidence |
 |---|---|---|
-| S1 | **D9 decided: message placement** (§7.2). Mechanics pass on both providers: the OM block reaches `openai` through the request and `claude-agent` through the messages or `claudeCodeInstructions`; forks renumber ids, so trials address the cut by position. | `spike/s1-placement/README.md`, `s1a-mechanics/`, `s1-d9/run1/` |
+| S1 | **D9 decided: message placement** (§7.2). Mechanics pass on both providers: the OM block reaches `openai` through the request and `claude-agent` through the messages or `claudeCodeInstructions`; forks renumber ids, so trials address the cut by position. | `spike/s1-placement/README.md`, `s1a-mechanics/run-ixC1jq/` (regenerated after the original run's directory was deleted by an earlier version of `smoke.mjs`), `s1-d9/run1/` |
 | S2 | **Pass.** `keepID` honored for manual, automatic and precompute compaction; zero summarizer sends; no repeats. Kept tail becomes checkpoint text, including the triggering request; precompute's hook sees an early prefix and is not re-run at commit (F33, §6.7). | `spike/s2-compaction/README.md`, `s2/run-CDBSsz/` |
 | S3 | **Pass.** p95 set ≤ 0.17 ms at 20 KiB and ≤ 0.50 ms at 200 KiB; 64 MiB round trip; survives restart; scan paging documented (F34). | `spike/s3-storage/README.md`, `s3/run-27RKs3/`, `s3/run-wR04EH/` |
 | S4 | **Pass with design changes.** Fork mapping exact on full, `before`, nested, in-flight and compacted forks via the `seq` suffix; revert commit delivered once to the owner but also to another location; context absence is not deletion (F31, F32, §6.2, §6.8). | `spike/s4-fork-revert/README.md`, `s4/run-21hrMl/` |

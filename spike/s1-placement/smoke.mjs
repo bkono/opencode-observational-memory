@@ -1,12 +1,15 @@
 // S1a mechanics smoke: does each arm deliver an OM block the model can use, on each provider?
 // The block carries a code that appears nowhere else; the off arm must not know it.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { api, pool, prompt, sessionOf, startServer } from "../lib/oc.mjs";
 
-const dir = path.join(homedir(), ".local/state/opencode-om/spikes/s1a-mechanics");
-rmSync(dir, { recursive: true, force: true });
+// Each run gets its own directory; earlier evidence is never removed.
+const base = path.join(homedir(), ".local/state/opencode-om/spikes/s1a-mechanics");
+mkdirSync(base, { recursive: true });
+const dir = mkdtempSync(path.join(base, "run-"));
+console.error(`evidence: ${dir}`);
 const out = path.join(dir, "out");
 const repo = path.join(dir, "repo");
 mkdirSync(repo, { recursive: true });

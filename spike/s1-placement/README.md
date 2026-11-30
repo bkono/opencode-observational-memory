@@ -4,6 +4,10 @@
 
 OM replaces older history with an observations block. Should the block live in the **system** prompt or in the **messages**, as the first user message of the kept tail? Bryan has seen serious behavioral divergence between content in the system prompt and content outside it, so the decision rests on behavior measured on the real OpenCode binary, not on cache numbers alone (D9).
 
+## Mechanics smoke
+
+`smoke.mjs` checks that each arm delivers a block the model can use. The block carries a code that appears nowhere else. Result in `~/.local/state/opencode-om/spikes/s1a-mechanics/run-ixC1jq/results.json`: off answers UNKNOWN, while system and message answer CRIMSON-42 on both `openai/gpt-6.1-sol` and `claude-agent/haiku`. Each run writes a new `run-*` directory.
+
 ## Method
 
 **Real binary, real providers.** A private `opencode serve` (v2.4.3) loads the spike plugin `plugin/server.ts` from an isolated config. Primary models are `openai/gpt-6.1-sol` (Codex subscription) and `claude-agent/opus` (Claude subscription, the provider Bryan uses).
