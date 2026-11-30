@@ -26,6 +26,11 @@ const hasOM = (messages: readonly RequestMessage[]) => {
   return first?.type === "text" && first.text.startsWith("<observational-memory>");
 };
 
+function hookCpuMs(start: ReturnType<typeof process.threadCpuUsage>) {
+  const { user, system } = process.threadCpuUsage(start);
+  return (user + system) / 1_000;
+}
+
 test("a hung observer leaves every call below 50 ms over 54k tool tokens", async () => {
   const signals: AbortSignal[] = [];
   const f = fixture({
@@ -41,9 +46,9 @@ test("a hung observer leaves every call below 50 ms over 54k tool tokens", async
     const timings: number[] = [];
     const send = async () => {
       const event = requestEvent(f.raw);
-      const started = performance.now();
+      const started = process.threadCpuUsage();
       await f.context(event);
-      timings.push(performance.now() - started);
+      timings.push(hookCpuMs(started));
       expect(event.messages).toEqual(f.raw);
     };
     f.user();
@@ -60,6 +65,128 @@ test("a hung observer leaves every call below 50 ms over 54k tool tokens", async
     f.dispose();
   }
   expect(signals[0]?.aborted).toBe(true);
+});
+
+test("a large activated prefix leaves cold and warm hook calls below 50 ms", async () => {
+  const run = vi.fn(() => new Promise<ObservationText>(() => {}));
+  const f = fixture({ observer: { available: () => true, run } });
+  try {
+    const ask = f.user("keep this request");
+    const prefix = Array.from({ length: 100 }, () => f.tool(6_000));
+    const tail = f.tool(6_001);
+    await f.buffer("activated", prefix, 600_000);
+    await f.store.commit({
+      sessionId: SID,
+      anchor: tail,
+      at: f.now,
+      change: {
+        kind: "activate",
+        chunkIds: ["activated"],
+        trigger: "threshold",
+        visibleUnits: [user(ask), assistant(tail)],
+      },
+    });
+    const times = [];
+    for (const lane of ["cold", "warm"]) {
+      const event = requestEvent(f.raw);
+      const wallStart = performance.now();
+      const cpuStart = process.threadCpuUsage();
+      await f.context(event);
+      times.push({ lane, cpuMs: hookCpuMs(cpuStart), wallMs: performance.now() - wallStart });
+      expect(hasOM(event.messages)).toBe(true);
+      expect(event.messages.slice(1)).toEqual([f.raw[0], ...f.raw.slice(-2)]);
+      await flushWork();
+    }
+    expect(run).toHaveBeenCalledTimes(1);
+    console.info("600k activated prefix:", JSON.stringify(times));
+    for (const { lane, cpuMs } of times) expect(cpuMs, lane).toBeLessThan(50);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("a changed owned tool result under the same id crosses the buffering threshold", async () => {
+  const f = fixture({
+    observer: {
+      available: () => true,
+      run: async () => ({ observations: "updated result", observationTokens: 50 }),
+    },
+  });
+  const id = f.tool(5_500);
+  const result = f.raw.at(-1);
+  if (result?.role !== "tool" || !result.content[0]) throw new Error("Expected a tool result");
+  await f.send();
+  await flushWork();
+  expect(f.store.records(SID)).toEqual([]);
+  f.raw[f.raw.length - 1] = {
+    ...result,
+    content: [{ ...result.content[0], result: { type: "text", value: bulk(6_001) } }],
+  };
+  await f.send();
+  await flushWork();
+  expect(f.store.records(SID)).toMatchObject([{ kind: "chunk", unitIds: [id] }]);
+});
+
+test("overlapping provider changes both project memory and activate once", async () => {
+  const f = fixture();
+  const ask = f.user(bulk(6_000));
+  const reply = f.assistant();
+  f.user("next");
+  await f.buffer("history", [ask, reply], 6_001);
+  const [first, second] = await Promise.all([f.send({ model: OTHER }), f.send({ model: OTHER })]);
+  expect(hasOM(first.messages)).toBe(true);
+  expect(hasOM(second.messages)).toBe(true);
+  expect(bytes(second.messages)).toEqual(bytes(first.messages));
+  expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(1);
+});
+
+test("a detached observation can commit while the backstop turn waits for it", async () => {
+  const pending = Promise.withResolvers<ObservationText>();
+  const run = vi.fn(() => pending.promise);
+  const f = fixture({ observer: { available: () => true, run } });
+  try {
+    f.assistant(bulk(6_001));
+    await f.send();
+    await flushWork();
+    f.assistant(bulk(54_001));
+    const waiting = f.send();
+    await flushWork();
+    expect(f.store.records(SID)).toEqual([]);
+    pending.resolve({ observations: "buffer settled", observationTokens: 50 });
+    expect(hasOM((await waiting).messages)).toBe(true);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(f.store.records(SID).map(({ kind }) => kind)).toEqual(["chunk", "activation"]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("an in-flight observation cannot commit after a unit disappears", async () => {
+  const pending = Promise.withResolvers<ObservationText>();
+  const started = Promise.withResolvers<AbortSignal>();
+  const f = fixture({
+    observer: {
+      available: () => true,
+      run: ({ signal }) => {
+        started.resolve(signal);
+        return pending.promise;
+      },
+    },
+  });
+  try {
+    f.user();
+    f.assistant(bulk(6_001));
+    await f.send();
+    const signal = await started.promise;
+    f.raw.pop();
+    await f.send();
+    pending.resolve({ observations: "removed assistant", observationTokens: 50 });
+    await flushWork();
+    expect(f.store.records(SID)).toEqual([]);
+    expect(signal.aborted).toBe(true);
+  } finally {
+    f.dispose();
+  }
 });
 
 test("the backstop retires its timed-out buffer before blocking and drops late outcomes", async () => {

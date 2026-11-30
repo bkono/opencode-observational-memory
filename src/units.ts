@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { getEncoding } from "js-tiktoken";
 import { applyReadRule, type Unit } from "./engine/index.ts";
@@ -39,6 +40,7 @@ interface Tape {
 }
 
 export type RowFactIndex = ReadonlyMap<string, RowFact>;
+export type UnitTokenMemo = Map<string, { readonly hash: string; readonly tokens: number }>;
 
 interface IndexedUnit extends Unit {
   readonly marker?: string;
@@ -152,11 +154,24 @@ function countUnit(head: UnitHead): number {
   return tokens;
 }
 
+function memoizedTokens(head: UnitHead, memo: UnitTokenMemo): number {
+  const hash = createHash("sha256")
+    .update(JSON.stringify(head.message.content))
+    .update(JSON.stringify(head.role === "assistant" ? head.tools.map((tool) => tool.content) : []))
+    .digest("hex");
+  const cached = memo.get(head.id);
+  if (cached?.hash === hash) return cached.tokens;
+  const tokens = countUnit(head);
+  memo.set(head.id, { hash, tokens });
+  return tokens;
+}
+
 export function indexTranscript(
   tape: Tape,
   facts: RowFactIndex,
   timestamp: Intl.DateTimeFormat,
   emittedMarkers: ReadonlyMap<string, string | undefined>,
+  counts: { readonly observedUnitIds: ReadonlySet<string>; readonly memo: UnitTokenMemo },
 ): IndexedTranscript {
   let lastAssistant: IndexedTranscript["lastAssistant"];
   let previousEnd: number | undefined;
@@ -167,6 +182,8 @@ export function indexTranscript(
     const createdAt = fact && "createdAt" in fact ? fact.createdAt : undefined;
     const injected = fact?.kind === "injected";
     const assistant = fact?.kind === "assistant" ? fact : undefined;
+    const observed = counts.observedUnitIds.has(head.id);
+    if (observed) counts.memo.delete(head.id);
     if (role === "assistant") lastAssistant = assistant;
     const gap =
       role === "user" && !injected && createdAt !== undefined && previousEnd !== undefined
@@ -176,7 +193,7 @@ export function indexTranscript(
     inputs.push({
       id: head.id,
       role,
-      tokens: countUnit(head),
+      tokens: observed ? 0 : memoizedTokens(head, counts.memo),
       observable: true,
       toolCallIds: head.role === "assistant" ? [...head.toolCallIds] : [],
       toolResultIds: head.role === "assistant" ? [...head.toolResultIds] : [],

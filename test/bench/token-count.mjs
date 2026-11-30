@@ -33,13 +33,14 @@ const tape = transcriptTape(steps.flat());
 const facts = new Map();
 const markers = new Map();
 const timestamp = new Intl.DateTimeFormat("en-US", { timeZone: "UTC" });
+const counts = { observedUnitIds: new Set(), memo: new Map() };
 const samples = [];
 for (const label of ["cold", "retry"]) {
-  const cpuStart = process.cpuUsage();
+  const cpuStart = process.threadCpuUsage();
   const started = performance.now();
-  const { units } = indexTranscript(tape, facts, timestamp, markers);
+  const { units } = indexTranscript(tape, facts, timestamp, markers, counts);
   const ms = performance.now() - started;
-  const cpu = process.cpuUsage(cpuStart);
+  const cpu = process.threadCpuUsage(cpuStart);
   const tokens = units.reduce((total, unit) => total + unit.tokens, 0);
   assert.ok(tokens >= 59_800 && tokens <= 60_200, `unexpected fixture size ${tokens}`);
   assert.equal(units.length, 12);

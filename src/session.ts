@@ -39,6 +39,7 @@ import {
   type RowFactIndex,
   refreshRowFacts,
   transcriptTape,
+  type UnitTokenMemo,
 } from "./units.ts";
 
 export interface ModelPort<Input> {
@@ -155,10 +156,13 @@ function observationPrior(
 }
 
 export class Session {
+  private readonly turns = new Lock();
   private readonly lock = new Lock();
   private readonly project: ReturnType<typeof createProjection>;
   private facts: RowFactIndex = new Map();
   private readonly markers = new Map<string, string | undefined>();
+  private readonly tokens: UnitTokenMemo = new Map();
+  private visibleIds = new Set<string>();
   private lastRunStart?: string;
   private anchor?: string;
   private epoch = 0;
@@ -175,15 +179,31 @@ export class Session {
     this.project = createProjection(deps.time.day);
   }
 
-  async shape(messages: readonly RequestMessage[], model: ModelRef) {
+  shape(messages: readonly RequestMessage[], model: ModelRef) {
+    return this.turns.run(() => this.shapeTurn(messages, model));
+  }
+
+  private async shapeTurn(messages: readonly RequestMessage[], model: ModelRef) {
     const prepared = await this.lock.run(async () => {
       const tape = transcriptTape(messages);
+      const visibleIds = new Set(tape.heads.keys());
+      let shrank = false;
+      for (const id of this.visibleIds) {
+        if (visibleIds.has(id)) continue;
+        this.tokens.delete(id);
+        shrank = true;
+      }
+      if (shrank) this.invalidateWork();
+      this.visibleIds = visibleIds;
       this.facts = await refreshRowFacts(tape, this.facts, () => this.deps.host.rows(this.id));
-      const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers);
+      const { engine } = await this.deps.store.read(this.id);
+      const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
+        observedUnitIds: engine.observedUnitIds,
+        memo: this.tokens,
+      });
       this.anchor = transcript.units.at(-1)?.id;
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
-      const { engine } = await this.deps.store.read(this.id);
       const now = this.deps.clock();
       const actions = !this.anchor
         ? []
@@ -233,6 +253,10 @@ export class Session {
 
   dispose(): void {
     this.disposed = true;
+    this.invalidateWork();
+  }
+
+  private invalidateWork(): void {
     this.epoch++;
     this.retire("observation");
     this.retire("reflection");
