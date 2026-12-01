@@ -5,7 +5,8 @@
   "description": "Observational Memory for OpenCode v2: background observation and reflection that keep long sessions inside a small, cache-stable context.",
   "type": "module",
   "exports": {
-    "./server": "./src/server.ts"
+    "./server": "./src/server.ts",
+    "./tui": "./src/tui/index.tsx"
   },
   "files": [
     "src",
@@ -27,11 +28,26 @@
     "tokenx": "1.6.0",
     "zod": "4.6.7"
   },
+  "peerDependencies": {
+    "@opentui/solid": ">=0.9.9",
+    "solid-js": "^1.9.17"
+  },
+  "peerDependenciesMeta": {
+    "@opentui/solid": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
     "@opencode/ai": "2.4.3",
     "@opencode/plugin": "2.4.3",
+    "@opentui/core": "0.9.9",
+    "@opentui/solid": "0.9.9",
     "@types/node": "^24.10.0",
+    "solid-js": "1.9.17",
     "tsx": "^4.23.15",
     "typescript": "^6.0.2",
     "vitest": "^5.1.2"
