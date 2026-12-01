@@ -464,7 +464,7 @@ test("presence and buffering interleavings keep coverage unique and replayable",
 });
 
 test.each([false, true])(
-  "a replacement without task fields never publishes stale task fields (reflection=%s)",
+  "B19: discarding a chunk does not roll back its latest hint (reflection=%s)",
   async (reflected) => {
     const f = fixture();
     const ask = f.user();
@@ -506,24 +506,15 @@ test.each([false, true])(
     const shaped = await f.send({ model: OTHER });
     const memory = JSON.stringify(shaped.messages[0]);
     const records = f.store.records(SID);
-    const task = reflected ? "reflected task" : undefined;
-    const suggestion = reflected ? "reflected suggestion" : undefined;
     expect(records.at(-1)).toMatchObject({
       kind: "activation",
       chunkIds: ["replacement"],
-      task,
-      suggestion,
     });
     expect(hasOM(shaped.messages)).toBe(true);
-    expect(memory).not.toContain("stale task");
-    expect(memory).not.toContain("stale suggestion");
-    if (task && suggestion) {
-      expect(memory).toContain(task);
-      expect(memory).toContain(suggestion);
-    }
+    expect(memory).toContain("stale task");
+    expect(memory).toContain("stale suggestion");
     const snapshot = await f.store.read(SID);
-    expect(snapshot.section?.task).toBe(task);
-    expect(snapshot.section?.suggestion).toBe(suggestion);
+    expect(snapshot.section).toMatchObject({ task: "stale task", suggestion: "stale suggestion" });
     expect(replay(JSON.parse(JSON.stringify(records)))).toEqual(snapshot);
   },
 );
@@ -988,67 +979,92 @@ test("JSON replay of the private journal preserves the human and goal omissions"
   expect(replayed.engine.exemptUnitIds).toEqual(new Set([ask, goal]));
 });
 
+test("B19: an activation of task-less buffered chunks keeps the earlier block chunk's task", async () => {
+  const f = fixture();
+  const first = f.assistant();
+  const second = f.assistant();
+  const activate = (chunk: string, trigger: "block" | "threshold") =>
+    f.store.commit({
+      sessionId: SID,
+      anchor: second,
+      at: f.now,
+      change: { kind: "activate", chunkIds: [chunk], trigger, visibleUnits: [] },
+    });
+  const hint = { task: "Current objective", suggestion: "Continue the current work" };
+  await f.buffer("block", [first], 7_000, 100, hint);
+  await activate("block", "block");
+  await f.buffer("buffered", [second], 7_000, 100, {});
+  const live = await activate("buffered", "threshold");
+  expect(live.section).toMatchObject(hint);
+  expect(replay(JSON.parse(JSON.stringify(f.store.records(SID)))).section).toMatchObject(hint);
+});
+
 test.each([
   {
-    name: "keeps task fields when omitted",
+    name: "without a task keeps A",
     fields: {},
     recorded: { task: undefined, suggestion: undefined },
     expected: { task: "Current objective", suggestion: "Continue the current work" },
   },
   {
-    name: "keeps task fields when empty",
+    name: "with empty task fields keeps A",
     fields: { task: "", suggestion: "" },
     recorded: { task: undefined, suggestion: undefined },
     expected: { task: "Current objective", suggestion: "Continue the current work" },
   },
   {
-    name: "replaces task fields when provided",
+    name: "supplies the latest task hint",
     fields: { task: "Next objective", suggestion: "Start the next work" },
     recorded: { task: "Next objective", suggestion: "Start the next work" },
     expected: { task: "Next objective", suggestion: "Start the next work" },
   },
-])("reflection $name on publication and JSON replay", async ({ fields, recorded, expected }) => {
-  const f = fixture();
-  const earlier = f.assistant();
-  const anchor = f.assistant();
-  await f.buffer("earlier", [earlier], 7_000, 100, {
-    task: "Current objective",
-    suggestion: "Continue the current work",
-  });
-  await f.buffer("later", [anchor], 7_000, 100, {});
-  await f.store.commit({
-    sessionId: SID,
-    anchor,
-    at: f.now,
-    change: {
-      kind: "activate",
-      chunkIds: ["earlier", "later"],
-      trigger: "threshold",
-      visibleUnits: [],
-    },
-  });
-  const live = await f.store.commit({
-    sessionId: SID,
-    anchor,
-    at: f.now,
-    change: {
-      kind: "reflect",
-      visibleUnits: [],
-      candidate: {
-        id: "reflected",
-        basis: { chunkIds: ["earlier"] },
-        observations: "Consolidated history",
-        observationTokens: 50,
-        ...fields,
+])(
+  "B19: a reflection $name on publication and JSON replay",
+  async ({ fields, recorded, expected }) => {
+    const f = fixture();
+    const earlier = f.assistant();
+    const anchor = f.assistant();
+    await f.buffer("earlier", [earlier], 7_000, 100, {
+      task: "Current objective",
+      suggestion: "Continue the current work",
+    });
+    await f.buffer("later", [anchor], 7_000, 100, {});
+    await f.store.commit({
+      sessionId: SID,
+      anchor,
+      at: f.now,
+      change: {
+        kind: "activate",
+        chunkIds: ["earlier", "later"],
+        trigger: "threshold",
+        visibleUnits: [],
       },
-    },
-  });
-  const records = f.store.records(SID);
-  expect(records.at(-1)).toMatchObject({ kind: "reflection", ...recorded });
-  const replayed = replay(JSON.parse(JSON.stringify(records)));
-  expect.soft(live.section, "live section").toMatchObject(expected);
-  expect.soft(replayed.section, "replayed section").toMatchObject(expected);
-});
+    });
+    const live = await f.store.commit({
+      sessionId: SID,
+      anchor,
+      at: f.now,
+      change: {
+        kind: "reflect",
+        visibleUnits: [],
+        candidate: {
+          id: "reflected",
+          basis: { chunkIds: ["earlier"] },
+          observations: "Consolidated history",
+          observationTokens: 50,
+          ...fields,
+        },
+      },
+    });
+    const records = f.store.records(SID);
+    expect(records.at(-1)).toMatchObject({ kind: "reflection", ...recorded });
+    const replayed = replay(JSON.parse(JSON.stringify(records)));
+    expect.soft(live.section, "live section").toMatchObject(expected);
+    expect.soft(replayed.section, "replayed section").toMatchObject(expected);
+    expect.soft(live, "live hint").toMatchObject({ hint: expected });
+    expect.soft(replayed, "replayed hint").toMatchObject({ hint: expected });
+  },
+);
 
 test("the package does not export a phase-2 journal API", () => {
   const { resolve } = createRequire(import.meta.url);
