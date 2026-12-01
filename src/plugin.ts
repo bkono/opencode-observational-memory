@@ -18,7 +18,12 @@ import {
   recall,
 } from "./recall.ts";
 import { createReflector } from "./reflector.ts";
-import { attachStatusRpc, type StatusPublisher, type StatusSource } from "./rpc.ts";
+import {
+  attachStatusOnlyRpc,
+  attachStatusRpc,
+  type StatusPublisher,
+  type StatusSource,
+} from "./rpc.ts";
 import { type FailureStage, Session, type SessionDeps } from "./session.ts";
 import { type OmEvent, type OmStatus, STATUS_VERSION } from "./status.ts";
 
@@ -98,6 +103,7 @@ interface ContextOptions
   readonly models?: () => ModelsStatus;
   readonly location?: Plugin.Context["location"];
   readonly disabled?: boolean;
+  readonly unsupportedHost?: string;
   readonly changed?: SessionDeps["changed"];
 }
 
@@ -244,6 +250,7 @@ export function createContext(options: ContextOptions) {
           return { kind: "wrong_location", directory: await options.host.directoryOf(sessionID) };
         return { kind: (await childOf(sessionID)) ? "subagent" : "primary" };
       };
+      if (options.unsupportedHost) return load();
       const pending = load().catch((error: unknown) => {
         if (scopes.get(sessionID) === pending) scopes.delete(sessionID);
         throw error;
@@ -256,8 +263,10 @@ export function createContext(options: ContextOptions) {
       const { readOnly, ...facts } = await sessionFor(sessionID).statusFacts();
       const { chain = [], available = [], reason } = options.models?.() ?? {};
       const models = { chain, available, ...(reason && { reason }) };
-      const paused: OmStatus["paused"] = options.disabled
-        ? { kind: "disabled", reason: "OPENCODE_OM_DISABLE is set." }
+      const disabledReason =
+        options.unsupportedHost ?? (options.disabled ? "OPENCODE_OM_DISABLE is set." : undefined);
+      const paused: OmStatus["paused"] = disabledReason
+        ? { kind: "disabled", reason: disabledReason }
         : reason && available.length === 0
           ? { kind: "no-model", reason }
           : readOnly
@@ -488,6 +497,7 @@ export async function attachContext(
   options: Omit<ContextOptions, "host" | "location" | "changed">,
 ) {
   let publisher: StatusPublisher | undefined;
+  let disposeRpc: (() => Promise<void>) | undefined;
   const owner = new AbortController();
   const om = createContext({
     ...options,
@@ -497,11 +507,16 @@ export async function attachContext(
   });
   async function dispose() {
     owner.abort();
-    await Promise.all([publisher?.dispose(), om.dispose()]);
+    await Promise.all([disposeRpc?.(), om.dispose()]);
   }
   try {
+    if (options.unsupportedHost) {
+      if (ctx.rpc) disposeRpc = (await attachStatusOnlyRpc(ctx.rpc, om)).dispose;
+      return { ...om, dispose };
+    }
     if (ctx.rpc) {
       publisher = await attachStatusRpc(ctx.rpc, om);
+      disposeRpc = publisher.dispose;
       if (ctx.event)
         void watchPlacement(ctx.event, om.placementChanged, owner.signal).catch(() => {
           if (!owner.signal.aborted)

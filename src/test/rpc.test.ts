@@ -128,7 +128,7 @@ it("B62: observations returns memory only for a primary session in this location
   await publisher.dispose();
 });
 
-it("B60: a disabled plugin answers the status RPC with paused disabled", async () => {
+it("B60/B63: a disabled plugin answers the status RPC with paused disabled", async () => {
   const om = contextFixture({
     disabled: true,
     models: () => ({ chain: ["fixture/offline"], available: [], reason: "No model" }),

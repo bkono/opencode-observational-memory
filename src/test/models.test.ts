@@ -25,7 +25,7 @@ async function fixture(generate: Deps["generate"], options: Partial<Deps> = {}) 
 }
 
 describe("OM model chain", () => {
-  it("B41: tries the first listed override, dedupes, skips missing variants, and never adds Zen", async () => {
+  it("B41/B65: tries the first listed override, dedupes, skips missing variants, and never adds Zen", async () => {
     const generate = vi.fn<Deps["generate"]>().mockResolvedValue({ text: "ok" });
     const override = { providerID: "local", id: "observer", variants: [] };
     const chain = await fixture(generate, {

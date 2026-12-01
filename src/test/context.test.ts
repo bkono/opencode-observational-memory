@@ -560,7 +560,7 @@ test("B17: the backstop retires its timed-out buffer before blocking and drops l
   }
 });
 
-test("the head layout preserves bytes and tool ownership around id-less messages", async () => {
+test("B30/B31/B40: the head layout preserves bytes and tool ownership around id-less messages", async () => {
   const f = fixture();
   const checkpoint = f.user("checkpoint", "injected");
   const reminder: RequestMessage = { role: "user", content: [text("goal reminder")] };
@@ -627,7 +627,7 @@ test("host goal and step-limit rewrites pass through without memory", async () =
   }
 });
 
-test("with memory, a host rewrite preserves the order and bytes of surviving messages", async () => {
+test("B32/B40: with memory, a host rewrite preserves the order and bytes of surviving messages", async () => {
   const f = fixture();
   const old = f.user(bulk(6_000));
   const reply = f.assistant();
@@ -948,7 +948,7 @@ test("B45: unavailable models stop new calls but keep committed memory in the re
 });
 
 test.each(["provider_change", "ttl", "threshold"] as const)(
-  "run start publishes once on %s and a retry does not move the prefix",
+  "B35: run start publishes once on %s and a retry does not move the prefix",
   async (trigger) => {
     const f = fixture();
     const request = f.user();
@@ -1068,7 +1068,7 @@ test("a ready chunk ignores run-start triggers on a same-anchor retry and a late
   });
 });
 
-test("an activation does not reach the request until the store commit returns", async () => {
+test("B32: an activation does not reach the request until the store commit returns", async () => {
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const f = fixture({
@@ -1098,7 +1098,7 @@ test("an activation does not reach the request until the store commit returns", 
   expect(hasOM(event.messages)).toBe(true);
 });
 
-test("only the person's request and newest goal stay raw until the next publication", async () => {
+test("B35: only the person's request and newest goal stay raw until the next publication", async () => {
   const f = fixture();
   const ask = f.user(bulk(6_000));
   const oldGoal = f.user("old goal", "injected", true);
@@ -1119,6 +1119,11 @@ test("only the person's request and newest goal stay raw until the next publicat
   await f.buffer("more", [reply, nextAsk, nextGoal], 100);
   const last = await f.send({ model: OTHER });
   expect(ids(last)).toEqual([wake, nextAsk, nextGoal, large, anchor]);
+  const published = bytes(last.messages);
+  f.tool("one more step");
+  const extended = bytes((await f.send({ model: OTHER })).messages);
+  expect(extended.slice(0, published.length)).toEqual(published);
+  expect(extended.length).toBeGreaterThan(published.length);
 });
 
 test("JSON replay of the private journal preserves the human and goal omissions", async () => {
