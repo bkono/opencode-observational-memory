@@ -377,10 +377,7 @@ for (const [i, body] of withoutRecall.entries()) {
     body === disabled[i],
     `Enabled/disabled wire differs beyond recall registration at call ${i + 1}; see ${evidence}`,
   );
-  assert.ok(
-    body === baseline[i],
-    `Head/parent wire differs beyond recall registration at call ${i + 1}; see ${evidence}`,
-  );
+  assert.ok(enabled[i] === baseline[i], `Head/main wire differs at call ${i + 1}; see ${evidence}`);
 }
 
 const active = await run("active");
