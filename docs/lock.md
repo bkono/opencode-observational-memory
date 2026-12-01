@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L10** (2026-11-30). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L11** (2026-11-30). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -126,10 +126,10 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
-| B60 | A footer status line: pending/threshold, memory/40k, paused reason, in-flight work, last failure or fallback. | `runtime.ts:1209-1233` | change: `ctx.rpc` plus a `./tui` footer slot. Desktop later. iOS not covered (F24). | plan phase 6 | `activation-ui.test.ts` |
+| B60 | A footer status line: pending/threshold, memory/40k, paused reason, in-flight work, last failure or fallback. | `runtime.ts:1209-1233` | change: `ctx.rpc` plus the `prompt.footer.status` TUI slot. Desktop pill deferred. iOS gets the RPC only. | L11, P6-2 | `activation-ui.test.ts` |
 | B61 | Transcript rows for activation (`✓ Activated N observations…`) and reflection (`◆ reflection generation N`). | `ui.ts:30-62` | drop (L3): no toasts or per-event notices; the status footer (B60) is the only visible surface. | Bryan | `activation-ui.test.ts` |
-| B62 | `/om` and `/om observations`. | `index.ts` | deferred until there is a TUI plugin (phase 6). | Bryan (L5) | n/a |
-| B63 | `PI_OM_DISABLE=1` disables OM. | `config.ts:79-81` | change: `OPENCODE_OM_DISABLE=1` | D6 | n/a |
+| B62 | `/om` and `/om observations`. | `index.ts` | change: TUI-only slash commands. `/om` opens a status dialog. `/om observations` opens the active observations panel. | L11, P6-2 | n/a |
+| B63 | `PI_OM_DISABLE=1` disables OM. | `config.ts:79-81` | change: `OPENCODE_OM_DISABLE=1` disables OM hooks and tools. The RPC remains registered and reports `paused: disabled`. | D6, L11 | n/a |
 | B64 | `PI_OM_TRACE=path.jsonl` writes the event trace. | `runtime.ts` | change: `OPENCODE_OM_TRACE`. It is a debugging aid, not a behavior knob. | Bryan (L5) | n/a |
 | B65 | `PI_OM_MODEL` overrides the model. | `config.ts:79` | change: plugin option `model` | D6 | n/a |
 | B66 | `PI_CACHE_RETENTION=long`. | `runtime.ts:532` | drop: OpenCode configures cache TTL per model | plan | n/a |
@@ -156,6 +156,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
   - **B48.** Comma-segment ranges are accepted.
 - **L9** (2026-11-30, phase 5 lead): B56 prohibits activation on cancel, not buffering. Pi keeps completed observations in the buffer without publishing them under the cancelled compaction (P5-3).
 - **L10** (2026-11-30, phase 5 lead): L4a resolved. Use text checkpoints everywhere (P5-11). In [S7](../spike/s7-native/README.md), C1 to C3 and C5b replayed native windows on the writing model. C4 lost rows when OpenCode reused a background result. C6 showed Claude Agent flattening the request, and C7 looped with a different compaction model. In C5a, the destination provider could not replay the window and loaded the original raw history. Text avoids re-exposing raw history on provider switches.
+- **L11** (2026-11-30, phase 6 lead): B60 ships a TUI footer and RPC. The desktop pill is deferred, and iOS gets the RPC only. B62 ships `/om` and `/om observations` in the TUI. B63 keeps the RPC registered while disabled so it can report the pause (P6-2). B61 still forbids toasts and per-event notices.
 - **L4, original proposal.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.
