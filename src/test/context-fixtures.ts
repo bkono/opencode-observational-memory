@@ -1,5 +1,5 @@
 import { setImmediate } from "node:timers/promises";
-import type { SessionContext } from "@opencode/plugin/promise/session";
+import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session";
 import { type ContextHost, historyRows, type ModelRef, type RowFact } from "../host.ts";
 import { createContext } from "../plugin.ts";
 import {
@@ -98,6 +98,7 @@ export function fixture(options: HarnessOptions = {}) {
       parentOf: async (id) => (id === CHILD ? SID : undefined),
       titleOf: async () => "Fixture session title",
       cacheTtlMs: async () => 10 * MINUTE,
+      inputWindow: async () => 200_000,
       ...options.host,
     },
     store: options.store?.(store) ?? store,
@@ -167,6 +168,20 @@ export function fixture(options: HarnessOptions = {}) {
       const event: SessionContext = requestEvent(raw, overrides);
       await om.context(event);
       return event;
+    },
+    async compact(checkpoint?: string, overrides: Partial<SessionContext> = {}) {
+      if (checkpoint) {
+        rows.set(checkpoint, {
+          kind: "injected",
+          type: "compaction",
+          goal: false,
+          createdAt: now,
+          checkpoint: { status: "running", reason: "manual" },
+        });
+      }
+      const event: SessionCompaction = requestEvent(raw, overrides);
+      await om.compaction(event);
+      return event.result;
     },
     buffer(
       id: string,

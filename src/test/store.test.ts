@@ -186,7 +186,7 @@ test("§6.7: only a new matching checkpoint can settle a live preparation for pu
     matchingPreparation(snapshot, [
       {
         ...checkpoint,
-        checkpoint: { status: "failed" },
+        checkpoint: { status: "failed", reason: "manual" },
       },
     ]),
   ).toBeUndefined();

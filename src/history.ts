@@ -1,14 +1,20 @@
 import { type ForkBoundary, type ForkData, recordJson } from "./records.ts";
 import type { HistoryIndex, IndexEntry, MemorySnapshot } from "./store.ts";
 
+type CompactionReason = "manual" | "auto";
+export type Checkpoint =
+  | { readonly status: "running" | "failed"; readonly reason: CompactionReason }
+  | {
+      readonly status: "completed";
+      readonly preparation?: string;
+      readonly keepID?: string;
+    };
+
 export interface Row {
   readonly id: string;
   readonly type: string;
   readonly created: number;
-  readonly checkpoint?: {
-    readonly status: "running" | "failed" | "completed";
-    readonly preparation?: string;
-  };
+  readonly checkpoint?: Checkpoint;
 }
 
 export function matchingPreparation(snapshot: MemorySnapshot, rows: readonly Row[]) {
