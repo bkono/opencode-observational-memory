@@ -21,8 +21,8 @@ const kinds = (actions: { kind: string }[]) => actions.map((action) => action.ki
 describe("B2: buffer cadence", () => {
   it("buffers every 6,000 unbuffered tokens", () => {
     const status = (tokens: number) => computeStatus(read(user("u", tokens)), EMPTY_STATE);
-    expect(shouldBuffer(status(5_999))).toBe(false);
-    expect(shouldBuffer(status(6_000))).toBe(true);
+    expect(shouldBuffer(status(5_975))).toBe(false);
+    expect(shouldBuffer(status(5_976))).toBe(true);
   });
 
   it("halves the interval to 3,000 once pending reaches 30,000 − 1.1 × 6,000 = 23,400", () => {
@@ -31,20 +31,19 @@ describe("B2: buffer cadence", () => {
         read(user("u1", bufferedTokens), assistant("a1", unbufferedTokens)),
         withState({ buffered: [chunk("c1", ["u1"], bufferedTokens)] }),
       );
-    expect(shouldBuffer(at(20_399, 3_000))).toBe(false); // pending 23,399
-    expect(shouldBuffer(at(20_400, 3_000))).toBe(true); // pending 23,400
-    expect(shouldBuffer(at(20_401, 2_999))).toBe(false); // pending 23,400, under 3,000
+    expect(shouldBuffer(at(20_399, 2_976))).toBe(false);
+    expect(shouldBuffer(at(20_400, 2_976))).toBe(true);
+    expect(shouldBuffer(at(20_401, 2_975))).toBe(false);
   });
 
   it("in the band with nothing ready, buffers whatever exists", () => {
-    // pending 31k: the 30.5k chunk covers unread tool results, and only 500 tokens are unbuffered.
     const status = computeStatus(
       read(user("u1", 500), assistant("a1", 30_500, { tool: true })),
       withState({ buffered: [chunk("c1", ["a1"], 30_500)] }),
     );
     expect(status.inBand).toBe(true);
     expect(status.canActivate).toBe(false);
-    expect(status.unbufferedTokens).toBe(500);
+    expect(status.unbufferedTokens).toBe(524);
     expect(shouldBuffer(status)).toBe(true);
   });
 

@@ -1,16 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
   activatableChunks,
+  applyBuffer,
+  applyDiscard,
   computeStatus,
-  liveBufferedChunks,
+  type EngineState,
   selectActivationCount,
+  staleChunkIds,
+  type Unit,
 } from "../../engine/index.ts";
 import { assistant, chunk, read, user, withState } from "../engine-fixtures.ts";
 
 const ids = (items: readonly { id: string }[]) => items.map((item) => item.id);
+const stale = (state: EngineState, units: readonly Unit[]) =>
+  staleChunkIds(state, new Set(ids(units)));
 
 describe("B10: pending and unbuffered accounting", () => {
-  it("pending sums observable units not yet observed; unbuffered leaves out live buffered ones", () => {
+  it("pending sums observable units not yet observed; unbuffered leaves out buffered ones", () => {
     const units = read(
       user("u1", 1_000),
       assistant("a1", 2_000),
@@ -20,24 +26,22 @@ describe("B10: pending and unbuffered accounting", () => {
     );
     const state = withState({ observed: ["u1"], buffered: [chunk("c1", ["a1", "u2"], 10_000)] });
     const status = computeStatus(units, state);
-    expect(status.pendingTokens).toBe(2_000 + 8_000 + 16_000);
-    expect(status.unbufferedTokens).toBe(16_000);
+    expect(status.pendingTokens).toBe(24 + 2_000 + 8_000 + 16_000);
+    expect(status.unbufferedTokens).toBe(24 + 16_000);
     expect(ids(status.unbuffered)).toEqual(["a2"]);
   });
 
   it("units of a stale chunk count as unbuffered again", () => {
     const units = read(user("u1", 1_000), assistant("a1", 2_000));
-    const status = computeStatus(
-      units,
-      withState({ buffered: [chunk("c1", ["u1", "gone"], 1_500)] }),
-    );
-    expect(status.pendingTokens).toBe(3_000);
-    expect(status.unbufferedTokens).toBe(3_000);
+    const state = withState({ buffered: [chunk("c1", ["u1", "gone"], 1_500)] });
+    const status = computeStatus(units, applyDiscard(state, stale(state, units)));
+    expect(status.pendingTokens).toBe(3_024);
+    expect(status.unbufferedTokens).toBe(3_024);
   });
 });
 
 describe("B11: chunk liveness", () => {
-  it("a chunk is live only while every unit it covers is present and observable", () => {
+  it("a chunk is live only while every unit it covers is present", () => {
     const units = read(
       user("u1"),
       assistant("a1"),
@@ -45,13 +49,18 @@ describe("B11: chunk liveness", () => {
       assistant("a2"),
     );
     const state = withState({
-      buffered: [
-        chunk("live", ["u1", "a1"], 20),
-        chunk("lost-unit", ["a1", "reverted"], 20),
-        chunk("unobservable", ["u2", "a2"], 20),
-      ],
+      buffered: [chunk("live", ["u1", "a1", "u2"], 30), chunk("lost-unit", ["a2", "reverted"], 20)],
     });
-    expect(ids(liveBufferedChunks(state, units))).toEqual(["live"]);
+    expect(stale(state, units)).toEqual(["lost-unit"]);
+  });
+
+  it("buffering rejects units already observed or covered by another buffered chunk", () => {
+    const state = withState({
+      observed: ["observed"],
+      buffered: [chunk("pending", ["pending"], 7_000)],
+    });
+    expect(() => applyBuffer(state, chunk("duplicate", ["pending"], 7_000))).toThrow();
+    expect(() => applyBuffer(state, chunk("duplicate", ["observed"], 10))).toThrow();
   });
 
   it("a stale chunk is skipped, not a stop: later live chunks still activate", () => {
@@ -63,7 +72,10 @@ describe("B11: chunk liveness", () => {
         chunk("c3", ["a1", "a2"], 20),
       ],
     });
-    expect(ids(activatableChunks(state, units))).toEqual(["c1", "c3"]);
+    expect(ids(activatableChunks(applyDiscard(state, stale(state, units)), units))).toEqual([
+      "c1",
+      "c3",
+    ]);
   });
 });
 

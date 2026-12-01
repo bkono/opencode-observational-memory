@@ -100,6 +100,7 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F33 | A compaction `result` with `metadata.keepID` is honored for manual, automatic and background-precompute compaction: one checkpoint, zero summarizer sends, no repeat. The kept tail, including an automatic trigger's own request, is rendered as text inside one checkpoint user message. Background precompute's hook sees only an earlier prefix and is not re-run at commit. Compaction folds a pending instruction update into the standalone instruction part. | L S2 (`spike/s2-compaction/README.md`) |
 | F34 | `ctx.storage`: p95 set 0.10 to 0.17 ms at 20 KiB, 0.44 to 0.50 ms at 200 KiB, round trips to 64 MiB, survives restart; scans page at 100 (max 1,000) with an exclusive `after` cursor. | L S3 (`spike/s3-storage/README.md`) |
 | F35 | Tool completion to the next `context` hook grows from about 3 ms (200k stored tokens) to 7 to 10 ms p50, 13 ms p95 (2M); `ctx.session.context` 0.9 to 5.5 ms. | L S6 (`spike/s6-load/README.md`) |
+| F36 | OpenCode v2.4.3 assigns each step a new assistant id and settles tool results before the step ends. In-place replacement of settled assistant content is replay-only for older releases. Revert deletes rows and fork copies them under new ids (F11, F12). Pruning is disabled. Rendering a settled row can still change with the request model. The host replays `providerMetadata` for text, reasoning, tool calls, and local tool results only on the original provider and model. Hosted tool-result metadata needs only the original provider. | R `core/src/session/runner/llm.ts:245`, `core/src/session/runner/step.ts:185-192,290-320`, `schema/src/session-event.ts:147-158`, `core/src/config/normalize.ts:396`, `core/src/session/runner/to-llm-message.ts:148-222` |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -220,7 +221,7 @@ The block content, the section cache key (activated ids, reflection id, task, su
 ### 6.4 Lifecycle per `context` call
 
 1. Gate: if `parentID` (cached per session), return unchanged.
-2. Units from `event.messages`; validate state (anchors, chunk liveness); bump the epoch if the history shrank.
+2. Build units from `event.messages` and validate anchors. Discard any buffered chunk missing a covered unit (B11). Bump the epoch if history shrank.
 3. Status: pending, unbuffered, observation tokens, in band, must block.
 4. Run start (no assistant message after the latest user message): activate on provider change, idle ≥ cache TTL, or pending ≥ threshold.
 5. Mid-run: band activation with a ready chunk; start background buffering when the interval is crossed; at the backstop, bounded wait, activate, then blocking observe.
@@ -231,8 +232,11 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 
 ### 6.5 Tokens and calibration
 
-- Local counts: o200k (`js-tiktoken`), images flat, cached per message identity.
-- **No calibration for now (D13, Bryan).** Thresholds apply to OM's local o200k counts with a factor of 1 for every model. S5's slope measurements (F30) are kept as data, not used. Pi's fixture-derived factors (about 1.2 to 1.4 for Claude) did not match real-world behavior, so calibration waits for real-world measurements from a working system.
+- Cache `tokenx@1.6.0` counts by unit id (D15, F36). Skip counting activated units. Mastra Code's thresholds use `tokenx` estimates. Exact BPE stalls the hook on long pre-tokens.
+- Count each unit as one Mastra message: `round(E(role) + payload + 3.8 × (1 + extra) − 12 × jsonAdjustments)`. `E` is the `tokenx` estimate. Include owned tool results in the assistant unit, with one `extra` per outcome and one adjustment per structured argument or successful structured result. A nonempty conversation adds 24 once to the sum of its unit counts.
+- Retain a flat 256-token cost per attachment. Count a text compaction checkpoint as text and skip encrypted checkpoints, reasoning, and effort controls. OpenCode encodes denial as a tool error rather than a separate approval part. Host-only instructions and id-less messages are not OM units.
+- **No calibration for now (D13, Bryan).** Thresholds apply to OM's local counts with a factor of 1 for every model. S5's o200k slope measurements (F30) are kept as data, not used. Pi's fixture-derived factors (about 1.2 to 1.4 for Claude) did not match real-world behavior, so calibration waits for real-world measurements from a working system.
+- Rerun the historical o200k spikes in a worktree at `e538af5`, before D15 removed the runtime tokenizer dependency.
 - Cache TTL: `model.cache.ttl` when configured, else the Mastra table; last activity = latest assistant message time or the latest warming request OM shaped (F23).
 
 ### 6.6 Recall (D4)
@@ -269,7 +273,7 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 - With a text `summary` and `keepID` (the path S2 tested), the kept tail, including the request that triggered an automatic compaction, becomes text inside the checkpoint. **B33 cannot hold on that path.** A `result.native` window replays real messages (`runner/to-llm-message.ts:303-307`) and might keep the tail raw, but only on the provider and model that wrote it (`session/history.ts:47-53`). Whether a provider switch can trigger a new native checkpoint written on the new model is open. It is untested; S7 tests it.
 - Background precompute runs the hook on an earlier prefix and reuses its result at commit without calling the hook again. Units between that prefix and the commit become checkpoint text unobserved. **B55 (memory up to date before compaction) holds only as of the hook.**
-- These are lock exceptions, not design choices OM can make silently. They are proposed to Bryan as two separate decisions in lock revision L4 (`docs/lock.md`). Until he decides, B33 and B55 stand, and the compaction path is built behind those decisions.
+- These are lock exceptions, not design choices OM can make silently. See L4 in `docs/lock.md` for the two decisions.
 - Compaction moves pending instruction updates into the standalone instruction part. This is a prefix change OM does not cause and does not need to handle.
 
 ### 6.8 Fork and revert
@@ -341,7 +345,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 4. **Store, revert, fork, recall.** Anchored records, replay, fork remap, `om_recall` with unit tests. Regressions: revert into a folded reflection, fork at a boundary, stale background result after revert.
 5. **Compaction and `generate` shaping.** Provider switch, manual `/compact`, overflow; goal judge and warming see the projection.
 6. **Status.** `ctx.rpc` plus `./tui` footer: pending/threshold, memory size, in-flight work, failover and errors. Desktop bundle after.
-7. **Live evals.** The §1 done-predicate on the real binary (`opencode --standalone`, scratch data dir), including the Pi 42-page fixture against OM-off and Pi v2 numbers. Evidence stored with the run.
+7. **Live evals.** The §1 done-predicate on the real binary (`opencode --standalone`, scratch data dir), including the Pi 42-page fixture against OM-off and Pi v2 numbers. Measure row-fact read latency against visible attachment bytes in real sessions (§11). Store the evidence with the run.
 
 ## 9. Test plan
 
@@ -359,6 +363,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | D12 | No upstream PRs. Work only with released OpenCode plugin APIs. |
 | D14 | Install docs require `compaction.background: false` (lock L5). Lock rows B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. |
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
+| D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). Measured on 13 real OpenCode and Pi sessions: 30k `tokenx` ≈ 28.8k o200k pooled (crossing median 29.2k); `tokenx` crosses 30k at the same message or up to 8 messages earlier, never later. See [token count evidence](evidence/tokenx-drift.md). Base64 undercounts about 3× (risk, §11). |
 
 ## 11. Risks
 
@@ -366,6 +371,8 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
 - `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Inferred from source; the native transition across an activation is deferred to phase 2 (S1 did not exercise it).
 - Per-step history load grows with raw size (F5). Measured in S6.
+- **Row-fact reads add hook latency in sessions with large attachments.** For a new id, OM calls `ctx.session.context`. OpenCode v2.4.3 selects and decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). With 32 attachments of 2 MiB each, hook calls took about 100 to 182 ms (`~/.local/state/opencode-om/phase2/run-lMXl5r`). The cost scales with attachment bytes in the visible history. OpenCode's own request build reads the same rows through the same history function (inferred from source). This does not block phase 2. The 50 ms hung-observer budget tests whether the hook waits for the observer, not the cost of the host read. Measure on real sessions in phase 7. If the cost matters, build row facts from session events with a cold-start context read. Keep retryable misses and frozen markers.
+- Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS cannot show OM status (no plugin UI source; unverified). Behavior is unaffected.
 - Bus events reach every location's plugin instance (S4, F32); handlers check ownership first (§6.2).

@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L5** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L7** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -29,7 +29,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B5 | Reflection: background from 20,000 observation tokens, activation at 40,000, blocking at 44,000. | `engine.ts:237-277` | keep | H | `units.test.ts:245` |
 | B6 | The observer sees about 1,000 tokens of prior observations, truncated so 🔴 and ✅ lines are kept. | `observer.ts:77`, `upstream/truncate.ts` | keep | H | `parity.test.ts` |
 | B7 | Tool results are capped at 5,000 tokens in the observer transcript. String argument preview 400 chars, argument JSON 2,000 chars, reasoning 2,000 chars. | `transcript.ts:29-31,167` | keep | H | `units.test.ts:90` |
-| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | **deferred (L3):** no calibration; every model uses a factor of 1, so thresholds apply to OM's local o200k counts as is. Revisit only with real-world measurements from a working system. Pi's fixture-derived factors did not hold up in real use. | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
+| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | **deferred (L3):** no calibration; every model uses a factor of 1, so thresholds apply to OM's local counts as is (D15). Revisit only with real-world measurements from a working system. Pi's fixture-derived factors did not hold up in real use. | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
 
 ## Observation lifecycle
 
@@ -147,6 +147,8 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 - **L2** (2026-11-30): B30 placement decided by D9 (Bryan required a behavioral measurement; the A/B in plan §7.2 chose message placement).
 - **L3** (2026-11-30, Bryan): B8 deferred (no calibration; factor 1 until real-world testing). B61 dropped (no toasts).
 - **L5** (2026-11-30, Bryan): L4b accepted: require `compaction.background: false` (B55 kept whole). B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. No proposed rows remain except L4a.
+- **L6** (2026-11-30, Bryan): B11 requires an unchanged content revision as well as presence. An activated unit stays omitted even if its content later changes (Pi parity).
+- **L7** (2026-11-30, Bryan): L6 withdrawn. Its premise (OpenCode rewrites settled rows under the same id) was false: v2.4.3 assigns each step a new assistant id and never rewrites a settled row (see plan F36). B11 is presence-only again. Activation stays permanent (Pi parity).
 - **L4, proposed: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.

@@ -4,7 +4,6 @@
  * adapter builds units from OpenCode messages and counts their tokens.
  */
 export interface UnitInput {
-  /** Stored message id of the unit's head message. Coverage is by this id only (B9). */
   readonly id: string;
   readonly role: "user" | "assistant";
   readonly tokens: number;
@@ -21,6 +20,11 @@ export interface UnitInput {
    * result, other synthetic rows). It is never the protected request (B33).
    */
   readonly injected?: boolean;
+  /**
+   * A goal-continuation row (`metadata.source === "goal"`). The newest one stays raw next to the
+   * protected request so the goal objective survives omission.
+   */
+  readonly goal?: boolean;
 }
 
 export interface Unit extends UnitInput {
@@ -35,7 +39,9 @@ export interface Unit extends UnitInput {
  * Pi's rule for its separate tool-result entries. Structural, so it survives restarts and
  * aborted runs.
  */
-export function applyReadRule(units: readonly UnitInput[]): Unit[] {
+export function applyReadRule<T extends UnitInput>(
+  units: readonly T[],
+): (T & { readonly read: boolean })[] {
   let lastAssistant = -1;
   units.forEach((unit, index) => {
     if (unit.role === "assistant") lastAssistant = index;
@@ -74,4 +80,26 @@ export function protectedRequestId(units: readonly UnitInput[]): string | undefi
     if (unit?.role === "user" && !unit.injected) return unit.id;
   }
   return undefined;
+}
+
+/**
+ * B33: the protected request and the newest goal row. They stay raw until the next prefix
+ * change re-pins, so a new run's first request still extends the cached prefix (B34).
+ */
+export function exemptUnitIds(units: readonly UnitInput[]): ReadonlySet<string> {
+  const exempt = new Set<string>();
+  const request = protectedRequestId(units);
+  if (request !== undefined) exempt.add(request);
+  const goal = units.findLast((unit) => unit.goal === true);
+  if (goal) exempt.add(goal.id);
+  return exempt;
+}
+
+/**
+ * Retries of a run's first step see the same anchor, so the runtime memoizes run start on this id.
+ * Injected rows count, unlike for the protected request.
+ */
+export function runAnchorId(units: readonly UnitInput[]): string | undefined {
+  const last = units.at(-1);
+  return last?.role === "user" ? last.id : undefined;
 }

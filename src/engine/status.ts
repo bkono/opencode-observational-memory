@@ -1,6 +1,6 @@
 import { calculateProjectedMessageRemoval } from "../upstream/thresholds.ts";
 import { THRESHOLDS, type Thresholds } from "./config.ts";
-import { protectedRequestId, type Unit } from "./units.ts";
+import type { Unit } from "./units.ts";
 
 /** One observer result covering a run of units. */
 export interface Chunk {
@@ -13,28 +13,29 @@ export interface Chunk {
   readonly observationTokens: number;
 }
 
-/** The slice of OM state the decisions read. The store (phase 4) replays it from records. */
-export interface EngineState {
+/** The slice of OM state the decisions read. The store replays it from records. */
+export interface EngineState<Buffered extends Chunk = Chunk> {
   /** Units covered by any activated chunk, folded into a reflection or not. */
   readonly observedUnitIds: ReadonlySet<string>;
-  /** Buffered chunks not yet activated, in creation order. */
-  readonly buffered: readonly Chunk[];
+  /** Buffered chunks not yet activated or discarded, in creation order. */
+  readonly buffered: readonly Buffered[];
   /** Size of active memory (reflection plus active chunks), in observation tokens. */
   readonly observationTokens: number;
-  /** The request that was protected at the latest prefix change (B33). */
-  readonly exemptUnitId?: string;
+  /** Units pinned raw at the latest prefix change (B33). */
+  readonly exemptUnitIds: ReadonlySet<string>;
 }
 
 export const EMPTY_STATE: EngineState = Object.freeze({
   observedUnitIds: new Set<string>(),
   buffered: [],
   observationTokens: 0,
+  exemptUnitIds: new Set<string>(),
 });
 
 export interface Status {
   /** B10: tokens of observable units not yet observed, buffered or not. */
   readonly pendingTokens: number;
-  /** B10: pending tokens not covered by a live buffered chunk. */
+  /** B10: pending tokens not covered by a buffered chunk. */
   readonly unbufferedTokens: number;
   readonly unobserved: readonly Unit[];
   readonly unbuffered: readonly Unit[];
@@ -48,8 +49,8 @@ export interface Status {
   readonly observationTokens: number;
 }
 
-function sum(units: readonly Unit[]): number {
-  return units.reduce((total, unit) => total + unit.tokens, 0);
+export function conversationTokens(units: readonly Unit[]): number {
+  return units.length === 0 ? 0 : units.reduce((total, unit) => total + unit.tokens, 24);
 }
 
 export function computeStatus(
@@ -58,12 +59,12 @@ export function computeStatus(
   t: Thresholds = THRESHOLDS,
 ): Status {
   const unobserved = units.filter((unit) => unit.observable && !state.observedUnitIds.has(unit.id));
-  const covered = new Set(liveBufferedChunks(state, units).flatMap((chunk) => chunk.unitIds));
+  const covered = new Set(state.buffered.flatMap((chunk) => chunk.unitIds));
   const unbuffered = unobserved.filter((unit) => !covered.has(unit.id));
-  const pendingTokens = sum(unobserved);
+  const pendingTokens = conversationTokens(unobserved);
   return {
     pendingTokens,
-    unbufferedTokens: sum(unbuffered),
+    unbufferedTokens: conversationTokens(unbuffered),
     unobserved,
     unbuffered,
     shouldObserve: pendingTokens >= t.messageTokens,
@@ -74,25 +75,43 @@ export function computeStatus(
   };
 }
 
-/**
- * B11: a buffered chunk is live only while every unit it covers is present and observable.
- * A chunk that lost a unit (a revert, an edit, a cut through it) is stale; its remaining units
- * count as unbuffered again and get buffered again, so nothing is stranded.
- */
-export function liveBufferedChunks(state: EngineState, units: readonly Unit[]): Chunk[] {
-  const present = new Set(units.filter((unit) => unit.observable).map((unit) => unit.id));
-  return state.buffered.filter((chunk) => chunk.unitIds.every((id) => present.has(id)));
+export function staleChunkIds(state: EngineState, visibleIds: ReadonlySet<string>): string[] {
+  return state.buffered
+    .filter(({ unitIds }) => unitIds.some((id) => !visibleIds.has(id)))
+    .map(({ id }) => id);
 }
 
-/** B14/B15: live buffered chunks, in order, up to the first one that covers an unread unit. */
+/** B14/B15: buffered chunks, in order, up to the first one that covers an unread unit. */
 export function activatableChunks(state: EngineState, units: readonly Unit[]): Chunk[] {
   const unread = new Set(units.filter((unit) => !unit.read).map((unit) => unit.id));
   const ready: Chunk[] = [];
-  for (const chunk of liveBufferedChunks(state, units)) {
+  for (const chunk of state.buffered) {
     if (chunk.unitIds.some((id) => unread.has(id))) break;
     ready.push(chunk);
   }
   return ready;
+}
+
+export function applyBuffer<Buffered extends Chunk>(
+  state: EngineState<Buffered>,
+  chunk: Buffered,
+): EngineState<Buffered> {
+  const covered = new Set(state.buffered.flatMap(({ unitIds }) => unitIds));
+  for (const id of chunk.unitIds) {
+    if (covered.has(id) || state.observedUnitIds.has(id)) {
+      throw new Error("A buffered chunk must cover unobserved, unbuffered units");
+    }
+    covered.add(id);
+  }
+  return { ...state, buffered: [...state.buffered, chunk] };
+}
+
+export function applyDiscard<Buffered extends Chunk>(
+  state: EngineState<Buffered>,
+  chunkIds: readonly string[],
+): EngineState<Buffered> {
+  const discarded = new Set(chunkIds);
+  return { ...state, buffered: state.buffered.filter(({ id }) => !discarded.has(id)) };
 }
 
 /**
@@ -120,24 +139,18 @@ export function selectActivationCount(
   return chunks.length;
 }
 
-/**
- * B33: a change the model sees anyway (an activation, a reflection, a compaction) moves the
- * cached prefix, so the omission set is refreshed with it: the request protected right now
- * becomes the exempt unit, and any request exempted earlier is omitted from here on.
- */
-export function applyPrefixChange(state: EngineState, units: readonly Unit[]): EngineState {
-  return { ...state, exemptUnitId: protectedRequestId(units) };
+export function applyPrefixChange<Buffered extends Chunk>(
+  state: EngineState<Buffered>,
+  exemptUnitIds: ReadonlySet<string>,
+): EngineState<Buffered> {
+  return { ...state, exemptUnitIds };
 }
 
-/**
- * Applies an activation: the chunks move from buffered to active memory, their units become
- * observed, and the exempt unit is refreshed (an activation is a prefix change).
- */
-export function applyActivation(
-  state: EngineState,
+export function applyActivation<Buffered extends Chunk>(
+  state: EngineState<Buffered>,
   chunks: readonly Chunk[],
-  units: readonly Unit[],
-): EngineState {
+  exemptUnitIds: ReadonlySet<string>,
+): EngineState<Buffered> {
   if (chunks.length === 0) return state;
   const ids = new Set(chunks.map((chunk) => chunk.id));
   const observed = new Set(state.observedUnitIds);
@@ -149,18 +162,14 @@ export function applyActivation(
       observationTokens:
         state.observationTokens +
         chunks.reduce((total, chunk) => total + chunk.observationTokens, 0),
+      exemptUnitIds: state.exemptUnitIds,
     },
-    units,
+    exemptUnitIds,
   );
 }
 
-/**
- * B33: units the request omits. Observed units go, except the request that was protected at
- * the latest prefix change. Its omission waits for the next prefix change, even once a newer
- * request exists, so a new run's first request still extends the previous one (B34).
- */
 export function omittedUnitIds(state: EngineState): Set<string> {
   const omitted = new Set(state.observedUnitIds);
-  if (state.exemptUnitId !== undefined) omitted.delete(state.exemptUnitId);
+  for (const id of state.exemptUnitIds) omitted.delete(id);
   return omitted;
 }

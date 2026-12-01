@@ -1,0 +1,568 @@
+import { randomUUID } from "node:crypto";
+import {
+  type ActivationTrigger,
+  activatableChunks,
+  type Backoff,
+  type BackoffKind,
+  BLOCKING_CONCURRENCY,
+  BUFFER_WAIT_MS,
+  type Chunk,
+  continueRunStart,
+  conversationTokens,
+  decideReflection,
+  decideRunStart,
+  decideStep,
+  isBackedOff,
+  planBlocking,
+  recordFailure,
+  recordSuccess,
+  runAnchorId,
+  type StepAction,
+  staleChunkIds,
+  THRESHOLDS,
+  type Unit,
+} from "./engine/index.ts";
+import type { ContextHost, ModelRef, SessionID } from "./host.ts";
+import { activeObservations, createProjection, type timeFormats } from "./projection.ts";
+import {
+  type AnchoredMemoryChange,
+  type ChunkRecord,
+  type MemoryStore,
+  type ObservationText,
+  type ReflectionCandidate,
+  reflectionIsLive,
+  type SectionInputs,
+} from "./store.ts";
+import {
+  type IndexedTranscript,
+  indexTranscript,
+  observationText,
+  type RequestMessage,
+  type RowFactIndex,
+  refreshRowFacts,
+  transcriptTape,
+} from "./units.ts";
+
+export interface ModelPort<Input> {
+  available(): boolean;
+  run(input: Input & { readonly signal: AbortSignal }): Promise<ObservationText>;
+}
+
+interface ObserveInput {
+  readonly mode: "buffer" | "block";
+  readonly transcript: string;
+  readonly prior: readonly ObservationText[];
+}
+
+interface ReflectInput {
+  readonly mode: "buffer" | "sync";
+  readonly prior: string;
+  readonly targetTokens: number;
+}
+
+export type FailureStage = "gate" | "context" | BackoffKind;
+
+export interface SessionDeps {
+  readonly host: ContextHost;
+  readonly store: MemoryStore;
+  readonly clock: () => number;
+  readonly time: ReturnType<typeof timeFormats>;
+  readonly observer?: ModelPort<ObserveInput>;
+  readonly reflector?: ModelPort<ReflectInput>;
+  readonly fail: (sessionID: SessionID, stage: FailureStage) => void;
+}
+
+type Work = { readonly epoch: number; readonly abort: AbortController };
+type BufferWork = Work & {
+  readonly kind: "buffer";
+  readonly committed: Promise<void>;
+  readonly settle: () => void;
+};
+type BlockWork = Work & { readonly kind: "block" };
+type Idle = { readonly kind: "idle" };
+type Slot = Idle | BufferWork | BlockWork;
+type Candidate = Omit<ReflectionCandidate, keyof ObservationText>;
+type ModelOutcome = { readonly ok: true; readonly text: ObservationText } | { readonly ok: false };
+
+const IDLE: Idle = { kind: "idle" };
+
+class Lock {
+  private tail: Promise<unknown> = Promise.resolve();
+
+  run<T>(work: () => Promise<T> | T): Promise<T> {
+    const result = this.tail.then(work);
+    this.tail = result.catch(() => {});
+    return result;
+  }
+}
+
+async function invoke<Input>(
+  port: ModelPort<Input>,
+  request: Input,
+  signal: AbortSignal,
+): Promise<ModelOutcome> {
+  try {
+    const text = await port.run({ ...request, signal });
+    return { ok: true, text };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function waitFor(work: BufferWork | undefined): Promise<void> {
+  if (!work) return;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      work.committed,
+      new Promise<void>((resolve) => {
+        timeout = setTimeout(resolve, BUFFER_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function retire(slot: Slot): void {
+  if (slot.kind === "idle") return;
+  slot.abort.abort();
+  if (slot.kind === "buffer") slot.settle();
+}
+
+function observationChunk(units: readonly Unit[]) {
+  const unitIds = units.map((unit) => unit.id);
+  const first = unitIds[0];
+  const last = unitIds.at(-1);
+  if (first === undefined || last === undefined) throw new Error("Empty observation batch");
+  return {
+    id: randomUUID(),
+    unitIds,
+    range: `${first}:${last}`,
+    messageTokens: conversationTokens(units),
+  };
+}
+
+function observationPrior(
+  section: SectionInputs | undefined,
+  buffered: readonly ChunkRecord[] = [],
+) {
+  return [section?.reflection, ...(section?.chunks ?? []), ...buffered]
+    .filter((item) => item !== undefined)
+    .map(({ observations, observationTokens, task, suggestion }) => ({
+      observations,
+      observationTokens,
+      task,
+      suggestion,
+    }));
+}
+
+export class Session {
+  private readonly turns = new Lock();
+  private readonly lock = new Lock();
+  private readonly project: ReturnType<typeof createProjection>;
+  private facts: RowFactIndex = new Map();
+  private readonly markers = new Map<string, string | undefined>();
+  private readonly tokens = new Map<string, number>();
+  private visibleIds = new Set<string>();
+  private lastRunStart?: string;
+  private anchor?: string;
+  private epoch = 0;
+  private disposed = false;
+  private observation: Slot = IDLE;
+  private reflection: Slot = IDLE;
+  private reflected?: ReflectionCandidate;
+  private backoff: Backoff = {};
+
+  constructor(
+    private readonly id: SessionID,
+    private readonly deps: SessionDeps,
+  ) {
+    this.project = createProjection(deps.time.day);
+  }
+
+  shape(messages: readonly RequestMessage[], model: ModelRef) {
+    return this.turns.run(() => this.shapeTurn(messages, model));
+  }
+
+  private async shapeTurn(messages: readonly RequestMessage[], model: ModelRef) {
+    const prepared = await this.lock.run(async () => {
+      const tape = transcriptTape(messages);
+      const visibleIds = new Set(tape.heads.keys());
+      let shrank = false;
+      for (const id of this.visibleIds) {
+        if (visibleIds.has(id)) continue;
+        this.tokens.delete(id);
+        shrank = true;
+      }
+      if (shrank) this.invalidateWork();
+      this.visibleIds = visibleIds;
+      this.facts = await refreshRowFacts(tape, this.facts, () => this.deps.host.rows(this.id));
+      let { engine } = await this.deps.store.read(this.id);
+      const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
+        observedUnitIds: engine.observedUnitIds,
+        memo: this.tokens,
+      });
+      this.anchor = transcript.units.at(-1)?.id;
+      const anchor = runAnchorId(transcript.units);
+      const runStart = anchor !== undefined && anchor !== this.lastRunStart;
+      const now = this.deps.clock();
+      const chunkIds = staleChunkIds(engine, visibleIds);
+      if (chunkIds.length > 0) {
+        ({ engine } = await this.deps.store.commit({
+          sessionId: this.id,
+          at: now,
+          change: { kind: "discard", chunkIds },
+        }));
+      }
+      const actions = !this.anchor
+        ? []
+        : runStart
+          ? decideRunStart(transcript.units, engine, {
+              now,
+              provider: model.providerID,
+              lastProvider: transcript.lastAssistant?.provider,
+              lastActivityAt: transcript.lastAssistant?.createdAt,
+              cacheTtlMs: transcript.lastAssistant
+                ? await this.deps.host.cacheTtlMs(model)
+                : undefined,
+            })
+          : decideStep(transcript.units, engine, this.gates(now));
+      return { transcript, actions, runStart: runStart ? anchor : undefined };
+    });
+
+    const { transcript, actions, runStart } = prepared;
+    await this.perform(actions, transcript);
+    if (runStart !== undefined) {
+      const next = await this.lock.run(async () =>
+        continueRunStart(
+          transcript.units,
+          (await this.deps.store.read(this.id)).engine,
+          this.gates(this.deps.clock()),
+        ),
+      );
+      await this.perform(next, transcript);
+    }
+    return this.lock.run(async () => {
+      if (runStart !== undefined) this.lastRunStart = runStart;
+      const output = this.project(
+        transcript,
+        await this.deps.store.read(this.id),
+        this.deps.clock(),
+      );
+      return {
+        messages: output.messages,
+        markEmitted: () => {
+          for (const [id, marker] of output.emitted) {
+            if (!this.markers.has(id)) this.markers.set(id, marker);
+          }
+        },
+      };
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.invalidateWork();
+  }
+
+  private invalidateWork(): void {
+    this.epoch++;
+    this.reflected = undefined;
+    this.retire("observation");
+    this.retire("reflection");
+  }
+
+  private gates(now: number) {
+    return {
+      canObserve: this.deps.observer?.available() ?? false,
+      bufferInFlight: this.observation.kind !== "idle",
+      bufferBackedOff: isBackedOff(this.backoff, "buffer", now),
+      blockBackedOff: isBackedOff(this.backoff, "block", now),
+    };
+  }
+
+  private async perform(actions: readonly StepAction[], transcript: IndexedTranscript) {
+    for (const action of actions) {
+      if (this.disposed) return;
+      switch (action.kind) {
+        case "activate":
+          await this.lock.run(() => this.activate(action.chunks, action.trigger, transcript.units));
+          break;
+        case "buffer":
+          await this.lock.run(() => this.startBuffer(action.units, transcript));
+          break;
+        case "block":
+          await this.block(transcript);
+          break;
+        case "reflect":
+          await this.reflect(transcript.units);
+          break;
+      }
+    }
+  }
+
+  private commit(change: AnchoredMemoryChange) {
+    if (!this.anchor) throw new Error("No visible unit for a memory record");
+    return this.deps.store.commit({
+      sessionId: this.id,
+      anchor: this.anchor,
+      at: this.deps.clock(),
+      change,
+    });
+  }
+
+  private activate(chunks: readonly Chunk[], trigger: ActivationTrigger, units: readonly Unit[]) {
+    if (chunks.length === 0 || this.disposed) return;
+    return this.commit({
+      kind: "activate",
+      chunkIds: chunks.map((chunk) => chunk.id),
+      trigger,
+      visibleUnits: units,
+    });
+  }
+
+  private isCurrent(slot: Slot, work: Work): boolean {
+    return !this.disposed && slot === work && work.epoch === this.epoch;
+  }
+
+  private reserveBlock(): BlockWork {
+    return { kind: "block", epoch: this.epoch, abort: new AbortController() };
+  }
+
+  private retire(key: "observation" | "reflection"): void {
+    const work = this[key];
+    this[key] = IDLE;
+    retire(work);
+  }
+
+  private detach<Input>(
+    kind: "buffer" | "reflect",
+    port: ModelPort<Input>,
+    request: Input,
+    accept: (text: ObservationText) => Promise<unknown> | undefined,
+  ): void {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const key = kind === "reflect" ? "reflection" : "observation";
+    const work: BufferWork = {
+      kind: "buffer",
+      epoch: this.epoch,
+      abort: new AbortController(),
+      committed: promise,
+      settle: resolve,
+    };
+    this[key] = work;
+    setImmediate(() => {
+      if (!this.isCurrent(this[key], work)) return;
+      void invoke(port, request, work.abort.signal).then((outcome) =>
+        this.lock.run(async () => {
+          if (!this.isCurrent(this[key], work)) return;
+          try {
+            if (outcome.ok) {
+              await accept(outcome.text);
+              this.backoff = recordSuccess(this.backoff, kind);
+            } else {
+              this.modelFailed(kind);
+            }
+          } catch {
+            this.deps.fail(this.id, "context");
+          } finally {
+            if (this.isCurrent(this[key], work)) this[key] = IDLE;
+            work.settle();
+          }
+        }),
+      );
+    });
+  }
+
+  private modelFailed(kind: BackoffKind) {
+    this.backoff = recordFailure(this.backoff, kind, this.deps.clock());
+    this.deps.fail(this.id, kind);
+  }
+
+  private async startBuffer(units: readonly Unit[], transcript: IndexedTranscript) {
+    const port = this.deps.observer;
+    if (!port || this.observation.kind !== "idle" || this.disposed) return;
+    const snapshot = await this.deps.store.read(this.id);
+    const request: ObserveInput = {
+      mode: "buffer",
+      transcript: observationText(transcript, units),
+      prior: observationPrior(snapshot.section, snapshot.engine.buffered),
+    };
+    const chunk = observationChunk(units);
+    this.detach("buffer", port, request, (text) =>
+      this.commit({ kind: "buffer", chunk: { ...text, ...chunk } }),
+    );
+  }
+
+  private async block(transcript: IndexedTranscript) {
+    const pending = await this.lock.run(() =>
+      this.observation.kind === "buffer" ? this.observation : undefined,
+    );
+    await waitFor(pending);
+    const port = this.deps.observer;
+    const plan = await this.lock.run(async () => {
+      if (this.disposed || this.observation.kind === "block") return;
+      if (pending && this.observation === pending) this.retire("observation");
+      const { engine } = await this.deps.store.read(this.id);
+      const plan = planBlocking(transcript.units, engine, port?.available() ?? false);
+      await this.activate(plan.activate, "block", transcript.units);
+      if (!port || plan.batches.length === 0 || this.disposed) return;
+      const section = (await this.deps.store.read(this.id)).section;
+      const prior = observationPrior(section);
+      const batches = plan.batches.map((units) => ({
+        chunk: observationChunk(units),
+        request: {
+          mode: "block" as const,
+          transcript: observationText(transcript, units),
+          prior,
+        },
+      }));
+      const work = this.reserveBlock();
+      this.observation = work;
+      return { port, work, batches };
+    });
+    if (!plan) return;
+    const { work, batches } = plan;
+    const chunks: Omit<ChunkRecord, "kind" | "anchor" | "at">[] = [];
+    try {
+      for (let i = 0; i < batches.length; i += BLOCKING_CONCURRENCY) {
+        if (!this.isCurrent(this.observation, work)) return;
+        const results = await Promise.all(
+          batches.slice(i, i + BLOCKING_CONCURRENCY).map(async ({ request, chunk }) => ({
+            chunk,
+            outcome: await invoke(plan.port, request, work.abort.signal),
+          })),
+        );
+        if (!this.isCurrent(this.observation, work)) return;
+        for (const { chunk, outcome } of results) {
+          if (!outcome.ok) {
+            await this.lock.run(() => {
+              if (this.isCurrent(this.observation, work)) this.modelFailed("block");
+            });
+            return;
+          }
+          chunks.push({ ...outcome.text, ...chunk });
+        }
+      }
+      await this.lock.run(async () => {
+        if (!this.isCurrent(this.observation, work)) return;
+        for (const chunk of chunks) {
+          if (!this.isCurrent(this.observation, work)) return;
+          await this.commit({ kind: "buffer", chunk });
+        }
+        const { engine } = await this.deps.store.read(this.id);
+        await this.activate(activatableChunks(engine, transcript.units), "block", transcript.units);
+        this.backoff = recordSuccess(this.backoff, "block");
+      });
+    } finally {
+      await this.lock.run(() => {
+        if (this.isCurrent(this.observation, work)) this.retire("observation");
+      });
+    }
+  }
+
+  private async reflect(units: readonly Unit[]) {
+    const port = this.deps.reflector;
+    const decision = await this.lock.run(async () => {
+      const { engine, section } = await this.deps.store.read(this.id);
+      if (!section || this.disposed) return;
+      if (this.reflected && !reflectionIsLive(this.reflected, section)) this.reflected = undefined;
+      const action = decideReflection({
+        observationTokens: engine.observationTokens,
+        hasBufferedReflection: this.reflected !== undefined,
+        reflectionInFlight: this.reflection.kind !== "idle",
+      });
+      if (action === "activate-buffer") {
+        await this.activateReflection(units);
+      } else if (port?.available() && !isBackedOff(this.backoff, "reflect", this.deps.clock())) {
+        if (action === "start-buffer") {
+          const { request, candidate } = this.reflectionJob(section, "buffer");
+          this.detach("reflect", port, request, (text) => {
+            this.reflected = { ...text, ...candidate };
+            return undefined;
+          });
+        } else if (action === "sync" && this.reflection.kind !== "block") {
+          return {
+            port,
+            pending: this.reflection.kind === "buffer" ? this.reflection : undefined,
+          };
+        }
+      }
+    });
+    if (!decision) return;
+    await waitFor(decision.pending);
+    const sync = await this.lock.run(async () => {
+      if (this.disposed || this.reflection.kind === "block") return;
+      if (decision.pending && this.reflection === decision.pending) this.retire("reflection");
+      if (await this.activateReflection(units)) return;
+      if (isBackedOff(this.backoff, "reflect", this.deps.clock())) return;
+      const { section } = await this.deps.store.read(this.id);
+      if (!section || this.disposed) return;
+      const job = this.reflectionJob(section, "sync");
+      const work = this.reserveBlock();
+      this.reflection = work;
+      return { ...job, work };
+    });
+    if (!sync) return;
+    const { request, candidate, work } = sync;
+    try {
+      if (!this.isCurrent(this.reflection, work)) return;
+      const outcome = await invoke(decision.port, request, work.abort.signal);
+      await this.lock.run(async () => {
+        if (!this.isCurrent(this.reflection, work)) return;
+        if (outcome.ok) {
+          await this.commit({
+            kind: "reflect",
+            candidate: { ...outcome.text, ...candidate },
+            visibleUnits: units,
+          });
+          this.backoff = recordSuccess(this.backoff, "reflect");
+        } else {
+          this.modelFailed("reflect");
+        }
+      });
+    } finally {
+      await this.lock.run(() => {
+        if (this.isCurrent(this.reflection, work)) this.retire("reflection");
+      });
+    }
+  }
+
+  private reflectionJob(
+    section: SectionInputs,
+    mode: ReflectInput["mode"],
+  ): { request: ReflectInput; candidate: Candidate } {
+    let tokens = section.reflection?.observationTokens ?? 0;
+    const chunks = [];
+    for (const chunk of section.chunks) {
+      if (mode === "buffer" && tokens >= THRESHOLDS.reflectionBufferAt && chunks.length > 0) break;
+      chunks.push(chunk);
+      tokens += chunk.observationTokens;
+    }
+    return {
+      request: {
+        mode,
+        prior: activeObservations({ ...section, chunks }),
+        targetTokens: mode === "sync" ? THRESHOLDS.reflectionTokens : Math.round(tokens * 0.75),
+      },
+      candidate: {
+        id: randomUUID(),
+        basis: { reflectionId: section.reflection?.id, chunkIds: chunks.map(({ id }) => id) },
+      },
+    };
+  }
+
+  private async activateReflection(units: readonly Unit[]): Promise<boolean> {
+    const candidate = this.reflected;
+    if (!candidate || this.disposed) return false;
+    const { section } = await this.deps.store.read(this.id);
+    if (!reflectionIsLive(candidate, section)) {
+      this.reflected = undefined;
+      return false;
+    }
+    await this.commit({ kind: "reflect", candidate, visibleUnits: units });
+    this.reflected = undefined;
+    return true;
+  }
+}
