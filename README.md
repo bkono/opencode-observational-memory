@@ -15,7 +15,7 @@ Use OpenCode v2.4.3 or later. OpenCode bundles Bun and loads the plugin's TypeSc
    ```
 
 2. Add OM to `plugins` in `opencode.json`. See [OpenCode config locations](https://opencode.ai/docs/config#locations) to choose a global or project config. Use the absolute path to your clone and keep any existing entries. OM installs separately from `sbd-install`.
-3. Set `compaction.background` to `false`. OpenCode's background precompute would otherwise run OM's compaction hook on a stale prefix.
+3. Set `compaction.background` to `false`. Otherwise, OpenCode can reuse an earlier checkpoint preparation without observing messages that arrived afterward.
 4. For recall before the last compaction, set `experimental.sqlite_fts` to `true`. It lets `om_recall` direct the model to OpenCode's `opencode.session.read` tool for that older history.
 
 ```json
