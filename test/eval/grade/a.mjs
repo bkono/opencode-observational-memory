@@ -110,7 +110,7 @@ export function gradeOpenAI(requests) {
           previousStep?.responseID === continuationID;
         if (valid) {
           continuations++;
-          if (steady && !isDeepStrictEqual(previousStep.settings, settings)) fail("wire-settings");
+          if (!isDeepStrictEqual(previousStep.settings, settings)) fail("wire-settings");
         } else fail("wire-continuation");
         previousWire = {
           settings,

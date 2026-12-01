@@ -426,7 +426,7 @@ Original campaign captures: 673 OpenAI primary hooks, 367 Claude primary hooks, 
 
 | Item | OpenAI | Claude Agent |
 |---|---|---|
-| (a) Prefix and sync | Pass. 41 stable pairs, 0 violations, 94.36% minimum cached input. | Unattributable. 3 native IDs, budget 4, 39 steady transitions, 0 violations, 2 unattributable transitions. In `run-jkicU8` this grade passed with 0 unattributable. |
+| (a) Prefix and sync | Pass. 41 stable pairs, 0 violations, 94.36% minimum cached input. 0 WebSocket continuations observed. | Unattributable. 3 native IDs, budget 4, 39 steady transitions, 0 violations, 2 unattributable transitions. In `run-jkicU8` this grade passed with 0 unattributable. |
 | (b) Non-blocking hook | Pass. 52 hooks, p50/p95/max 3.37/7.95/10.12 ms, 0 blocking. | Pass. 52 hooks, p50/p95/max 3.22/6.66/9.37 ms, 0 blocking. |
 | (c) Compaction | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. |
 | (d) Child requests | Pass. 2 requests, 0 violations, tool hashes matched OM-off. | Pass. 1 request, 0 violations, tool hash matched OM-off. |

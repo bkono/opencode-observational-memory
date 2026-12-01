@@ -86,12 +86,21 @@ test("accepts unchanged continuation settings independently of the frame envelop
 });
 
 test.each(["activation", "reflection", "day-rollover"])(
-  "reconstructs a continuation with its current settings after %s",
+  "requires a full request for changed settings at %s",
   (boundary) => {
-    expect(gradeOpenAI(continuationWith({ instructions: "rebased" }, [boundary]))).toMatchObject({
-      ok: true,
+    const settings = { instructions: "rebased" };
+    const requests = continuationWith(settings, [boundary]);
+    expect(gradeOpenAI(requests)).toMatchObject({
+      ok: false,
       compared: 1,
       continuations: 1,
+      failures: [{ index: 1, reason: "wire-settings" }],
+    });
+    requests[1].wire = [wire(["a", "reply1", "b"], settings)];
+    expect(gradeOpenAI(requests)).toMatchObject({
+      ok: true,
+      compared: 1,
+      continuations: 0,
       failures: [],
     });
   },
