@@ -20,7 +20,7 @@ function redactDataUris(text: string): string {
   return text.replace(/\bdata:[^\s"'<>]*,[^\s"'<>]+/gi, "[inline data]");
 }
 
-function truncateByTokens(text: string, budget: number): string {
+export function truncateByTokens(text: string, budget: number): string {
   const total = estimateTokenCount(text);
   if (total <= budget) return text;
   let low = 0;
@@ -95,12 +95,21 @@ function resultBody(result: ToolResult): string {
     : (JSON.stringify(result.value, null, 2) ?? "");
 }
 
-export function renderTranscript(
-  transcript: IndexedTranscript,
-  units: readonly Unit[],
+export interface TranscriptCaps {
+  readonly toolResultTokens: number;
+  readonly reasoningChars: number;
+}
+
+const OBSERVER_CAPS: TranscriptCaps = { toolResultTokens: 5_000, reasoningChars: 2_000 };
+type Entry = IndexedTranscript["entries"][number];
+type OwnedEntry = Exclude<Entry, { kind: "passthrough" }>;
+
+function transcriptRenderer(
+  unitsById: IndexedTranscript["unitsById"],
   facts: RowFactIndex,
   timeZone: string,
-): string {
+  caps: TranscriptCaps,
+) {
   const date = new Intl.DateTimeFormat("en-US", {
     timeZone,
     day: "numeric",
@@ -113,93 +122,146 @@ export function renderTranscript(
     minute: "2-digit",
     hour12: true,
   });
-  const selected = new Set(units.map(({ id }) => id));
-  const out: string[] = [];
-  let lastDate: string | undefined;
-  let lastTime: string | undefined;
-  function line(title: string, body: string, at: number | undefined, alwaysTime = false) {
-    if (!body.trim()) return;
-    let time: string | undefined;
-    if (at !== undefined) {
-      const day = date.format(at).replace(",", "");
-      if (day !== lastDate) {
-        out.push(`${day}:`);
-        lastDate = day;
-        lastTime = undefined;
+  return (entries: Iterable<OwnedEntry>): string => {
+    const out: string[] = [];
+    let lastDate: string | undefined;
+    let lastTime: string | undefined;
+    function line(title: string, body: string, at: number | undefined, alwaysTime = false) {
+      if (!body.trim()) return;
+      let time: string | undefined;
+      if (at !== undefined) {
+        const day = date.format(at).replace(",", "");
+        if (day !== lastDate) {
+          out.push(`${day}:`);
+          lastDate = day;
+          lastTime = undefined;
+        }
+        time = clock.format(at);
       }
-      time = clock.format(at);
+      out.push(
+        `${redactDataUris(title)}${time && (alwaysTime || time !== lastTime) ? ` (${time})` : ""}: ${redactDataUris(body)}`,
+      );
+      lastTime = time;
     }
-    out.push(
-      `${redactDataUris(title)}${time && (alwaysTime || time !== lastTime) ? ` (${time})` : ""}: ${redactDataUris(body)}`,
-    );
-    lastTime = time;
-  }
 
-  for (const entry of transcript.entries) {
-    if (entry.kind === "passthrough" || !selected.has(entry.owner.id)) continue;
-    const { owner } = entry;
-    const fact = facts.get(owner.visibleId);
-    const at = fact?.kind === "system" ? undefined : fact?.createdAt;
-    const toolTime = fact?.kind === "assistant" ? (fact.completedAt ?? at) : at;
-    if (entry.kind === "head") {
-      const marker = transcript.unitsById.get(owner.id)?.marker;
-      if (marker) out.push(marker);
-    }
-    const injected = fact?.kind === "injected" ? fact : undefined;
-    const title =
-      owner.role === "assistant"
-        ? "Assistant"
-        : injected?.type === "shell"
-          ? "User Shell"
-          : injected?.type === "compaction"
-            ? "Checkpoint"
-            : injected
-              ? `Host ${injected.type}${injected.label ? `: ${injected.label}` : ""}`
-              : "User";
-    const parts = entry.kind === "head" ? owner.message.content : entry.message.content;
-    for (const part of parts) {
-      switch (part.type) {
-        case "text":
-          if (injected?.type === "shell")
-            line(title, truncateByTokens(redactDataUris(part.text), 5_000), at, true);
-          else line(title, part.text, at);
-          break;
-        case "reasoning":
-          line("Reasoning", clip(redactDataUris(part.text), 2_000, "truncated"), at);
-          break;
-        case "media":
-          line(
-            title,
-            `[media ${part.media.mediaType ?? "unknown"} ${part.filename ?? "file"}]`,
-            at,
-          );
-          break;
-        case "compaction":
-          line(
-            "Checkpoint",
-            part.encrypted !== undefined ? "[provider checkpoint]" : (part.text ?? ""),
-            at,
-          );
-          break;
-        case "tool-call":
-          line(`Tool Call ${part.name}`, formatToolArguments(part.input), toolTime, true);
-          break;
-        case "tool-result": {
-          const error = part.result.type === "error";
-          const body = redactDataUris(resultBody(part.result));
-          line(
-            `${error ? "Tool Error" : "Tool Result"} ${part.name}`,
-            truncateByTokens(
-              body.trim() ? body : error ? "[tool failed]" : "[empty result]",
-              5_000,
-            ),
-            toolTime,
-            true,
-          );
-          break;
+    for (const entry of entries) {
+      const { owner } = entry;
+      const fact = facts.get(owner.visibleId);
+      const at = fact?.kind === "system" ? undefined : fact?.createdAt;
+      const toolTime = fact?.kind === "assistant" ? (fact.completedAt ?? at) : at;
+      if (entry.kind === "head") {
+        const marker = unitsById.get(owner.id)?.marker;
+        if (marker) out.push(marker);
+      }
+      const injected = fact?.kind === "injected" ? fact : undefined;
+      const title =
+        owner.role === "assistant"
+          ? "Assistant"
+          : injected?.type === "shell"
+            ? "User Shell"
+            : injected?.type === "compaction"
+              ? "Checkpoint"
+              : injected
+                ? `Host ${injected.type}${injected.label ? `: ${injected.label}` : ""}`
+                : "User";
+      const parts = entry.kind === "head" ? owner.message.content : entry.message.content;
+      for (const part of parts) {
+        switch (part.type) {
+          case "text":
+            if (injected?.type === "shell")
+              line(
+                title,
+                truncateByTokens(redactDataUris(part.text), caps.toolResultTokens),
+                at,
+                true,
+              );
+            else line(title, part.text, at);
+            break;
+          case "reasoning":
+            line(
+              "Reasoning",
+              clip(redactDataUris(part.text), caps.reasoningChars, "truncated"),
+              at,
+            );
+            break;
+          case "media":
+            line(
+              title,
+              `[media ${part.media.mediaType ?? "unknown"} ${part.filename ?? "file"}]`,
+              at,
+            );
+            break;
+          case "compaction":
+            line(
+              "Checkpoint",
+              part.encrypted !== undefined ? "[provider checkpoint]" : (part.text ?? ""),
+              at,
+            );
+            break;
+          case "tool-call":
+            line(`Tool Call ${part.name}`, formatToolArguments(part.input), toolTime, true);
+            break;
+          case "tool-result": {
+            const error = part.result.type === "error";
+            const body = redactDataUris(resultBody(part.result));
+            line(
+              `${error ? "Tool Error" : "Tool Result"} ${part.name}`,
+              truncateByTokens(
+                body.trim() ? body : error ? "[tool failed]" : "[empty result]",
+                caps.toolResultTokens,
+              ),
+              toolTime,
+              true,
+            );
+            break;
+          }
         }
       }
     }
+    return out.join("\n");
+  };
+}
+
+export function renderTranscript(
+  transcript: IndexedTranscript,
+  units: readonly Unit[],
+  facts: RowFactIndex,
+  timeZone: string,
+  caps = OBSERVER_CAPS,
+): string {
+  const selected = new Set(units.map(({ id }) => id));
+  return transcriptRenderer(
+    transcript.unitsById,
+    facts,
+    timeZone,
+    caps,
+  )(
+    transcript.entries.filter(
+      (entry): entry is OwnedEntry => entry.kind !== "passthrough" && selected.has(entry.owner.id),
+    ),
+  );
+}
+
+export function unitRenderer(
+  transcript: IndexedTranscript,
+  facts: RowFactIndex,
+  timeZone: string,
+  caps: TranscriptCaps,
+): (id: string) => string {
+  const groups = new Map<string, OwnedEntry[]>();
+  for (const entry of transcript.entries) {
+    if (entry.kind === "passthrough") continue;
+    const group = groups.get(entry.owner.id);
+    if (group) group.push(entry);
+    else groups.set(entry.owner.id, [entry]);
   }
-  return out.join("\n");
+  const render = transcriptRenderer(transcript.unitsById, facts, timeZone, caps);
+  const memo = new Map<string, string>();
+  return (id) => {
+    const cached = memo.get(id);
+    if (cached !== undefined) return cached;
+    const value = render(groups.get(id) ?? []);
+    memo.set(id, value);
+    return value;
+  };
 }

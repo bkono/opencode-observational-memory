@@ -42,6 +42,7 @@ export type RowFactIndex = ReadonlyMap<string, RowFact>;
 
 interface IndexedUnit extends Unit {
   readonly marker?: string;
+  readonly visibleId: string;
 }
 
 export interface IndexedTranscript {
@@ -223,6 +224,7 @@ export function indexTranscript(
     previousEnd = assistant?.completedAt ?? createdAt;
     inputs.push({
       id: head.id,
+      visibleId: head.visibleId,
       role,
       tokens: observed ? 0 : memoizedTokens(head, counts.memo),
       observable: true,

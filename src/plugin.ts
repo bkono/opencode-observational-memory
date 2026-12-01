@@ -5,6 +5,13 @@ import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
 import { createObserver } from "./observer.ts";
 import { timeFormats } from "./projection.ts";
+import {
+  attachRecall,
+  HISTORY_READ_TOOL,
+  RECALL_TOOL,
+  RECALL_UNAVAILABLE,
+  recall,
+} from "./recall.ts";
 import { createReflector } from "./reflector.ts";
 import { type FailureStage, Session, type SessionDeps } from "./session.ts";
 
@@ -52,6 +59,7 @@ type Trace = (
     | { event: "rewind"; to: string; source: "history" | "event" }
     | ({ event: "fork" } & Parameters<SessionDeps["forked"]>[1])
     | { event: "cleanup"; drained: true }
+    | { event: "recall"; bytes: number }
   ),
 ) => void;
 
@@ -147,13 +155,18 @@ export function createContext(options: ContextOptions) {
         if (disposed) return;
         if (child) {
           emit({ sessionID, lane: "child" });
-          if (Object.hasOwn(event.tools, "om_recall")) delete event.tools.om_recall;
+          if (Object.hasOwn(event.tools, RECALL_TOOL)) delete event.tools[RECALL_TOOL];
           return;
         }
         stage = "context";
         const session = sessionFor(sessionID);
         const input = event.messages;
-        const { messages: output, markEmitted } = await session.shape(input, event.model);
+        const access = Object.hasOwn(event.tools, HISTORY_READ_TOOL)
+          ? "direct"
+          : Object.hasOwn(event.tools, "execute")
+            ? "code"
+            : undefined;
+        const { messages: output, markEmitted } = await session.shape(input, event.model, access);
         if (disposed) return;
         if (options.trace && options.models) {
           const models = options.models();
@@ -199,6 +212,30 @@ export function createContext(options: ContextOptions) {
         deps.fail(sessionID, "fork");
       }
     },
+    async recall(sessionID: SessionID, input: unknown): Promise<string> {
+      if (disposed) return RECALL_UNAVAILABLE;
+      let child: boolean;
+      try {
+        child = await childOf(sessionID);
+      } catch {
+        return RECALL_UNAVAILABLE;
+      }
+      if (child) throw new Error("Observational Memory recall is unavailable in subagents.");
+      if (disposed) return RECALL_UNAVAILABLE;
+      try {
+        const src = await sessionFor(sessionID).recallSource();
+        const registered = await options.host.hasTool(HISTORY_READ_TOOL).catch(() => false);
+        if (disposed) return RECALL_UNAVAILABLE;
+        const access = registered
+          ? (src.access ?? (src.transcript ? undefined : "code"))
+          : undefined;
+        const content = recall({ ...src, access }, input);
+        emit({ event: "recall", sessionID, bytes: Buffer.byteLength(content) });
+        return content;
+      } catch {
+        return RECALL_UNAVAILABLE;
+      }
+    },
     status(sessionID: SessionID): StatusBoard {
       return {
         models: options.models?.() ?? { chain: [], available: [], reason: undefined },
@@ -233,10 +270,12 @@ export function createContext(options: ContextOptions) {
 }
 
 export async function attachContext(
-  ctx: Pick<Plugin.Context, "session" | "model"> & Partial<Pick<Plugin.Context, "location">>,
+  ctx: Pick<Plugin.Context, "session" | "model"> &
+    Partial<Pick<Plugin.Context, "location" | "tool">>,
   options: Omit<ContextOptions, "host">,
 ) {
   const om = createContext({ ...options, host: hostFrom(ctx) });
+  if (ctx.tool) await attachRecall(ctx.tool, om.recall);
   await ctx.session.hook("context", om.context);
   await ctx.session.hook("fork", ({ sessionID }) => om.fork(sessionID));
   return om;
@@ -245,7 +284,7 @@ export async function attachContext(
 export async function attachProductionContext(
   ctx: Pick<
     Plugin.Context,
-    "session" | "model" | "experimental" | "event" | "options" | "location"
+    "session" | "model" | "experimental" | "event" | "options" | "location" | "tool"
   >,
   options: Pick<ContextOptions, "store" | "timeZone" | "trace">,
 ) {

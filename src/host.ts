@@ -36,6 +36,7 @@ export interface ContextHost {
   rows(sessionID: SessionID): Promise<ReadonlyMap<string, RowFact>>;
   owns(sessionID: SessionID, from?: { directory: string; workspaceID?: string }): Promise<boolean>;
   forkOf(sessionID: SessionID): Promise<ForkInfo | undefined>;
+  hasTool(name: string): Promise<boolean>;
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
 }
 
@@ -108,6 +109,7 @@ export function hostFrom(ctx: {
   session: Pick<Plugin.Context["session"], "context" | "get">;
   model: Pick<Plugin.Context["model"], "list">;
   location?: Plugin.Context["location"];
+  tool?: Pick<Plugin.Context["tool"], "list">;
 }): ContextHost {
   return {
     parentOf: async (sessionID) => (await ctx.session.get({ sessionID })).parentID ?? undefined,
@@ -130,6 +132,9 @@ export function hostFrom(ctx: {
       if (fork && isSessionID(fork.sessionID)) {
         return { source: fork.sessionID, boundary: fork.boundary };
       }
+    },
+    async hasTool(name) {
+      return (await ctx.tool?.list())?.some(({ id }) => id === name) ?? false;
     },
     cacheTtlMs: async (ref) => {
       const { data } = await ctx.model.list({ types: ["chat"] });

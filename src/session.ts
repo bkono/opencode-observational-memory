@@ -34,6 +34,7 @@ import {
 import { type Attempt, ChainError, type ModelText } from "./models.ts";
 import type { Observed, ObserveInput } from "./observer.ts";
 import { activeObservations, createProjection, type timeFormats } from "./projection.ts";
+import type { RecallAccess, RecallSource } from "./recall.ts";
 import type { Reflected, ReflectInput } from "./reflector.ts";
 import {
   type AnchoredMemoryChange,
@@ -222,6 +223,8 @@ export class Session {
   private aliases?: MemorySnapshot["aliases"];
   private forkInfo?: ForkInfo | null;
   private readOnly?: MemorySnapshot["readOnly"];
+  private lastTranscript?: Pick<RecallSource, "transcript" | "facts" | "access">;
+  private compacted = false;
   private epoch = 0;
   private disposed = false;
   private observation: Slot = IDLE;
@@ -236,8 +239,8 @@ export class Session {
     this.project = createProjection(deps.time.day);
   }
 
-  shape(messages: readonly RequestMessage[], model: ModelRef) {
-    return this.turns.run(() => this.shapeTurn(messages, model));
+  shape(messages: readonly RequestMessage[], model: ModelRef, access?: RecallAccess) {
+    return this.turns.run(() => this.shapeTurn(messages, model, access));
   }
 
   fork() {
@@ -301,11 +304,20 @@ export class Session {
     return bound;
   }
 
-  private async shapeTurn(messages: readonly RequestMessage[], model: ModelRef) {
+  private async shapeTurn(
+    messages: readonly RequestMessage[],
+    model: ModelRef,
+    access?: RecallAccess,
+  ) {
     const prepared = await this.lock.run(async () => {
       if (this.disposed) return;
       let rows: Promise<RowFactIndex> | undefined;
-      const loadRows = () => (rows ??= this.deps.host.rows(this.id));
+      const loadRows = () =>
+        (rows ??= this.deps.host.rows(this.id).then((facts) => {
+          const first = facts.values().next().value;
+          this.compacted = first?.kind === "injected" && first.type === "compaction";
+          return facts;
+        }));
       let snapshot = await this.bootstrapFork(await this.deps.store.read(this.id), loadRows);
       this.readOnly = snapshot.readOnly;
       if (snapshot.readOnly || this.disposed) return;
@@ -391,11 +403,9 @@ export class Session {
     }
     return this.lock.run(async () => {
       if (runStart !== undefined) this.lastRunStart = runStart;
-      const output = this.project(
-        transcript,
-        await this.deps.store.read(this.id),
-        this.deps.clock(),
-      );
+      const snapshot = await this.deps.store.read(this.id);
+      const output = this.project(transcript, snapshot, this.deps.clock());
+      if (!this.disposed) this.lastTranscript = { transcript, facts: this.facts, access };
       return {
         messages: output.messages,
         markEmitted: () => {
@@ -453,6 +463,20 @@ export class Session {
     return this.readOnly;
   }
 
+  recallSource(): Promise<RecallSource> {
+    return this.lock.run(async () => {
+      const snapshot = await this.deps.store.read(this.id);
+      return {
+        facts: this.facts,
+        ...this.lastTranscript,
+        snapshot: { ...snapshot, aliases: this.aliases ?? snapshot.aliases },
+        sessionID: this.id,
+        zone: this.deps.time.zone,
+        compacted: this.compacted,
+      };
+    });
+  }
+
   private invalidateWork(): void {
     this.epoch++;
     this.reflected = undefined;
@@ -465,6 +489,7 @@ export class Session {
     this.boundary = { seen: [] };
     this.lastRunStart = undefined;
     this.checkedAnchor = undefined;
+    this.lastTranscript = undefined;
   }
 
   private async rewind(to: string, source: RewindSource, boundary: Anchor) {
