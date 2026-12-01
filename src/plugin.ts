@@ -1,5 +1,9 @@
 import type { Plugin } from "@opencode/plugin";
-import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session";
+import type {
+  SessionCompaction,
+  SessionContext,
+  SessionGenerate,
+} from "@opencode/plugin/promise/session";
 import type { Backoff, BackoffKind } from "./engine/index.ts";
 import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
@@ -205,6 +209,24 @@ export function createContext(options: ContextOptions) {
         deps.fail(sessionID, "compaction");
       }
     },
+    async generate(event: SessionGenerate): Promise<void> {
+      if (disposed) return;
+      const { sessionID } = event;
+      let stage: FailureStage = "gate";
+      try {
+        const child = await childOf(sessionID);
+        if (disposed) return;
+        if (child) {
+          delete event.tools[RECALL_TOOL];
+          return;
+        }
+        stage = "context";
+        const shaped = await sessionFor(sessionID).shapeGenerate(event.messages, event.model);
+        if (!disposed) event.messages = shaped;
+      } catch {
+        deps.fail(sessionID, stage);
+      }
+    },
     async compactionFailed(
       sessionID: SessionID,
       inputID?: string,
@@ -312,6 +334,7 @@ export async function attachContext(
   if (ctx.tool) await attachRecall(ctx.tool, om.recall);
   await ctx.session.hook("context", om.context);
   await ctx.session.hook("compaction", om.compaction);
+  await ctx.session.hook("generate", om.generate);
   await ctx.session.hook("fork", ({ sessionID }) => om.fork(sessionID));
   return om;
 }

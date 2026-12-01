@@ -46,9 +46,11 @@ import {
   type IndexEntry,
   type MemorySnapshot,
   type MemoryStore,
+  publicationChange,
   type ReflectionCandidate,
   reflectionIsLive,
   type SectionInputs,
+  withPublication,
 } from "./store.ts";
 import { renderTranscript } from "./transcript.ts";
 import {
@@ -72,7 +74,7 @@ type ForkCounts = { readonly bound: number; readonly unbound: number; readonly c
 type ForkSource = { readonly snapshot: MemorySnapshot; readonly rows: readonly Row[] };
 export type FailureStage = "gate" | "context" | "compaction" | "revert" | "fork" | BackoffKind;
 
-type CompactionTrace =
+type SessionTrace =
   | { event: "prepare-start"; checkpoint?: string; reason: "manual" | "auto" | "background" }
   | {
       event: "prepared";
@@ -81,7 +83,9 @@ type CompactionTrace =
       checkpoint?: string;
       units: readonly { id: string; visibleId: string; covered: boolean; protected: boolean }[];
     }
-  | { event: "published"; id: string; checkpoint: string; chunkIds: readonly string[] };
+  | { event: "published"; id: string; checkpoint: string; chunkIds: readonly string[] }
+  | { event: "generate-raw"; reason: "fork" | "rewind" | "read-only" }
+  | ({ event: "generate-shaped"; at: number } & ModelRef);
 
 export interface SessionDeps {
   readonly host: ContextHost;
@@ -95,7 +99,7 @@ export interface SessionDeps {
   readonly rewound: (sessionID: SessionID, to: string, source: RewindSource) => void;
   readonly forked: (sessionID: SessionID, counts: ForkCounts) => void;
   readonly forkSource: (sessionID: SessionID) => Promise<ForkSource>;
-  readonly traced: (sessionID: SessionID, entry: CompactionTrace) => void;
+  readonly traced: (sessionID: SessionID, entry: SessionTrace) => void;
 }
 
 type Work = { readonly epoch: number; readonly abort: AbortController };
@@ -257,6 +261,7 @@ export class Session {
   private visibleIds = new Set<string>();
   private checkedAnchor?: string;
   private lastRunStart?: string;
+  private lastShapedGenerate?: ModelRef & { at: number };
   private boundary: Anchor = { seen: [] };
   private aliases?: MemorySnapshot["aliases"];
   private forkInfo?: ForkInfo | null;
@@ -280,6 +285,46 @@ export class Session {
 
   shape(messages: readonly RequestMessage[], model: ModelRef, access?: RecallAccess) {
     return this.turns.run(() => this.shapeTurn(messages, model, access));
+  }
+
+  shapeGenerate(messages: RequestMessage[], model: ModelRef): Promise<RequestMessage[]> {
+    return this.lock.run(async () => {
+      if (this.disposed || !messages.some((m) => m.role !== "system" && m.role !== "tool" && m.id))
+        return messages;
+      let snapshot = await this.deps.store.inspect(this.id);
+      const raw = (reason: "fork" | "rewind" | "read-only") => {
+        this.deps.traced(this.id, { event: "generate-raw", reason });
+        return messages;
+      };
+      if (snapshot.readOnly) return raw("read-only");
+      if (
+        !snapshot.nextSeq &&
+        (this.forkInfo === undefined ? await this.deps.host.forkOf(this.id) : this.forkInfo)
+      )
+        return raw("fork");
+      const facts = await this.deps.host.rows(this.id);
+      if (this.disposed) return messages;
+      const rows = historyRows(facts);
+      const aliases = snapshot.ancestry.length
+        ? bindAliases(snapshot.index, snapshot.aliases, rows, isCopied)
+        : snapshot.aliases;
+      if (firstDeleted(snapshot, rows, aliases)) return raw("rewind");
+      snapshot = { ...snapshot, aliases };
+      const tape = transcriptTape(messages, aliases);
+      const transcript = indexTranscript(tape, facts, this.deps.time.timestamp, this.markers, {
+        observedUnitIds: snapshot.engine.observedUnitIds,
+        memo: new Map(this.tokens),
+      });
+      const match = matchingPreparation(snapshot, rows);
+      const first = rows[0];
+      if (match && first && transcript.units[0]?.visibleId === first.id)
+        snapshot = withPublication(snapshot, match, transcript.units);
+      const at = this.deps.clock();
+      const { messages: shaped } = this.project(transcript, snapshot, at);
+      this.lastShapedGenerate = { at, providerID: model.providerID, id: model.id };
+      this.deps.traced(this.id, { event: "generate-shaped", ...this.lastShapedGenerate });
+      return shaped;
+    });
   }
 
   fork() {
@@ -408,6 +453,12 @@ export class Session {
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
       const now = this.deps.clock();
+      const generate = this.lastShapedGenerate;
+      const assistantAt = transcript.lastAssistant?.createdAt;
+      const lastActivityAt =
+        generate?.providerID === model.providerID && generate.id === model.id
+          ? Math.max(assistantAt ?? 0, generate.at)
+          : assistantAt;
       const chunkIds = staleChunkIds(engine, new Set(tape.heads.keys()));
       if (chunkIds.length > 0) {
         ({ engine } = await this.save({
@@ -424,10 +475,9 @@ export class Session {
               now,
               provider: model.providerID,
               lastProvider: transcript.lastAssistant?.provider,
-              lastActivityAt: transcript.lastAssistant?.createdAt,
-              cacheTtlMs: transcript.lastAssistant
-                ? await this.deps.host.cacheTtlMs(model)
-                : undefined,
+              lastActivityAt,
+              cacheTtlMs:
+                lastActivityAt !== undefined ? await this.deps.host.cacheTtlMs(model) : undefined,
             })
           : decideStep(transcript.units, engine, this.gates(now));
       return { transcript, actions, runStart: runStart ? anchor : undefined };
@@ -479,17 +529,12 @@ export class Session {
     const rows = historyRows(await loadRows());
     const match = matchingPreparation(snapshot, rows);
     const checkpoint = rows[0];
-    if (!match || !checkpoint || this.disposed) return snapshot;
-    const saved = await this.commit(
-      {
-        kind: "activate",
-        trigger: "compaction",
-        preparation: match.id,
-        chunkIds: match.chunkIds,
-        visibleUnits: transcript.units,
-      },
-      { ...boundary, anchor: snapshot.aliases.get(checkpoint.id) ?? checkpoint.id },
-    );
+    if (!match || !checkpoint || transcript.units[0]?.visibleId !== checkpoint.id || this.disposed)
+      return snapshot;
+    const saved = await this.commit(publicationChange(match, transcript.units), {
+      ...boundary,
+      anchor: snapshot.aliases.get(checkpoint.id) ?? checkpoint.id,
+    });
     if (saved.preparation?.published)
       this.deps.traced(this.id, {
         event: "published",
@@ -784,6 +829,7 @@ export class Session {
     this.invalidateWork();
     this.boundary = { seen: [] };
     this.lastRunStart = undefined;
+    this.lastShapedGenerate = undefined;
     this.checkedAnchor = undefined;
     this.lastTranscript = undefined;
   }

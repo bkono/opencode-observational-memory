@@ -303,8 +303,35 @@ type CommitInput = {
 
 export interface MemoryStore {
   read(sessionId: string): Promise<MemorySnapshot>;
+  inspect(sessionId: string): Promise<MemorySnapshot>;
   refresh(sessionId: string, onReload?: () => void): Promise<MemorySnapshot>;
   commit(input: CommitInput, onReload?: () => void): Promise<MemorySnapshot>;
+}
+
+export function publicationChange(
+  preparation: PreparationRecord,
+  visibleUnits: readonly UnitInput[],
+) {
+  return {
+    kind: "activate",
+    trigger: "compaction",
+    preparation: preparation.id,
+    chunkIds: preparation.chunkIds,
+    visibleUnits,
+  } satisfies AnchoredMemoryChange;
+}
+
+export function withPublication(
+  snapshot: MemorySnapshot,
+  preparation: PreparationRecord,
+  units: readonly UnitInput[],
+): MemorySnapshot {
+  const record = nextRecord(snapshot, {
+    at: preparation.at,
+    anchor: preparation.keep,
+    change: publicationChange(preparation, units),
+  });
+  return record?.kind === "activation" ? { ...snapshot, ...foldData(snapshot, record) } : snapshot;
 }
 
 export function reflectionIsLive(
@@ -318,7 +345,10 @@ export function reflectionIsLive(
   );
 }
 
-function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | undefined {
+function nextRecord(
+  snapshot: MemorySnapshot,
+  input: Pick<CommitInput, "anchor" | "at" | "change" | "seen">,
+): OmRecord | undefined {
   const { change, anchor, at } = input;
   const { nextSeq: seq, index } = snapshot;
   const end = change.kind === "rewind" ? index.pos.get(change.to) : index.entries.length;
@@ -440,18 +470,22 @@ export function createStore(
     return logs.get(sessionId) ?? loadLog(sessionId);
   }
 
-  async function latestLog(sessionId: string, onReload?: () => void): Promise<Log> {
-    const cached = logs.get(sessionId);
-    if (!cached) return loadLog(sessionId);
-    const log = await cached;
-    if (log.state.readOnly) return log;
+  async function changed(sessionId: string, log: Log): Promise<boolean> {
+    if (log.state.readOnly) return false;
     const prefix = prefixFor(sessionId);
     const { entries } = await storage.scan({
       prefix,
       after: log.lastKey?.slice(0, prefix.length + 10),
       limit: 2,
     });
-    if (!entries.some(({ key }) => key !== log.lastKey)) return log;
+    return entries.some(({ key }) => key !== log.lastKey);
+  }
+
+  async function latestLog(sessionId: string, onReload?: () => void): Promise<Log> {
+    const cached = logs.get(sessionId);
+    if (!cached) return loadLog(sessionId);
+    const log = await cached;
+    if (!(await changed(sessionId, log))) return log;
     onReload?.();
     return loadLog(sessionId);
   }
@@ -468,6 +502,12 @@ export function createStore(
 
   return {
     read: async (sessionId) => (await readLog(sessionId)).state,
+    inspect: (sessionId) =>
+      serialize(sessionId, async () => {
+        const log = await logs.get(sessionId);
+        if (log && !(await changed(sessionId, log))) return log.state;
+        return (await scan(sessionId)).state;
+      }),
     refresh: (sessionId, onReload) =>
       serialize(sessionId, async () => (await latestLog(sessionId, onReload)).state),
     commit(input, onReload) {

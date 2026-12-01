@@ -344,6 +344,20 @@ test("B57: moving A to B and back advances the still-live writer without a confl
   ]);
 });
 
+test("B39/A6: a read-only inspection sees fresh keys without adopting the writer's cache", async () => {
+  const storage = memoryStorage();
+  const writer = createStore(storage, WRITER);
+  const reader = createStore(storage, "89abcdef");
+  await writer.commit(buffer("u1"));
+  await reader.read(SID);
+  await writer.commit(buffer("u2"));
+  expect((await reader.inspect(SID)).nextSeq).toBe(2);
+  expect((await reader.read(SID)).nextSeq).toBe(1);
+  const reloads: string[] = [];
+  expect((await reader.refresh(SID, () => reloads.push(SID))).nextSeq).toBe(2);
+  expect(reloads).toEqual([SID]);
+});
+
 test("B57: replay(scan) equals the cached snapshot after every commit", async () => {
   for (let seed = 1; seed <= 8; seed++) {
     const random = rng(seed);
