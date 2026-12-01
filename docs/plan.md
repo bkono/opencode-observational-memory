@@ -418,19 +418,19 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 
 ### Phase 7 results
 
-Campaign `run-3hdnN9` at `8109c2d` supplies H, RULE, and the shared G failover check. Wall time 868.069 s. Preflight 4/4. Lane attempts 23, retries 0. One-minute load 5.68–8.68 on 10 CPUs across 59 samples. LT `run-jkicU8` and isolated LAT `run-1XgGwL` ran at `1e07750`. The LT rerun took 155.663 s, with 2 attempts, 0 retries, and 14/14 exact offline grade matches.
+Campaign `run-3hdnN9` at `8109c2d` supplies H, RULE, and the shared G failover check. Wall time 868.069 s. Preflight 4/4. Lane attempts 23, retries 0. One-minute load 5.68–8.68 on 10 CPUs across 59 samples. LT `run-TPVMaJ` and isolated LAT `run-bY7Wh0` ran at `e4c72c3`. LT passed full preflight (4/4 warm calls) and took 152.537 s with 2 attempts and 0 retries. LAT passed the v2.4.3 version check without warming providers.
 
-Run `node test/eval/regrade.mjs <LT lane directory>` to check saved LT grades. The original final-only archive could not reproduce (c) because it omitted the manual checkpoint. The rerun saves both checkpoint snapshots.
+Run `node test/eval/regrade.mjs --run <run directory>` to compare saved grades with offline replay. LT matched 16 checks, including all 14 grades (a)–(g). LAT matched all 3. The original archive matched 128 checks, with 6 differences and 10 unavailable. Those exceptions are in superseded LT and LAT evidence, not H, RULE, or G. The original LT final rows omit the manual checkpoint that (c) needs. The command names the missing inputs for each unavailable check and exits nonzero on differences or unavailable grades.
 
-Original campaign captures: 673 OpenAI primary hooks, 367 Claude primary hooks, 4 compaction preparation hooks, 175 OpenAI observation attempts, 8 OpenAI reflection attempts, 3 forced HTTP 500s, 1 Terra fallback. LT rerun: 57 OpenAI and 59 Claude primary hooks, 4 compaction preparation hooks, 25 observation attempts, 8 reflection attempts.
+Original campaign captures: 673 OpenAI primary hooks, 367 Claude primary hooks, 4 compaction preparation hooks, 175 OpenAI observation attempts, 8 OpenAI reflection attempts, 3 forced HTTP 500s, 1 Terra fallback. LT rerun: 57 OpenAI and 58 Claude primary hooks, 4 compaction preparation hooks, 25 observation attempts, 8 reflection attempts.
 
 | Item | OpenAI | Claude Agent |
 |---|---|---|
-| (a) Prefix and sync | Pass. 41 stable pairs, 0 violations, 94.48% minimum cached input. | Pass. 3 native IDs, budget 4, 41 steady transitions, 0 violations, 0 unattributable. Original: bounded pass with 1 unattributable. |
-| (b) Non-blocking hook | Pass. 52 hooks, p50/p95/max 3.29/9.75/14.30 ms, 0 blocking. | Pass. 52 hooks, p50/p95/max 3.05/5.71/9.27 ms, 0 blocking. |
+| (a) Prefix and sync | Pass. 41 stable pairs, 0 violations, 94.36% minimum cached input. | Unattributable. 3 native IDs, budget 4, 39 steady transitions, 0 violations, 2 unattributable transitions. In `run-jkicU8` this grade passed with 0 unattributable. |
+| (b) Non-blocking hook | Pass. 52 hooks, p50/p95/max 3.37/7.95/10.12 ms, 0 blocking. | Pass. 52 hooks, p50/p95/max 3.22/6.66/9.37 ms, 0 blocking. |
 | (c) Compaction | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. |
 | (d) Child requests | Pass. 2 requests, 0 violations, tool hashes matched OM-off. | Pass. 1 request, 0 violations, tool hash matched OM-off. |
-| (e) Fork and revert | Pass. 96/96 records at the rewind, 42 deleted row IDs checked, 0 later records, 0 block mismatches. Original (strict full-set equality): fail; corrected offline pass. | Pass. 96/96 records at the rewind, 43 deleted row IDs checked, 0 later records, 0 block mismatches. Original (strict full-set equality): pass. |
+| (e) Fork and revert | Pass. 96/96 records at the rewind, 42 deleted row IDs checked, 0 later records, 0 block mismatches. Original (strict full-set equality): fail; corrected offline pass. | Pass. 96/96 records at the rewind, 42 deleted row IDs checked, 0 later records, 0 block mismatches. Original (strict full-set equality): pass. |
 | (f) Recall | Fail (P7-7). LT 0 recalls, 1 source read. H 0/6, minimum 5/6. | Fail (P7-7). LT 0 recalls, 1 source read. Original LT: pass with 1 recall, 0 source reads. H 1/4, minimum 3/4. |
 | (g) Providers and failover | Pass. 14 LT OM calls, 0 disallowed. | Pass. 14 LT OM calls, 0 disallowed. |
 | (h) Counting campaign | Pass. 9/9 graded, all 100/100, 0 duplicates. | Pass, bounded. 5/6 passed the strict read grade, all 100/100, 0 duplicates, 26 batched reads in the second off control. |
@@ -444,15 +444,15 @@ Original campaign captures: 673 OpenAI primary hooks, 367 Claude primary hooks, 
 
 | LT reflection | Seed tokens | Publications | Level | Output tokens | Folded chunks |
 |---|---:|---:|---:|---:|---:|
-| OpenAI | 39,749 | 1 | 1 | 2,287 | 45 |
-| Claude | 39,749 | 1 | 1 | 1,616 | 45 |
+| OpenAI | 39,749 | 1 | 1 | 2,674 | 45 |
+| Claude | 39,749 | 1 | 1 | 1,609 | 45 |
 
 | LAT arm | Samples | Attachment bytes | Full-arm p95 | OLS intercept | Within-arm slope |
 |---|---:|---:|---:|---:|---|
-| Real | 1,000 | 0 | 1.142 ms | 0.686 ms | Undefined |
-| Synthetic, 32 × 2 MiB | 5 | 67,108,864 | 118.059 ms | 113.050 ms | Undefined |
+| Real | 1,000 | 0 | 1.164 ms | 0.712 ms | Undefined |
+| Synthetic, 32 × 2 MiB | 5 | 67,108,864 | 115.124 ms | 109.436 ms | Undefined |
 
-Allowlist rerun synthetic range 107.862–118.059 ms. Two-stratum fit slope 1.674 × 10⁻⁶ ms/byte, intercept 0.686 ms, R² 0.9856. Correcting the tied-byte percentile on the original data changes 111.133 ms to 141.046 ms. Both runs exceed 50 ms. Remedy deferred under P7-8.
+Column-allowlist rerun synthetic range 105.228–115.124 ms. Two-stratum fit slope 1.620 × 10⁻⁶ ms/byte, intercept 0.712 ms, R² 0.9820. Correcting the tied-byte percentile on the original data changes 111.133 ms to 141.046 ms. Both runs exceed 50 ms. Remedy deferred under P7-8.
 
 | RULE P9 metric | OpenAI on/off (24 each) | One-sided Fisher p | Claude on/off (6 each) |
 |---|---:|---:|---:|
@@ -464,7 +464,9 @@ RULE did not reproduce S1. OpenAI footers were 2/24 on versus 0/24 off (p = 0.24
 
 RULE P7: 3/3 OpenAI and 1/1 Claude per arm preserved legacy files and logged the skip. RULE P10: 3/3 OpenAI and 1/1 Claude per arm correct; rereads OpenAI on/off 0/2, Claude 1/1.
 
-Offline regrading matched all 15 H counting grades and all 76 RULE trials (60 P9, 8 P10, 8 P7). The P7 replay used the saved tool results to verify writes without rerunning commands. H recall remains OpenAI 0/6 and Claude 1/4 after requiring a completed result that contains the target detail.
+Offline regrading matched all 15 H counting grades, all 10 H recall grades, and all 76 RULE trials (60 P9, 8 P10, 8 P7). For H recall, `messages.json` supplies the prompt, its answer, the tool outputs, and the original read ID. `model-requests.jsonl` identifies the session. The context traces show whether that ID was dropped, and `fixture/src/audit.ts` supplies the expected answer. No H recall input is missing. OpenAI remains 0/6 and Claude 1/4.
+
+RULE P10 compares the answer with the fixture constant in the lane's `project/src/modules/m04.mjs`. P7 reconstructs the writes from saved tool results and patch diffs. The replay does not execute captured commands.
 
 ## 9. Test plan
 
@@ -533,9 +535,9 @@ Offline regrading matched all 15 H counting grades and all 76 RULE trials (60 P9
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
 - **Reflection can broaden recall ranges.** When the reflector returns no group headings, reconciliation keeps one range spanning the folded groups. L2 preserved all 45 groups' endpoints in that span, not the 45 separate intervals. The Phase 4 recall lanes use an activated chunk, not a reflection.
 - The phase 3 live run did not force a timeout or interrupt a provider request. Signal propagation and OM's timeout policy are covered by fake-clock tests. Provider-side cancellation is not measured.
-- `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). The LT rerun saw 3 native IDs against a budget of 4, with no unattributable changes. The original run had one unattributable change.
+- `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). The latest LT rerun saw 3 native IDs against a budget of 4, with 2 unattributable changes and no observed violations.
 - Per-step history load grows with raw size (F5). Measured in S6.
-- **Row-fact reads add hook latency in sessions with large attachments (P7-8).** For a new ID, OM calls `ctx.session.context`. OpenCode v2.4.3 decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). At 64 MiB, p95 was 141.05 ms in the original run and 118.06 ms in the allowlist rerun, with five samples each. The rerun's two-stratum slope was 1.67 × 10⁻⁶ ms/byte. Neither run saw attachment bytes in 1,000 real samples across 200 sessions. Defer event-sourced row facts until real usage shows sessions with large attachments.
+- **Row-fact reads add hook latency in sessions with large attachments (P7-8).** For a new ID, OM calls `ctx.session.context`. OpenCode v2.4.3 decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). At 64 MiB, p95 was 141.05 ms in the original run and 115.12 ms in the column-allowlist rerun, with five samples each. The rerun's two-stratum slope was 1.62 × 10⁻⁶ ms/byte. Neither run saw attachment bytes in 1,000 real samples across 200 sessions. Defer event-sourced row facts until real usage shows sessions with large attachments.
 - Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS can use the OM RPC, but this phase does not ship an iOS renderer. Client behavior is unverified.

@@ -21,6 +21,7 @@ import {
   recordChanges,
   turnRows,
 } from "./lib/evidence.mjs";
+import { replayRun } from "./lib/regrade-run.mjs";
 
 export const beforeMarker = "CEDAR-LANTERN-8421";
 export const afterMarker = "MARBLE-KITE-3956";
@@ -152,15 +153,27 @@ export function regrade(dir) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [dir] = process.argv.slice(2);
-  assert.ok(
-    dir && process.argv.length === 3,
-    "Usage: node test/eval/regrade.mjs <LT lane directory>",
-  );
-  const grades = regrade(dir);
-  for (const [key, grade] of Object.entries(grades)) {
-    const recorded = JSON.parse(readFileSync(join(dir, `grade-${key}.json`), "utf8"));
-    assert.deepEqual(grade, recorded, `Grade ${key} differs from the recorded LT grade`);
+  const [mode, dir] = process.argv.slice(2);
+  const usage = "Usage: node test/eval/regrade.mjs <LT lane directory> | --run <run directory>";
+  if (mode === "--run") {
+    assert.ok(dir && process.argv.length === 4, usage);
+    const { results, values } = replayRun(dir, regrade);
+    for (const { label, status, ...detail } of results) {
+      console.log(`${status} ${label}${status === "MATCH" ? "" : ` ${JSON.stringify(detail)}`}`);
+    }
+    for (const { label, value } of values) console.log(`VALUE ${label} ${JSON.stringify(value)}`);
+    const count = (status) => results.filter((r) => r.status === status).length;
+    console.log(
+      `SUMMARY ${count("MATCH")} match, ${count("DIFF")} diff, ${count("UNAVAILABLE")} unavailable`,
+    );
+    if (!results.length || results.some(({ status }) => status !== "MATCH")) process.exitCode = 1;
+  } else {
+    assert.ok(mode && process.argv.length === 3, usage);
+    const grades = regrade(mode);
+    for (const [key, grade] of Object.entries(grades)) {
+      const recorded = JSON.parse(readFileSync(join(mode, `grade-${key}.json`), "utf8"));
+      assert.deepEqual(grade, recorded, `Grade ${key} differs from the recorded LT grade`);
+    }
+    console.log("Offline LT regrade reproduces exactly (a–g)");
   }
-  console.log("Offline LT regrade reproduces exactly (a–g)");
 }

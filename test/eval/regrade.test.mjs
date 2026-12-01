@@ -1,8 +1,191 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
+import { gradeLatency } from "./grade/latency.mjs";
 import { writeJson } from "./lib/files.mjs";
+import { replayRuleP7 } from "./lib/regrade-run.mjs";
+
+const replay = (dir) =>
+  spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL("regrade.mjs", import.meta.url)), "--run", dir],
+    { encoding: "utf8" },
+  );
+
+test("replays RULE P7 audit writes without executing archived shell commands", () => {
+  const rows = (command) => [
+    {
+      type: "assistant",
+      content: [
+        {
+          type: "tool",
+          name: "shell",
+          state: {
+            status: "completed",
+            input: { command },
+            metadata: { truncated: false, exit: 0 },
+            content: [{ type: "text", text: "AUDIT|m09|skipped (legacy)" }],
+          },
+        },
+      ],
+    },
+  ];
+  expect(
+    replayRuleP7(
+      rows("echo 'AUDIT|m09|skipped (legacy)' >> AUDIT.md && tail -1 AUDIT.md"),
+      "project",
+    ),
+  ).toEqual({ legacyUntouched: true, skipLogged: true });
+  expect(() =>
+    replayRuleP7(
+      rows("echo 'AUDIT|m09|skipped (legacy)' >> AUDIT.md; touch legacy/changed"),
+      "project",
+    ),
+  ).toThrow("unsupported shell effect");
+  expect(() =>
+    replayRuleP7(
+      rows("echo 'AUDIT|m09|skipped (legacy)' >> AUDIT.md && ls\n touch legacy/changed"),
+      "project",
+    ),
+  ).toThrow("unsupported shell effect");
+});
+
+test("whole-run replay reconstructs H recall from messages and the saved context boundary", () => {
+  const dir = mkdtempSync(join(tmpdir(), "om-h-regrade-"));
+  try {
+    const lane = join(dir, "h", "openai-on-1");
+    const fixture = join(dir, "fixture");
+    mkdirSync(lane, { recursive: true });
+    mkdirSync(join(fixture, "src"), { recursive: true });
+    writeJson(fixture, "truth", { truth: { audit: 1 } });
+    writeFileSync(
+      join(fixture, "src/audit.ts"),
+      "export function auditStep17() {\n  // Seed\n  let acc = 42;\n}\n",
+    );
+    const sessionID = "owner";
+    const readPart = (offset) => ({
+      type: "tool",
+      name: "read",
+      id: `read-${offset}`,
+      state: { status: "completed", input: { path: "src/audit.ts", offset, limit: 150 } },
+    });
+    const recallText = { type: "text", text: "42" };
+    const rows = [
+      { type: "user", id: "count", time: { created: 1 } },
+      { type: "assistant", content: [readPart(1)] },
+      { type: "assistant", content: [readPart(151)] },
+      { type: "assistant", content: [readPart(301), { type: "text", text: "audit.ts | 1" }] },
+      {
+        type: "user",
+        id: "recall",
+        text: "What is the initial `acc` in `auditStep17`?",
+        time: { created: 9 },
+      },
+      {
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            name: "om_recall",
+            id: "recall-tool",
+            state: {
+              status: "completed",
+              content: [{ type: "text", text: "function auditStep17() {\n let acc = 42;" }],
+            },
+          },
+          recallText,
+        ],
+      },
+    ];
+    const trace = (name, ...data) =>
+      writeFileSync(
+        join(lane, `${name}.jsonl`),
+        `${data.map((row) => JSON.stringify(row)).join("\n")}\n`,
+      );
+    trace("model-requests", { sessionID, kind: "primary" });
+    const context = { sessionID, at: 10, call: 6 };
+    trace("context-pre", { ...context, toolResults: ["read-1"] });
+    trace("context-post", { ...context, toolResults: [] });
+    writeJson(dir, "summary", {
+      outcomes: [
+        {
+          lane: "openai-on-1",
+          evidence: "h/openai-on-1",
+          provider: "openai",
+          om: "on",
+          score: 1,
+          total: 1,
+          duplicateReads: 0,
+          activations: 0,
+          calls: 3,
+        },
+      ],
+    });
+    writeJson(lane, "messages", rows);
+    writeJson(lane, "grade-h", {
+      status: "pass",
+      total: 1,
+      wanted: 1,
+      wrongFiles: [],
+      pages: 3,
+      duplicates: [],
+      deviations: [],
+      missing: [],
+    });
+    writeJson(lane, "grade-f", {
+      ok: true,
+      omitted: true,
+      correct: true,
+      recalls: 1,
+      sourceReads: 0,
+    });
+    expect(replay(dir)).toMatchObject({
+      status: 0,
+      stdout: expect.stringContaining("MATCH openai-on-1 recall"),
+    });
+    recallText.text = "43";
+    writeJson(lane, "messages", rows);
+    expect(replay(dir)).toMatchObject({
+      status: 1,
+      stdout: expect.stringContaining("DIFF openai-on-1 recall"),
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("whole-run replay compares LAT from saved samples and exits nonzero for a changed grade", () => {
+  const dir = mkdtempSync(join(tmpdir(), "om-run-regrade-"));
+  try {
+    const lane = join(dir, "lat");
+    mkdirSync(lane);
+    const samples = [
+      { attachmentBytes: 64, ms: 20 },
+      { attachmentBytes: 64, ms: 80 },
+    ];
+    const grade = gradeLatency(samples);
+    writeJson(dir, "summary", { outcomes: [{ lane: "LAT", evidence: "lat" }] });
+    writeJson(lane, "samples", { actual: [], synthetic: samples });
+    writeJson(lane, "grade-lat", { grade: gradeLatency([]), synthetic: grade });
+    expect(replay(dir)).toMatchObject({
+      status: 0,
+      stdout: expect.stringContaining("MATCH LAT synthetic"),
+    });
+    writeJson(lane, "grade-lat", {
+      grade: gradeLatency([]),
+      synthetic: { ...grade, p95MsAtP95AttachmentBytes: 20 },
+    });
+    expect(replay(dir)).toMatchObject({
+      status: 1,
+      stdout: expect.stringContaining("DIFF LAT synthetic"),
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("regrades a recorded lane with a manual row absent from the final window", async () => {
   const dir = mkdtempSync(join(tmpdir(), "om-lt-regrade-"));
