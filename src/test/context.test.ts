@@ -665,7 +665,7 @@ test("a missing user fact resolves to synthetic before the next activation pins 
   f.rows.delete(injected);
   const reply = f.assistant();
   expect((await f.send()).messages).toEqual(f.raw);
-  f.rows.set(injected, { kind: "injected", goal: false, createdAt: f.now });
+  f.rows.set(injected, { kind: "injected", type: "synthetic", goal: false, createdAt: f.now });
   const anchor = f.user("wake", "injected");
   await f.buffer("history", [ask, injected, reply], 6_050);
   const { messages } = await f.send({ model: OTHER });

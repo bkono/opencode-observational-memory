@@ -5,14 +5,17 @@ import { resolveAutoActivationTTL } from "./upstream/activation-ttl.ts";
 export type SessionID = SessionContext["sessionID"];
 export type ModelRef = SessionContext["model"];
 type SessionRow = Awaited<ReturnType<Plugin.Context["session"]["context"]>>[number];
+type InjectedType = "synthetic" | "skill" | "shell" | "location-switched" | "compaction";
+
+interface UserFact {
+  readonly createdAt: number;
+  readonly goal: boolean;
+}
 
 export type RowFact =
   | { readonly kind: "system" }
-  | {
-      readonly kind: "request" | "injected";
-      readonly createdAt: number;
-      readonly goal: boolean;
-    }
+  | ({ readonly kind: "request" } & UserFact)
+  | ({ readonly kind: "injected"; readonly type: InjectedType; readonly label?: string } & UserFact)
   | {
       readonly kind: "assistant";
       readonly createdAt: number;
@@ -21,20 +24,6 @@ export type RowFact =
       readonly failed: boolean;
     };
 
-const ROW_UNIT: Readonly<Record<SessionRow["type"], RowFact["kind"]>> = {
-  user: "request",
-  synthetic: "injected",
-  skill: "injected",
-  shell: "injected",
-  "location-switched": "injected",
-  compaction: "injected",
-  assistant: "assistant",
-  system: "system",
-  "model-switched": "system",
-  "agent-switched": "system",
-  idle: "system",
-};
-
 export interface ContextHost {
   parentOf(sessionID: SessionID): Promise<string | undefined>;
   rows(sessionID: SessionID): Promise<ReadonlyMap<string, RowFact>>;
@@ -42,21 +31,39 @@ export interface ContextHost {
 }
 
 function rowFact(row: SessionRow): RowFact {
-  const kind = ROW_UNIT[row.type];
-  if (kind === "system") return { kind };
-  if (kind === "assistant" && row.type === "assistant") {
-    return {
-      kind,
-      createdAt: row.time.created,
-      completedAt: row.time.completed,
-      provider: row.model.providerID,
-      failed: row.error !== undefined || row.finish === undefined,
-    };
+  const { type, time, metadata } = row;
+  const source = typeof metadata?.source === "string" ? metadata.source : undefined;
+  const user = { createdAt: time.created, goal: source === "goal" };
+  switch (type) {
+    case "user":
+      return { kind: "request", ...user };
+    case "synthetic":
+    case "skill":
+    case "shell":
+    case "location-switched":
+    case "compaction":
+      return {
+        kind: "injected",
+        type,
+        label:
+          (type === "synthetic" ? row.description : type === "skill" ? row.name : undefined) ||
+          source,
+        ...user,
+      };
+    case "assistant":
+      return {
+        kind: "assistant",
+        createdAt: row.time.created,
+        completedAt: row.time.completed,
+        provider: row.model.providerID,
+        failed: row.error !== undefined || row.finish === undefined,
+      };
+    case "system":
+    case "model-switched":
+    case "agent-switched":
+    case "idle":
+      return { kind: "system" };
   }
-  if (kind === "request" || kind === "injected") {
-    return { kind, createdAt: row.time.created, goal: row.metadata?.source === "goal" };
-  }
-  throw new Error("Unexpected stored row type");
 }
 
 const TTL_UNITS = new Map([
@@ -75,7 +82,10 @@ function parseTtl(value: unknown): number | undefined {
   return Number(match?.[1]) * unit;
 }
 
-export function hostFrom(ctx: Pick<Plugin.Context, "session" | "model">): ContextHost {
+export function hostFrom(ctx: {
+  session: Pick<Plugin.Context["session"], "context" | "get">;
+  model: Pick<Plugin.Context["model"], "list">;
+}): ContextHost {
   return {
     parentOf: async (sessionID) => (await ctx.session.get({ sessionID })).parentID ?? undefined,
     rows: async (sessionID) =>

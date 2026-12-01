@@ -29,6 +29,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
+    "@opencode/ai": "2.4.3",
     "@opencode/plugin": "2.4.3",
     "@types/node": "^24.10.0",
     "tsx": "^4.23.15",

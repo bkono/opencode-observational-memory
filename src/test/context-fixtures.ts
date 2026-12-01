@@ -76,7 +76,12 @@ export function fixture(options: HarnessOptions = {}) {
     user(content = "ask", kind: "request" | "injected" = "request", goal = false) {
       const id = `u${++seq}`;
       raw.push({ id, role: "user", content: [text(content)] });
-      rows.set(id, { kind, goal, createdAt: now });
+      rows.set(
+        id,
+        kind === "request"
+          ? { kind, goal, createdAt: now }
+          : { kind, type: "synthetic", goal, createdAt: now },
+      );
       return id;
     },
     assistant(content = "answer", provider = MODEL.providerID) {

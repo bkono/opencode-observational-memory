@@ -1,0 +1,55 @@
+Nov 29 2026:
+User (11:30 PM): Loaded skill text.
+User: Inspect these inputs.
+User: Attached file: notes.txt
+Plain text.
+User: Attached directory: records
+one.txt
+User: Attached file: chart.png
+User: [media image/png chart.png]
+User: [media application/pdf report.pdf]
+Assistant (11:31 PM): I'll inspect the inputs.
+Reasoning: Compare the results.
+Assistant: [media image/png file]
+Checkpoint: Provider's prior summary.
+Checkpoint: [provider checkpoint]
+Tool Call hosted (11:33 PM): {"q":"weather"}
+Tool Result hosted (11:33 PM): Clear skies.
+Tool Call json (11:33 PM): "{\"raw\":"
+Tool Call files (11:33 PM): {"input":"[inline data]"}
+Tool Call fail (11:33 PM): {"path":"/missing"}
+Tool Call invalid (11:33 PM): {"path":7}
+Tool Call denied (11:33 PM): {"path":"/denied"}
+Tool Result json (11:33 PM): {
+  "count": 42
+}
+Tool Result files (11:33 PM): Generated a plot.
+[file image/png plot.png]
+Tool Error fail (11:33 PM): [tool.execution] No file.
+Use a different path.
+[file image/png plot.png]
+Tool Error invalid (11:33 PM): [tool.input.invalid] Path must be text.
+Tool Error denied (11:33 PM): [permission.rejected] User denied the tool.
+Host synthetic: Fork notice (11:34 PM): Forked from the input.
+Host synthetic: goal: Continue toward the goal.
+Host synthetic: Goal: review records: Begin reviewing.
+Host synthetic: shell: <background-result kind="shell">all done</background-result>
+Host synthetic: Script: A code-mode job completed.
+Host synthetic: Image generation: Image job completed.
+Host synthetic: console.watch: Watch delivered.
+Host synthetic: Work moved to the background.
+Host skill: audit (11:35 PM): Skill instructions.
+User Shell (11:36 PM): The following shell command was executed by the user:
+
+Command:
+pwd
+
+Output:
+/fixture
+Host location-switched (11:37 PM): The working directory has been changed to /fixture.
+Checkpoint (11:38 PM): <conversation-checkpoint>
+Old conversation.
+</conversation-checkpoint>
+27 minutes later — 11/30/2026, 12:05 AM UTC
+Nov 30 2026:
+User (12:05 AM): Now give me the result.

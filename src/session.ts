@@ -33,10 +33,10 @@ import {
   reflectionIsLive,
   type SectionInputs,
 } from "./store.ts";
+import { renderTranscript } from "./transcript.ts";
 import {
   type IndexedTranscript,
   indexTranscript,
-  observationText,
   type RequestMessage,
   type RowFactIndex,
   refreshRowFacts,
@@ -386,7 +386,7 @@ export class Session {
     const snapshot = await this.deps.store.read(this.id);
     const request: ObserveInput = {
       mode: "buffer",
-      transcript: observationText(transcript, units),
+      transcript: renderTranscript(transcript, units, this.facts, this.deps.time.zone),
       prior: observationPrior(snapshot.section, snapshot.engine.buffered),
     };
     const chunk = observationChunk(units);
@@ -414,7 +414,7 @@ export class Session {
         chunk: observationChunk(units),
         request: {
           mode: "block" as const,
-          transcript: observationText(transcript, units),
+          transcript: renderTranscript(transcript, units, this.facts, this.deps.time.zone),
           prior,
         },
       }));

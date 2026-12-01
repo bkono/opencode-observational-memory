@@ -7,7 +7,6 @@ import { formatTemporalGap } from "./upstream/date-utils.ts";
 export type RequestMessage = SessionContext["messages"][number];
 type ToolMessage = Extract<RequestMessage, { role: "tool" }>;
 type HeadMessage = Extract<RequestMessage, { role: Unit["role"] }>;
-type Part = RequestMessage["content"][number];
 
 interface Head {
   readonly id: string;
@@ -239,48 +238,6 @@ export function indexTranscript(
     unitsById: new Map(units.map((u) => [u.id, u])),
     lastAssistant,
   };
-}
-
-function partText(part: Part): string {
-  switch (part.type) {
-    case "text":
-    case "reasoning":
-      return part.text;
-    case "tool-call":
-      return `${part.name} ${valueText(part.input)}`;
-    case "tool-result":
-      return part.result.type === "content"
-        ? part.result.value
-            .map((item) =>
-              item.type === "text" ? item.text : `[${item.mime} ${item.name ?? "file"}]`,
-            )
-            .join("\n")
-        : valueText(part.result.value);
-    case "media":
-      return `[${part.media.mediaType ?? "media"} ${part.filename ?? "file"}]`;
-    case "compaction":
-      return part.text ?? "";
-    case "effort":
-      return "";
-  }
-}
-
-export function observationText(transcript: IndexedTranscript, units: readonly Unit[]): string {
-  const selected = new Set(units.map((unit) => unit.id));
-  const lines: string[] = [];
-  for (const entry of transcript.entries) {
-    if (entry.kind === "passthrough" || !selected.has(entry.owner.id)) continue;
-    if (entry.kind === "head") {
-      const unit = transcript.unitsById.get(entry.owner.id);
-      if (unit?.marker) lines.push(`<system-reminder>${unit.marker}</system-reminder>`);
-      lines.push(
-        `${unit?.injected ? "injected" : entry.owner.role}: ${entry.owner.message.content.map(partText).join("\n")}`,
-      );
-    } else {
-      lines.push(`tool: ${entry.message.content.map(partText).join("\n")}`);
-    }
-  }
-  return lines.join("\n");
 }
 
 export function userMessage(...texts: readonly [string, ...string[]]): RequestMessage {
