@@ -1119,6 +1119,11 @@ test("B35: only the person's request and newest goal stay raw until the next pub
   await f.buffer("more", [reply, nextAsk, nextGoal], 100);
   const last = await f.send({ model: OTHER });
   expect(ids(last)).toEqual([wake, nextAsk, nextGoal, large, anchor]);
+  const published = bytes(last.messages);
+  f.tool("one more step");
+  const extended = bytes((await f.send({ model: OTHER })).messages);
+  expect(extended.slice(0, published.length)).toEqual(published);
+  expect(extended.length).toBeGreaterThan(published.length);
 });
 
 test("JSON replay of the private journal preserves the human and goal omissions", async () => {

@@ -17,12 +17,13 @@ import {
   text,
 } from "./test/context-fixtures.ts";
 import { user } from "./test/engine-fixtures.ts";
+import { statusV1Schema } from "./test/fixtures/status-v1.ts";
 
 const location = { directory: "/fixture" };
 type History = Awaited<ReturnType<Plugin.Context["session"]["context"]>>;
 
 function fakeHost(
-  version = "2.4.3",
+  version: string | null = "2.4.3",
   history: History = [],
   options: Plugin.Context["options"] = {},
 ) {
@@ -37,7 +38,7 @@ function fakeHost(
     dispose,
   }));
   const ctx = {
-    app: { name: "opencode", channel: "stable", version },
+    ...(version === null ? {} : { app: { name: "opencode", channel: "stable", version } }),
     location,
     options: { timeZone: "UTC", ...options },
     storage: memoryStorage(),
@@ -92,6 +93,38 @@ describe("plugin entry", () => {
     expect(disabled({ OPENCODE_OM_DISABLE: "1" })).toBe(true);
     expect(disabled({ OPENCODE_OM_DISABLE: "true" })).toBe(true);
     expect(disabled({ OPENCODE_OM_DISABLE: "0" })).toBe(false);
+  });
+
+  it("B63: the disable flag keeps status available without registering hooks or tools", async () => {
+    vi.stubEnv("OPENCODE_OM_DISABLE", "1");
+    const paused = fakeHost();
+    const cleanupPaused = await paused.setup();
+    try {
+      expect(paused.hook).not.toHaveBeenCalled();
+      expect(paused.ctx.tool.transform).not.toHaveBeenCalled();
+      const handlers = paused.register.mock.calls[0]?.[1];
+      if (!handlers) throw new Error("No status RPC registered");
+      await expect(status(handlers.status)).resolves.toMatchObject({
+        paused: { kind: "disabled" },
+      });
+    } finally {
+      await cleanupPaused?.();
+    }
+
+    vi.stubEnv("OPENCODE_OM_DISABLE", undefined);
+    const enabled = fakeHost();
+    const cleanupEnabled = await enabled.setup();
+    try {
+      expect(enabled.hook.mock.calls.map(([name]) => name)).toEqual([
+        "context",
+        "compaction",
+        "generate",
+        "fork",
+      ]);
+      expect(enabled.ctx.tool.transform).toHaveBeenCalledOnce();
+    } finally {
+      await cleanupEnabled?.();
+    }
   });
 
   it("B54: OM omits a unit from the request without removing it from host context", async () => {
@@ -181,7 +214,7 @@ describe("plugin entry", () => {
     }
   });
 
-  it.each(["2.4.2", "2.4.3-rc.1", "unknown"])(
+  it.each(["2.4.2", "2.4.3-rc.1", "2.4.4-..", "2.4.4-01", "unknown", null])(
     "B67: OpenCode %s registers only the paused status RPC",
     async (version) => {
       vi.stubEnv("OPENCODE_OM_DISABLE", undefined);
@@ -198,9 +231,12 @@ describe("plugin entry", () => {
         expect(host.hook).not.toHaveBeenCalled();
         expect(host.ctx.tool.transform).not.toHaveBeenCalled();
         if (!handlers) throw new Error("No status RPC registered");
-        await expect(status(handlers.status)).resolves.toMatchObject({
-          paused: { kind: "unsupported-host", reason: expect.stringContaining("2.4.3") },
+        const decoded = statusV1Schema.parse(await status(handlers.status));
+        expect(decoded.paused).toEqual({
+          kind: "disabled",
+          reason: expect.stringContaining("2.4.3"),
         });
+        expect(decoded.paused?.reason).toContain(version ?? "unknown");
         host.ctx.session.get.mockResolvedValue({ location: { directory: "/moved" } });
         await expect(status(handlers.status)).rejects.toMatchObject({
           type: "wrong_location",

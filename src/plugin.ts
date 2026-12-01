@@ -263,21 +263,21 @@ export function createContext(options: ContextOptions) {
       const { readOnly, ...facts } = await sessionFor(sessionID).statusFacts();
       const { chain = [], available = [], reason } = options.models?.() ?? {};
       const models = { chain, available, ...(reason && { reason }) };
-      const paused: OmStatus["paused"] = options.unsupportedHost
-        ? { kind: "unsupported-host", reason: options.unsupportedHost }
-        : options.disabled
-          ? { kind: "disabled", reason: "OPENCODE_OM_DISABLE is set." }
-          : reason && available.length === 0
-            ? { kind: "no-model", reason }
-            : readOnly
-              ? {
-                  kind: "read-only",
-                  reason:
-                    readOnly === "version"
-                      ? "A newer OM version wrote this memory."
-                      : "Another OM writer changed this memory.",
-                }
-              : undefined;
+      const disabledReason =
+        options.unsupportedHost ?? (options.disabled ? "OPENCODE_OM_DISABLE is set." : undefined);
+      const paused: OmStatus["paused"] = disabledReason
+        ? { kind: "disabled", reason: disabledReason }
+        : reason && available.length === 0
+          ? { kind: "no-model", reason }
+          : readOnly
+            ? {
+                kind: "read-only",
+                reason:
+                  readOnly === "version"
+                    ? "A newer OM version wrote this memory."
+                    : "Another OM writer changed this memory.",
+              }
+            : undefined;
       const failure = latestFailure(sessionID);
       const fallback = failure?.reason && COMPACTION_REASONS[failure.reason];
       const lastFallback = failovers.get(sessionID);
