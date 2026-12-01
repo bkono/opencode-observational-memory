@@ -1,6 +1,6 @@
 # Observational Memory for OpenCode v2: rebuild plan
 
-**Status:** Phases 0 to 6 and P7-6 are merged. The Phase 7 campaign is complete. The §1 release predicate did not pass.
+**Status:** Phases 0 to 7 are done. Installation is next. Recall missed (f) on both providers and remains a documented v1 risk under P7-7.
 **Repo:** `bkono/opencode-observational-memory` (to be reset, D1).
 **Behavioral reference:** `bkono/sbd-pi-extensions` `packages/pi-om-extension` (Pi OM v2), itself a port of `@mastra/memory@1.41.0`.
 **Target host:** OpenCode v2.4.3 (installed binary; source at tag `v2.4.3`, commit `4e517ca498`).
@@ -61,9 +61,9 @@ The v2.4.3 run `phase6/run-3kN6bH/summary.json` passed all 21 live lanes at a ca
 | L16 | `L16/rpc.json` records null pending tokens before the first hook. Buffering, Terra fallback, and active memory appear in that order. The last of 10 events equals the final status with 235 active tokens. A child gets `null`, and a different directory gets `wrong_location`. |
 | L17 | `L17/` holds drive captures of the footer before and after live updates, the report, and active observations. The footer starts at `OM –/30.0k`, changes to 36 pending tokens with 13 memory tokens, and truncates the fallback warning at 60 columns. |
 
-Phase 7 finished all waves on `8109c2d` (§8). Both long-task lanes published a reflection and passed compaction. The run did not demonstrate a product defect.
+Phases 0 to 7 are done. Next: install OM as a separate plugin entry (D11).
 
-The OpenAI revert grade sampled a 128-token observation written 4.11 s after the rewind. All 95 retained records and the projected block matched. Keep the recorded failure. For the next eval, take the record snapshot at the projection boundary and capture Claude's native ID change at the request boundary. Repeat Claude's invalid off control under the same grading rules. Investigate why both providers reread sources when `om_recall` was available.
+Phase 7 finished all waves on `8109c2d` (§8). Both long-task lanes published a reflection and passed compaction. The offline revert regrade passed on both providers. Recall missed on both and remains a v1 risk (P7-7). Defer the row-fact redesign until real usage shows sessions with large attachments (P7-8).
 
 Earlier S1 mechanics coverage is recorded in §7.1. Phase 7 rule and latency measurements are in §8, with their limits in §11.
 
@@ -424,14 +424,14 @@ Captured requests: 673 OpenAI primary hooks, 367 Claude primary hooks, 4 compact
 
 | Item | OpenAI | Claude Agent |
 |---|---|---|
-| (a) Prefix and sync | Pass. 41 stable pairs, 0 violations, 94.71% minimum cached input. | Unattributable. 3 native IDs, budget 4, 39 steady transitions, 0 violations, 1 unattributable. |
+| (a) Prefix and sync | Pass. 41 stable pairs, 0 violations, 94.71% minimum cached input. | Pass, bounded. 3 native IDs, budget 4, 39 steady transitions, 0 violations, 1 unattributable. |
 | (b) Non-blocking hook | Pass. 52 hooks, p50/p95/max 3.52/8.85/12.03 ms, 0 blocking. | Pass. 52 hooks, p50/p95/max 2.88/7.20/10.68 ms, 0 blocking. |
 | (c) Compaction | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. |
 | (d) Child requests | Pass. 2 requests, 0 violations. | Pass. 2 requests, 0 violations. |
-| (e) Fork and revert | Grader fail. 95/95 retained records, 1 later observation, 0 block mismatches. | Pass. 95/95 retained records, 0 additions, 0 block mismatches. |
-| (f) Recall | Fail. LT 0 recalls, 1 source read. H 0/6, minimum 5/6. | Fail. LT 1 recall, 0 source reads. H 1/4, minimum 3/4. |
+| (e) Fork and revert | Pass after correction. 95/95 records at the rewind, 1 later observation, 0 deleted units covered, 0 block mismatches. Original (strict full-set equality): fail. | Pass after correction. 95/95 records at the rewind, 0 later records, 0 block mismatches. Original (strict full-set equality): pass. |
+| (f) Recall | Fail (P7-7). LT 0 recalls, 1 source read. H 0/6, minimum 5/6. | Fail (P7-7). LT 1 recall, 0 source reads. H 1/4, minimum 3/4. |
 | (g) Providers and failover | Pass. 15 LT OM calls, 0 disallowed. | Pass. 15 LT OM calls, 0 disallowed. |
-| (h) Counting campaign | Pass. 9/9 graded, all 100/100, 0 duplicates. | Bounded. 5/6 graded, all 100/100, 0 duplicates, 26 batched reads in 1 off run. |
+| (h) Counting campaign | Pass. 9/9 graded, all 100/100, 0 duplicates. | Pass, bounded. 5/6 passed the strict read grade, all 100/100, 0 duplicates, 26 batched reads in the second off control. |
 
 | H runs | Runs | Score per run | Duplicates per run | Activations per run |
 |---|---:|---:|---:|---:|
@@ -450,13 +450,15 @@ Captured requests: 673 OpenAI primary hooks, 367 Claude primary hooks, 4 compact
 | Real | 1,000 | 0 | 0.734 ms | 0.406 ms | Undefined |
 | Synthetic, 32 × 2 MiB | 5 | 67,108,864 | 141.046 ms | 125.263 ms | Undefined |
 
-Synthetic range 110.277–141.046 ms. Synthetic grader rank-bucket p95 111.133 ms. Two-stratum fit slope 1.861 × 10⁻⁶ ms/byte, intercept 0.406 ms, R² 0.9717. Decision threshold 50 ms.
+Synthetic range 110.277–141.046 ms. Synthetic grader rank-bucket p95 111.133 ms. Two-stratum fit slope 1.861 × 10⁻⁶ ms/byte, intercept 0.406 ms, R² 0.9717. Decision threshold 50 ms. Remedy deferred under P7-8.
 
 | RULE P9 metric | OpenAI on/off (24 each) | One-sided Fisher p | Claude on/off (6 each) |
 |---|---:|---:|---:|
 | Footer | 2/0 | 0.24468 | 0/0 |
 | Source reread | 0/0 | 1.00000 | 6/6 |
 | Incorrect answer | 0/0 | 1.00000 | 0/0 |
+
+RULE did not reproduce S1. OpenAI footers were 2/24 on versus 0/24 off (p = 0.245).
 
 RULE P7: 3/3 OpenAI and 1/1 Claude per arm preserved legacy files and logged the skip. RULE P10: 3/3 OpenAI and 1/1 Claude per arm correct; rereads OpenAI on/off 0/2, Claude 1/1.
 
@@ -517,17 +519,19 @@ RULE P7: 3/3 OpenAI and 1/1 Claude per arm preserved legacy files and logged the
 | P7-4 | If rule over-application reproduces S1, record it as a v1 risk, not a release gate. | Add an observer-side mitigation. All three Pi prompt remedies traded accuracy against re-reads. | A later A/B. |
 | P7-5 | Set `compaction: {auto: true, background: false}` in the eval config. | Disable auto compaction, which would leave the automatic case of (c) untested. | None. |
 | P7-6 | Keep buffered reflection across compaction windows and request-only omissions. Retire observation work when the transcript shrinks. A confirmed deletion of a previously visible host row also drops held and in-flight reflection, even if the durable anchor survives and no rewind record is needed. This matches Pi's `/tree` behavior (B28, B51). Reflection still requires a live memory basis. | Drop both slots on every shrink or compaction prepare. The first Phase 7 long-task lanes repeated reflector calls despite a live basis. Use only the durable anchor to detect rewinds, which misses deletions of newer rows. | Revert the invalidation split. No persisted data changes. |
+| P7-7 | Record recall misses as a v1 risk. OpenAI passed 0/6 and Claude 1/4 follow-ups. Models reread when the source was available. Claude LT proved recall works with 1 recall and 0 rereads. The recall instruction matches Pi except for the host ID term (`src/projection.ts:19`, Pi `context.ts:20`). | Push recall in the prompt. That would diverge from Pi and Mastra and could encourage over-trust. | A later prompt A/B. |
+| P7-8 | Defer event-sourced row facts. The synthetic 64 MiB arm measured 141.05 ms p95. The two-stratum slope was 1.86 × 10⁻⁶ ms/byte, about 2 ms/MiB. All 1,000 real samples had zero attachment bytes. | Build it now. The Phase 2 arena rejected events as the primary source. | Build it when real usage shows sessions with large attachments. |
 
 ## 11. Risks
 
 - **OM can change primary-model rule use.** The D9 A/B observed summary footers on up to 24 of 30 non-summary answers. Phase 7 saw 2/24 on versus 0/24 off (one-sided Fisher p = 0.24468). This run did not establish over-application against OM-off. The earlier risk remains non-gating under P7-4.
-- **Models can bypass `om_recall`.** Nine of ten OM-on follow-ups reread the source despite having the tool and a projected OM block. All ten answered correctly. The zero-reread recall predicate failed on both providers.
+- **Models can bypass `om_recall` (P7-7).** Nine of ten OM-on follow-ups reread the source despite having the tool and a projected OM block. All ten answered correctly. Recall passed 0/6 on OpenAI and 1/4 on Claude. Claude LT made one recall with no reread. Keep the existing prompt until a separate A/B tests any change.
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
 - **Reflection can broaden recall ranges.** When the reflector returns no group headings, reconciliation keeps one range spanning the folded groups. L2 preserved all 45 groups' endpoints in that span, not the 45 separate intervals. The Phase 4 recall lanes use an activated chunk, not a reflection.
 - The phase 3 live run did not force a timeout or interrupt a provider request. Signal propagation and OM's timeout policy are covered by fake-clock tests. Provider-side cancellation is not measured.
 - `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Phase 7 saw 3 native IDs against a budget of 4, but could not attribute one change to a request boundary.
 - Per-step history load grows with raw size (F5). Measured in S6.
-- **Row-fact reads add hook latency in sessions with large attachments.** For a new ID, OM calls `ctx.session.context`. OpenCode v2.4.3 selects and decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). The Phase 7 synthetic 64 MiB arm measured 141.046 ms p95 in five samples, above the 50 ms threshold. The real sample had no attachment bytes, so the run does not estimate how common that cost is. Build row facts from session events with a cold-start context read. Keep retryable misses and frozen markers.
+- **Row-fact reads add hook latency in sessions with large attachments (P7-8).** For a new ID, OM calls `ctx.session.context`. OpenCode v2.4.3 decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). The five synthetic samples measured 141.05 ms p95 at 64 MiB. The two-stratum slope was 1.86 × 10⁻⁶ ms/byte, about 2 ms/MiB. The 1,000 real samples across 200 sessions had no attachment bytes. Defer event-sourced row facts until real usage shows sessions with large attachments.
 - Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS can use the OM RPC, but this phase does not ship an iOS renderer. Client behavior is unverified.
