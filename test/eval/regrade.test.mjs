@@ -187,7 +187,7 @@ test("whole-run replay compares LAT from saved samples and exits nonzero for a c
   }
 });
 
-test("regrades a recorded lane with a manual row absent from the final window", async () => {
+async function withRecordedLT(check) {
   const dir = mkdtempSync(join(tmpdir(), "om-lt-regrade-"));
   try {
     const sessionID = "owner";
@@ -330,11 +330,46 @@ test("regrades a recorded lane with a manual row absent from the final window", 
       g: { ok: true, calls: 2, disallowed: [] },
     };
     for (const [key, grade] of Object.entries(live)) writeJson(dir, `grade-${key}`, grade);
+    const fixture = join(dir, "fixture");
+    mkdirSync(fixture);
+    writeJson(fixture, "truth", { truth: {} });
+    writeJson(dir, "rows-count", []);
+    writeJson(dir, "grade-h", {
+      status: "ungraded",
+      wanted: 0,
+      pages: 0,
+      duplicates: [],
+      deviations: [],
+      missing: [],
+    });
+    writeJson(dir, "summary", { outcomes: [{ lane: "LT-claude", evidence: "." }] });
+    await check(dir, live);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("regrades a recorded lane with a manual row absent from the final window", () =>
+  withRecordedLT(async (dir, live) => {
     const { regrade } = await import("./regrade.mjs");
     expect(regrade(dir)).toEqual(live);
     rmSync(join(dir, "rows-manual.json"));
     expect(() => regrade(dir)).toThrow("rows-manual.json");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  }));
+
+test.each([
+  ["h", "counting"],
+  ["a", "a"],
+])("whole-run replay rejects missing required LT grade %s", (key, item) =>
+  withRecordedLT((dir) => {
+    expect(replay(dir)).toMatchObject({
+      status: 0,
+      stdout: expect.stringContaining("SUMMARY 8 match, 0 diff, 0 unavailable"),
+    });
+    rmSync(join(dir, `grade-${key}.json`));
+    const result = replay(dir);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(`UNAVAILABLE LT-claude ${item} `);
+    expect(result.stdout).toContain("SUMMARY 7 match, 0 diff, 1 unavailable");
+  }),
+);

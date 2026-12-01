@@ -36,7 +36,7 @@ function archivedProject(dir, calls) {
   return path ? dirname(dirname(path)) : join(dir, "project");
 }
 
-function replayH(root, dir, lane, compare) {
+function replayH(root, dir, lane, compare, checkGrade) {
   const rows = read(dir, "messages");
   const [count, recall] = rows.filter(({ type }) => type === "user");
   const counted = turnRows(rows, count.id);
@@ -48,7 +48,7 @@ function replayH(root, dir, lane, compare) {
     calls,
     project,
   });
-  compare(`${lane.lane} counting`, read(dir, "grade-h"), countedGrade);
+  checkGrade(`${lane.lane} counting`, dir, "grade-h", () => countedGrade);
   const pre = readTrace(dir, "context-pre");
   const post = readTrace(dir, "context-post");
   const requests = readTrace(dir, "model-requests");
@@ -117,7 +117,7 @@ function replayH(root, dir, lane, compare) {
     project,
     source,
   });
-  compare(`${lane.lane} recall`, read(dir, "grade-f"), grade);
+  checkGrade(`${lane.lane} recall`, dir, "grade-f", () => grade);
   return { provider: lane.provider, om: lane.om, ok: grade.ok };
 }
 
@@ -253,15 +253,12 @@ function latencyFacts(samples, grade) {
   };
 }
 
-function replayLegacyLT(dir, lane, compare, unavailable) {
+function replayLegacyLT(dir, lane, checkGrade, unavailable) {
   const requests = readTrace(dir, "model-requests");
   const { sessionID } = requests.find(({ kind }) => kind === "primary");
   const owned = (row) => row.sessionID === sessionID;
   const trace = readTrace(dir, "trace").filter(owned);
-  const b = read(dir, "grade-b");
-  compare(
-    `${lane.lane} b`,
-    b,
+  checkGrade(`${lane.lane} b`, dir, "grade-b", (b) =>
     gradeHooks(
       trace.filter(({ event }) => event === "hook"),
       b.load,
@@ -272,20 +269,22 @@ function replayLegacyLT(dir, lane, compare, unavailable) {
   const deltas = readTrace(dir, "compaction-deltas");
   const transcripts =
     lane.provider === "claude-agent" ? read(dir, "claude-records").transcripts : [];
-  compare(
+  checkGrade(
     `${lane.lane} c (legacy final rows only; rows-manual.json missing)`,
-    read(dir, "grade-c"),
-    gradeCompaction({
-      modelRequests: requests.filter(owned),
-      checkpoints: gradeCheckpointRows(rows, sessionID, switchAt),
-      trace,
-      wire: readTrace(dir, "wire").filter(owned),
-      deltas: deltas.filter(owned),
-      deltaCaptureOk: !deltas.some(({ type }) => type === "capture-error"),
-      claudeBranches: transcripts.filter(({ compaction }) => compaction),
-    }),
+    dir,
+    "grade-c",
+    () =>
+      gradeCompaction({
+        modelRequests: requests.filter(owned),
+        checkpoints: gradeCheckpointRows(rows, sessionID, switchAt),
+        trace,
+        wire: readTrace(dir, "wire").filter(owned),
+        deltas: deltas.filter(owned),
+        deltaCaptureOk: !deltas.some(({ type }) => type === "capture-error"),
+        claudeBranches: transcripts.filter(({ compaction }) => compaction),
+      }),
   );
-  compare(`${lane.lane} g`, read(dir, "grade-g"), gradeProviders(trace));
+  checkGrade(`${lane.lane} g`, dir, "grade-g", () => gradeProviders(trace));
   for (const [key, files] of Object.entries({
     a: "lt-input.json and rows-manual.json",
     d: "child-context.json",
@@ -311,6 +310,23 @@ export function replayRun(root, regradeLT) {
     );
   };
   const unavailable = (label, reason) => results.push({ label, status: "UNAVAILABLE", reason });
+  const readGrade = (dir, file, ...labels) => {
+    try {
+      return read(dir, file);
+    } catch (error) {
+      const reason = error.code === "ENOENT" ? `missing ${file}.json` : error.message;
+      for (const label of labels) unavailable(label, reason);
+    }
+  };
+  const checkGrade = (label, dir, file, recompute) => {
+    const saved = readGrade(dir, file, label);
+    if (saved === undefined) return;
+    try {
+      compare(label, saved, recompute(saved));
+    } catch (error) {
+      unavailable(label, error.message);
+    }
+  };
   const recall = [];
   const rule = new Map();
   for (const lane of summary.outcomes) {
@@ -318,26 +334,22 @@ export function replayRun(root, regradeLT) {
     try {
       if (lane.lane.startsWith("LT-")) {
         if (!existsSync(join(dir, "lt-input.json"))) {
-          replayLegacyLT(dir, lane, compare, unavailable);
+          replayLegacyLT(dir, lane, checkGrade, unavailable);
           continue;
         }
         const grades = regradeLT(dir);
         for (const key of items)
-          compare(`${lane.lane} ${key}`, read(dir, `grade-${key}`), grades[key]);
-        if (existsSync(join(dir, "grade-h.json"))) {
+          checkGrade(`${lane.lane} ${key}`, dir, `grade-${key}`, () => grades[key]);
+        checkGrade(`${lane.lane} counting`, dir, "grade-h", () => {
           const rows = read(dir, "rows-count");
           const calls = toolCalls(rows);
-          compare(
-            `${lane.lane} counting`,
-            read(dir, "grade-h"),
-            gradeH({
-              text: finalText(rows),
-              truth: read(root, "fixture/truth").truth,
-              calls,
-              project: archivedProject(dir, calls),
-            }),
-          );
-        }
+          return gradeH({
+            text: finalText(rows),
+            truth: read(root, "fixture/truth").truth,
+            calls,
+            project: archivedProject(dir, calls),
+          });
+        });
         const ratios = grades.a.cacheRatios?.map(({ ratio }) => ratio).filter(Number.isFinite);
         show(`${lane.lane} measurements`, {
           ...ltMeasurements(dir),
@@ -345,7 +357,14 @@ export function replayRun(root, regradeLT) {
         });
       } else if (lane.lane === "LAT") {
         const samples = read(dir, "samples");
-        const saved = read(dir, "grade-lat");
+        const saved = readGrade(
+          dir,
+          "grade-lat",
+          "LAT real",
+          ...(samples.synthetic.length ? ["LAT synthetic"] : []),
+          ...(lane.decisionArm ? ["LAT decision"] : []),
+        );
+        if (saved === undefined) continue;
         const real = gradeLatency(samples.actual);
         const synthetic = gradeLatency(samples.synthetic);
         compare("LAT real", saved.grade, real);
@@ -370,17 +389,15 @@ export function replayRun(root, regradeLT) {
           ),
         );
       } else if (lane.lane === "G") {
-        const trace = readTrace(dir, "trace");
-        const failover = trace.find(({ event }) => event === "failover");
-        const actual = gradeFailover({
-          requests: readTrace(dir, "stub"),
-          trace: trace.filter(({ sessionID }) => sessionID === failover?.sessionID),
-          status: read(dir, "rpc"),
-        });
-        compare("G failover", read(dir, "grade-g"), {
-          ...actual,
-          servedBy: failover?.servedBy,
-          attempts: failover?.attempts,
+        checkGrade("G failover", dir, "grade-g", () => {
+          const trace = readTrace(dir, "trace");
+          const failover = trace.find(({ event }) => event === "failover");
+          const actual = gradeFailover({
+            requests: readTrace(dir, "stub"),
+            trace: trace.filter(({ sessionID }) => sessionID === failover?.sessionID),
+            status: read(dir, "rpc"),
+          });
+          return { ...actual, servedBy: failover?.servedBy, attempts: failover?.attempts };
         });
       } else if (lane.trials) {
         rule.set(lane.provider, [
@@ -388,7 +405,7 @@ export function replayRun(root, regradeLT) {
           ...replayRule(dir, lane, compare, unavailable),
         ]);
       } else if (/^(openai|claude)-(on|off)-\d+$/.test(lane.lane)) {
-        const grade = replayH(root, dir, lane, compare);
+        const grade = replayH(root, dir, lane, compare, checkGrade);
         if (grade) recall.push(grade);
       } else unavailable(lane.lane, "no grading evidence");
     } catch (error) {
