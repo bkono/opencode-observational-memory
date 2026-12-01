@@ -422,12 +422,13 @@ export function createStore(
     if (!cached) return loadLog(sessionId);
     const log = await cached;
     if (log.state.readOnly) return log;
+    const prefix = prefixFor(sessionId);
     const { entries } = await storage.scan({
-      prefix: prefixFor(sessionId),
-      after: log.lastKey,
-      limit: 1,
+      prefix,
+      after: log.lastKey?.slice(0, prefix.length + 10),
+      limit: 2,
     });
-    if (!entries.length) return log;
+    if (!entries.some(({ key }) => key !== log.lastKey)) return log;
     onReload?.();
     return loadLog(sessionId);
   }

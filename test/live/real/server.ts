@@ -78,7 +78,7 @@ export default {
       ...ctx.storage,
       async scan(options) {
         const hook = hookScans.getStore();
-        if (!hook?.active || options.limit !== 1) return ctx.storage.scan(options);
+        if (!hook?.active || options.limit !== 2) return ctx.storage.scan(options);
         const started = performance.now();
         const page = await ctx.storage.scan(options);
         if (hook.active) {

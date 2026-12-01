@@ -63,7 +63,7 @@ test("B57: replay folds 2,500 records across storage pages in key order", async 
   );
   expect(snapshot.lastAnchor).toBe("u2499");
   await store.commit(buffer("next"));
-  expect(scans.slice(3)).toEqual([{ prefix: PREFIX, after: key(2499), limit: 1 }]);
+  expect(scans.slice(3)).toEqual([{ prefix: PREFIX, after: `${PREFIX}0000002499`, limit: 2 }]);
   expect((await storage.scan({ prefix: PREFIX, after: key(2499) })).entries[0]?.key).toMatch(
     /\/0000002500\.[0-9a-f]{8}$/,
   );
@@ -135,6 +135,32 @@ test("B57: two writers at one sequence fail open read-only", async () => {
   await expect(store.commit(buffer("next"))).rejects.toThrow();
   expect((await storage.scan({ prefix: PREFIX })).entries).toHaveLength(2);
 });
+
+test.each([
+  [WRITER, "89abcdef"],
+  ["89abcdef", WRITER],
+])(
+  "A6: both writers at the same sequence fail open, whichever nonce sorts first (%s then %s)",
+  async (firstNonce, secondNonce) => {
+    const storage = memoryStorage();
+    const first = createStore(storage, firstNonce);
+    const second = createStore(storage, secondNonce);
+    await Promise.all([first.read(SID), second.read(SID)]);
+    const writes = await Promise.all([first.commit(buffer("u1")), second.commit(buffer("u2"))]);
+    expect(writes.map(({ nextSeq }) => nextSeq)).toEqual([1, 1]);
+
+    const snapshots = await Promise.all([
+      first.refresh(SID),
+      second.refresh(SID),
+      createStore(storage).read(SID),
+    ]);
+    expect(snapshots.map(({ readOnly }) => readOnly)).toEqual([
+      "writer-conflict",
+      "writer-conflict",
+      "writer-conflict",
+    ]);
+  },
+);
 
 test("B57: moving A to B and back advances the still-live writer without a conflict", async () => {
   const storage = memoryStorage();
