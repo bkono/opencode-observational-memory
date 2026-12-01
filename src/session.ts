@@ -476,6 +476,7 @@ export class Session {
     return this.turns.run(() =>
       this.lock.run(async () => {
         if (this.disposed) return;
+        this.invalidateWork();
         const snapshot = await this.readLatest();
         if (!snapshot.lastAnchor || snapshot.readOnly || this.disposed) return;
         const rows = historyRows(await this.deps.host.rows(this.id));

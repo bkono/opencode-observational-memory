@@ -34,6 +34,14 @@ function rewinds(f: ReturnType<typeof fixture>) {
   return f.store.records(SID).filter(({ kind }) => kind === "rewind");
 }
 
+function installCheckpoint(f: ReturnType<typeof fixture>) {
+  f.advance(10);
+  const checkpoint = f.user("Host checkpoint", "injected");
+  f.rows.set(checkpoint, { kind: "injected", type: "compaction", goal: false, createdAt: f.now });
+  f.raw.splice(0, f.raw.length - 1);
+  for (const id of f.rows.keys()) if (id !== checkpoint) f.rows.delete(id);
+}
+
 async function twoBlocks(options?: Parameters<typeof fixture>[0]) {
   const f = fixture(options);
   const ask = f.user();
@@ -110,15 +118,56 @@ test("B51: manual compaction reconciles a committed revert before it hides the d
   await f.compaction(compaction);
   expect(compaction.result).toEqual({ summary: "Host checkpoint" });
 
-  f.advance(10);
-  const checkpoint = f.user("Host checkpoint", "injected");
-  f.rows.set(checkpoint, { kind: "injected", type: "compaction", goal: false, createdAt: f.now });
-  f.raw.splice(0, f.raw.length - 1);
-  for (const id of f.rows.keys()) if (id !== checkpoint) f.rows.delete(id);
+  installCheckpoint(f);
   f.user("First prompt after compacting");
   expect(memory((await f.send()).messages)).toBe(first);
   expect(rewinds(f)).toMatchObject([{ to: boundary, source: "history" }]);
 });
+
+test.each([false, true])(
+  "B51: revert then manual compaction retires pending observation without a durable rewind (surviving anchor=%s)",
+  async (survivingAnchor) => {
+    const work = Promise.withResolvers<ObservationText>();
+    const started = Promise.withResolvers<AbortSignal>();
+    const f = fixture({
+      observer: {
+        available: () => true,
+        run({ signal }) {
+          started.resolve(signal);
+          return work.promise;
+        },
+      },
+    });
+    const kept = f.user("Retained request");
+    if (survivingAnchor) await publish(f, "retained", [kept]);
+    const { hint } = await f.store.read(SID);
+
+    f.advance(10);
+    const boundary = f.user("Deleted request");
+    const tip = f.tool(42_000);
+    await f.send();
+    const signal = await started.promise;
+    cut(f, boundary);
+    await f.compaction(requestEvent(f.raw));
+    expect.soft(signal.aborted).toBe(true);
+
+    work.resolve({
+      observations: "Observation from the deleted request",
+      observationTokens: 100,
+      task: "Deleted task",
+    });
+    await flushWork();
+    installCheckpoint(f);
+    f.user("First prompt after compacting");
+    await f.send();
+    const records = f.store.records(SID);
+    expect
+      .soft(records)
+      .not.toContainEqual(expect.objectContaining({ kind: "chunk", anchor: tip }));
+    expect.soft((await f.store.read(SID)).hint.task).toBe(hint.task);
+    await f.dispose();
+  },
+);
 
 test("B51: an assistant row hidden by the request model is not a deletion", async () => {
   const { f } = await twoBlocks();
