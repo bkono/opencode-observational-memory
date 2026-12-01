@@ -6,7 +6,7 @@ function extendsPrefix(previous: readonly string[], next: readonly string[]): bo
   return next.length >= previous.length && previous.every((item, i) => next[i] === item);
 }
 
-test("append-only requests move exactly on publication or a day rollover with memory", async () => {
+test("B34: append-only requests move exactly on publication or a day rollover with memory", async () => {
   const witnessed = new Set<string>();
   for (let seed = 1; seed <= 12; seed++) {
     const random = rng(seed);
@@ -114,7 +114,7 @@ test("append-only requests move exactly on publication or a day rollover with me
   );
 }, 20_000);
 
-test("midnight without active memory does not move the request", async () => {
+test("B34: midnight without active memory does not move the request", async () => {
   const f = fixture();
   f.user();
   const before = await f.send();
