@@ -556,36 +556,50 @@ async function run(lane) {
 }
 
 const outcomes = new Array(lanes.length);
-const pending = lanes.entries();
 let failedPhase5 = false;
-await Promise.all(
-  Array.from({ length: Math.min(MAX_CONCURRENT_LANES, lanes.length) }, async () => {
-    for (const [i, lane] of pending) {
-      if (failedPhase5) {
-        outcomes[i] = {
-          ok: false,
-          lane,
-          error: "Not started after a required Phase 5 lane failed",
-        };
-        continue;
+async function runBatch(batch) {
+  const pending = batch.values();
+  await Promise.all(
+    Array.from({ length: Math.min(MAX_CONCURRENT_LANES, batch.length) }, async () => {
+      for (const [i, lane] of pending) {
+        if (failedPhase5) {
+          outcomes[i] = {
+            ok: false,
+            lane,
+            error: "Not started after a required Phase 5 lane failed",
+          };
+          continue;
+        }
+        try {
+          outcomes[i] = { ok: true, ...(lane === "L14" && { probe: true }), ...(await run(lane)) };
+        } catch (error) {
+          outcomes[i] = {
+            ok: false,
+            lane,
+            ...(lane === "L14" && { probe: true }),
+            error: String(error),
+          };
+          if (PHASE5.includes(lane) && lane !== "L14") failedPhase5 = true;
+        }
       }
-      try {
-        outcomes[i] = { ok: true, ...(lane === "L14" && { probe: true }), ...(await run(lane)) };
-      } catch (error) {
-        outcomes[i] = {
-          ok: false,
-          lane,
-          ...(lane === "L14" && { probe: true }),
-          error: String(error),
-        };
-        if (PHASE5.includes(lane) && lane !== "L14") failedPhase5 = true;
-      }
-    }
-  }),
-);
+    }),
+  );
+}
+const indexedLanes = [...lanes.entries()];
+const goalLane = lanes.indexOf("L15");
+if (goalLane === -1) {
+  await runBatch(indexedLanes);
+} else {
+  // Another host on the shared database can pause L15's active goal as stale.
+  await runBatch(indexedLanes.slice(0, goalLane));
+  await runBatch(indexedLanes.slice(goalLane, goalLane + 1));
+  await runBatch(indexedLanes.slice(goalLane + 1));
+}
 const hostAtEnd = hostLoad();
 for (const outcome of outcomes) {
-  writeJson(path.join(out, outcome.lane, "summary.json"), { version, ...outcome });
+  const dir = path.join(out, outcome.lane);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeJson(path.join(dir, "summary.json"), { version, ...outcome });
 }
 const summary = {
   version,

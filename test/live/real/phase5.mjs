@@ -363,7 +363,6 @@ export async function phase5(
       name: "goal",
       text: "P5_GOAL. Output exactly OK to complete this objective. Do not use tools.",
     });
-    await archive(sessionID);
     await wait();
     const goal = await until(
       ({ sessionID: id, event, purpose }) =>
@@ -371,6 +370,7 @@ export async function phase5(
       "goal judge generate",
       30_000,
     );
+    await archive(sessionID);
     const warm = await until(
       ({ sessionID: id, event, purpose }) =>
         id === sessionID && event === "generate-hook" && purpose === "warm",
