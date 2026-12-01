@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { createWriteStream, mkdirSync, writeFileSync } from "node:fs";
+import { createWriteStream, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { OM_RPC } from "../../../src/rpc.ts";
 
 export const PHASE6 = ["L16", "L17"];
 const OBSERVATION = "The phase six fixture records the active observation.";
+const REFRESHED = "A newer observation arrived.";
 
-export const phase6Seed = (lane) => (lane === "L17" ? [{ groups: [`- ${OBSERVATION}`] }] : []);
+export const phase6Seed = (lane) =>
+  lane === "L17"
+    ? [{ groups: [`- ${OBSERVATION}`] }, { user: "OM_REFRESH", groups: [`- ${REFRESHED}`] }]
+    : [];
 
 function save(dir, name, data) {
   writeFileSync(path.join(dir, `${name}.json`), `${JSON.stringify(data, null, 2)}\n`, {
@@ -17,13 +21,18 @@ function save(dir, name, data) {
   });
 }
 
-async function until(read, label, ms = 30_000) {
+async function within(read, ms) {
   const deadline = Date.now() + ms;
   do {
     const value = await read();
     if (value) return value;
     await delay(80);
   } while (Date.now() < deadline);
+}
+
+async function until(read, label, ms = 30_000) {
+  const value = await within(read, ms);
+  if (value) return value;
   throw new Error(`${label} did not appear`);
 }
 
@@ -39,9 +48,9 @@ async function pluginActive({ api }, directory) {
   }, "OM fixture registration");
 }
 
-async function status({ host, project, sessionID }, id = sessionID, directory = project) {
+async function rpc({ host, project, sessionID }, method, id = sessionID, directory = project) {
   const response = await host.request(
-    `/api/rpc/${OM_RPC.id}/status?${new URLSearchParams({ "location[directory]": directory })}`,
+    `/api/rpc/${OM_RPC.id}/${method}?${new URLSearchParams({ "location[directory]": directory })}`,
     {
       method: "POST",
       body: JSON.stringify({ input: { sessionID: id } }),
@@ -51,6 +60,8 @@ async function status({ host, project, sessionID }, id = sessionID, directory = 
   const body = await response.json();
   return response.ok ? body.output : body;
 }
+
+const status = (input, id, directory) => rpc(input, "status", id, directory);
 
 async function rpcLane(input) {
   const { api, own, dir, host, project, sessionID, model, terra } = input;
@@ -225,19 +236,36 @@ async function tuiLane(input) {
       client: { name: "om-live", version: "1" },
       expectedRole: "ui",
       offeredVersions: [1],
-      requiredCapabilities: ["ui.type", "ui.enter", "ui.capture", "ui.resize", "ui.press"],
+      requiredCapabilities: [
+        "ui.type",
+        "ui.enter",
+        "ui.capture",
+        "ui.resize",
+        "ui.press",
+        "ui.mouse",
+      ],
       optionalCapabilities: [],
     });
     assert.equal(hello.role, "ui");
+    async function snapshot(name) {
+      const frame = await call("ui.capture");
+      const lines = frame.lines.map(({ spans }) => spans.map(({ text }) => text).join(""));
+      save(dir, name, frame);
+      return { frame, lines };
+    }
     async function capture(name, match) {
       return until(async () => {
-        const frame = await call("ui.capture");
-        const lines = frame.lines.map(({ spans }) => spans.map(({ text }) => text).join(""));
-        save(dir, name, frame);
+        const { frame, lines } = await snapshot(name);
         const line = lines.find(match);
         if (line) return { frame, line: line.trim() };
       }, name);
     }
+    async function observations(typedFrame) {
+      await call("ui.type", { text: "/om observations" });
+      if (typedFrame) await capture(typedFrame, (line) => line.includes("/om observations"));
+      await call("ui.enter");
+    }
+    const regressions = [];
     const initial = await capture("footer-before", (line) => line.includes("OM –/30.0k"));
     await input.prompt("Reply with READY. No tools.");
     const live = await capture("footer-live", (line) => /OM \d+(?:\.\d+k)?\/30\.0k/.test(line));
@@ -248,10 +276,20 @@ async function tuiLane(input) {
     await call("ui.enter");
     await capture("report", (line) => line.includes("Observational memory"));
     await call("ui.press", { key: "escape" });
-    await call("ui.type", { text: "/om observations" });
-    await call("ui.enter");
+    await observations();
     await capture("observations", (line) => line.includes("Active observations"));
     await capture("observations-content", (line) => line.includes(OBSERVATION));
+    await input.prompt("OM_REFRESH. Reply with READY. No tools.");
+    assert.ok((await rpc(input, "observations")).text.includes(REFRESHED));
+    await call("ui.mouse", { action: "down", x: 5, y: 8 });
+    const composer = await call("ui.mouse", { action: "up", x: 5, y: 8 });
+    assert.equal(composer.focused.editor, true, "The session composer must own focus");
+    await observations("observations-refresh-command");
+    const refreshed = await within(async () => {
+      const { lines } = await snapshot("observations-refresh");
+      return lines.some((line) => line.includes(REFRESHED));
+    }, 4_000);
+    if (!refreshed) regressions.push("Repeating /om observations left the old panel text");
     await input.prompt(
       "Call om_fixture once with bulk=true and batch=1. Repeat the fact and finish.",
     );
@@ -277,11 +315,76 @@ async function tuiLane(input) {
       1,
     );
     assert.ok(!narrow.line.includes(warning), "The 60-column footer must truncate the warning");
+    const failure = path.join(dir, "observations.fail");
+    writeFileSync(failure, "", { mode: 0o600 });
+    try {
+      await observations();
+      await until(
+        () =>
+          input
+            .traces()
+            .find(
+              ({ event, sessionID: id }) => event === "observations-rejected" && id === sessionID,
+            ),
+        "rejected observations RPC",
+      );
+      const { lines } = await snapshot("observations-rejected");
+      if (!lines.some((line) => line.includes("OM ") && line.includes("(/om)"))) {
+        regressions.push(
+          "A failed observations RPC hid the composer behind a blank fullscreen panel",
+        );
+        await call("ui.press", { key: "escape" });
+      }
+    } finally {
+      unlinkSync(failure);
+    }
+    await call("ui.resize", { cols: 140, rows: 40 });
+    await capture("move-before", (line) => line.includes("OM ") && line.includes("(/om)"));
+    const previous = await status(input);
+    const destination = path.join(dir, "no-om-location");
+    mkdirSync(destination);
+    await input.api("POST", `/api/session/${sessionID}/move`, { directory: destination });
+    await until(
+      async () =>
+        (await input.api("GET", `/api/session/${sessionID}`)).location.directory === destination,
+      "session move",
+    );
+    await pluginActive(input, destination);
+    assert.equal((await status(input, sessionID, destination)).type, "rpc.unavailable");
+    await capture(
+      "move-observed",
+      (line) => line.includes("Moved to") && line.includes("no-om-location"),
+    );
+    const hasFooter = (lines) => lines.some((line) => /\bOM \S+\/30/.test(line));
+    if (hasFooter((await snapshot("move-after")).lines)) {
+      regressions.push("Moving the same session left the previous location's OM footer");
+    }
+    save(dir, "delayed-status", previous);
+    try {
+      assert.equal(await rpc(input, "observations"), null);
+    } finally {
+      unlinkSync(path.join(dir, "delayed-status.json"));
+    }
+    assert.ok(
+      input
+        .traces()
+        .some(
+          ({ event, directory }) => event === "delayed-status-emitted" && directory === project,
+        ),
+    );
+    const leaked = await within(
+      async () => hasFooter((await snapshot("move-delayed-status")).lines),
+      1_500,
+    );
+    if (leaked)
+      regressions.push("A changed event from the previous location restored the old footer");
+    assert.deepEqual(regressions, [], regressions.join("; "));
     return {
       initialFooter: initial.line,
       liveFooter: live.line,
       narrowFooter: narrow.line,
       cols: narrow.frame.cols,
+      reviewChecks: { refresh: true, failedOpen: true, move: true },
     };
   } finally {
     socket?.close();

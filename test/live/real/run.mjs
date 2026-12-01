@@ -470,6 +470,7 @@ async function run(lane) {
         config,
         sessionID,
         prompt,
+        traces,
         dir,
         model,
         terra: TERRA,

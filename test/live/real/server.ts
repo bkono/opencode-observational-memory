@@ -1,12 +1,16 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin } from "@opencode/plugin";
+import type { RpcHandlers } from "@opencode/plugin/promise/rpc";
 import { estimateTokenCount } from "tokenx";
 import { z } from "zod";
 import { computeStatus } from "../../../src/engine/index.ts";
 import { attachProductionContext } from "../../../src/plugin.ts";
+import type { OM_RPC } from "../../../src/rpc.ts";
+import { statusSchema } from "../../../src/status.ts";
 import { createStore, type IndexEntry } from "../../../src/store.ts";
 import { indexTranscript, type RequestMessage, transcriptTape } from "../../../src/units.ts";
 
@@ -95,6 +99,7 @@ export default {
     const seedPath = process.env.OPENCODE_OM_LIVE_SEED;
     const seed = seedPath ? seedSchema.parse(JSON.parse(readFileSync(seedPath, "utf8"))) : [];
     const lane = process.env.OPENCODE_OM_LIVE_LANE;
+    if (lane === "L17" && path.basename(ctx.location.directory) === "no-om-location") return;
     const phase5 = lane !== undefined && phase5Lanes.has(lane);
     const emit = (entry: unknown) => appendFileSync(file, `${JSON.stringify(entry)}\n`);
     emit({ event: "setup", lane, pid: process.pid });
@@ -444,9 +449,44 @@ export default {
         throw error;
       }
     };
+    const rpc =
+      lane === "L17"
+        ? new Proxy(ctx.rpc, {
+            get(target, key, receiver) {
+              if (key !== "register") return Reflect.get(target, key, receiver);
+              return async (definition: typeof OM_RPC, handlers: RpcHandlers<typeof OM_RPC>) => {
+                const registration = await target.register(definition, {
+                  ...handlers,
+                  async observations(input, context) {
+                    if (existsSync(path.join(path.dirname(file), "observations.fail"))) {
+                      emit({ event: "observations-rejected", sessionID: input.sessionID });
+                      throw new Error("Observations unavailable for the live fixture");
+                    }
+                    const delayed = path.join(path.dirname(file), "delayed-status.json");
+                    if (existsSync(delayed)) {
+                      const status = statusSchema.parse(JSON.parse(readFileSync(delayed, "utf8")));
+                      await registration.events.emit("changed", {
+                        sessionID: status.sessionID,
+                        status,
+                      });
+                      emit({
+                        event: "delayed-status-emitted",
+                        sessionID: status.sessionID,
+                        directory: ctx.location.directory,
+                      });
+                    }
+                    return handlers.observations(input, context);
+                  },
+                });
+                return registration;
+              };
+            },
+          })
+        : ctx.rpc;
     const om = await attachProductionContext(
       {
         ...ctx,
+        rpc,
         event: { ...ctx.event, subscribe },
         session: { ...ctx.session, hook },
         experimental: { ...ctx.experimental, generate: { ...ctx.experimental.generate, text } },
