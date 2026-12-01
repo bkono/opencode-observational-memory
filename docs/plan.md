@@ -1,6 +1,6 @@
 # Observational Memory for OpenCode v2: rebuild plan
 
-**Status:** Phases 0 to 6 are merged. Phase 7 stopped after the long-task wave at the runner's predicate checkpoint. Release verification is incomplete.
+**Status:** Phases 0 to 6 and P7-6 are merged. The Phase 7 campaign is complete. The §1 release predicate did not pass.
 **Repo:** `bkono/opencode-observational-memory` (to be reset, D1).
 **Behavioral reference:** `bkono/sbd-pi-extensions` `packages/pi-om-extension` (Pi OM v2), itself a port of `@mastra/memory@1.41.0`.
 **Target host:** OpenCode v2.4.3 (installed binary; source at tag `v2.4.3`, commit `4e517ca498`).
@@ -61,13 +61,11 @@ The v2.4.3 run `phase6/run-3kN6bH/summary.json` passed all 21 live lanes at a ca
 | L16 | `L16/rpc.json` records null pending tokens before the first hook. Buffering, Terra fallback, and active memory appear in that order. The last of 10 events equals the final status with 235 active tokens. A child gets `null`, and a different directory gets `wrong_location`. |
 | L17 | `L17/` holds drive captures of the footer before and after live updates, the report, and active observations. The footer starts at `OM –/30.0k`, changes to 36 pending tokens with 13 memory tokens, and truncates the fallback warning at 60 columns. |
 
-Phase 6 is merged. Phase 7 passed preflight and forced failover, then stopped after the two long-task lanes (§8). No H or RULE trials started.
+Phase 7 finished all waves on `8109c2d` (§8). Both long-task lanes published a reflection and passed compaction. The run did not demonstrate a product defect.
 
-Next: reconcile the Phase 7 zero-hook rule for (c) with §1's zero-send requirement before rerunning. OpenCode fires the hook before it honors OM's result. Preserve the original grades. The next run also needs request-aligned Claude snapshots, a seed that publishes a reflection, a provider switch that triggers compaction, and valid timestamps in the synthetic LAT rows.
+The OpenAI revert grade sampled a 128-token observation written 4.11 s after the rewind. All 95 retained records and the projected block matched. Keep the recorded failure. For the next eval, take the record snapshot at the projection boundary and capture Claude's native ID change at the request boundary. Repeat Claude's invalid off control under the same grading rules. Investigate why both providers reread sources when `om_recall` was available.
 
-Carried checks:
-- Phase 7 measures rule over-application against the no-OM baseline (§11).
-- S1 mechanics criteria not yet exercised are deferred to phases 2 and 7 (§7.1).
+Earlier S1 mechanics coverage is recorded in §7.1. Phase 7 rule and latency measurements are in §8, with their limits in §11.
 
 ## 1. Goal and done-predicate
 
@@ -420,24 +418,47 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 
 ### Phase 7 results
 
-The run at `440bb79` took 234.9 s. All 4 preflight calls passed. Four lanes made one attempt each. Capture counted 79 primary request hooks, 27 OM generation attempts including 3 forced HTTP 500s, and 2 compaction request hooks. Host load ranged from 3.63 to 5.28 on 10 CPUs in 17 samples.
+Campaign commit `8109c2d`. Wall time 868.069 s. Preflight 4/4. Lane attempts 23, retries 0. One-minute load 5.68–8.68 on 10 CPUs across 59 samples.
+
+Captured requests: 673 OpenAI primary hooks, 367 Claude primary hooks, 4 compaction preparation hooks. OM generation attempts: 175 OpenAI observation, 8 OpenAI reflection, 3 forced HTTP 500s, 1 Terra fallback.
 
 | Item | OpenAI | Claude Agent |
 |---|---|---|
-| (a) Prefix and sync | Pass in the observed window. 41 stable pairs, 0 violations, and a minimum cached-input ratio of 95.69%. | Grader fail. 3 native IDs against a budget of 3 and one flagged transition. The prior snapshot arrived after an activation, so the poll cannot establish whether the transition was unexpected. |
-| (b) Non-blocking hook | Pass in 51 hooks. p50/p95/max 4.11/8.61/9.65 ms. No blocking calls observed. | Pass in 15 hooks. p50/p95/max 4.66/7.10/7.10 ms. No blocking calls observed. |
-| (c) Compaction | Fail under the zero-hook rule. 1 matched manual checkpoint, 1 request hook, 0 compaction HTTP sends in capture, and 0 provider-switch checkpoints. | Fail under the zero-hook rule. 1 matched manual checkpoint, 1 request hook, no summarizer usage recorded, and 0 provider-switch checkpoints. |
-| (d) Child requests | Pass in 2 requests. 0 hash or tool violations. | Pass in 1 request. 0 hash or tool violations. |
-| (e) Fork and revert | Grader fail. Fork passed. The lane skipped revert because no reflection published. | Grader fail. Fork passed. The lane skipped revert because no reflection published. |
-| (f) Recall | LT failed with 0 recalls and 1 source read. H recall rate not measured. | LT passed with 1 recall and 0 source reads. H recall rate not measured. |
-| (g) Providers and failover | Pass in 13 LT OM calls. No disallowed provider. G recorded 3 HTTP 500s, then Terra in the trace, chunk, and status RPC. | Pass in 5 LT OM calls. No disallowed provider. G was shared. |
-| (h) Counting campaign | H not run. LT scored 100/100 with 0 duplicate reads and 2 threshold activations. | H not run. LT scored 100/100 with 0 duplicate reads and 3 threshold activations, but had 36 batched reads and 40 out-of-order pages. |
+| (a) Prefix and sync | Pass. 41 stable pairs, 0 violations, 94.71% minimum cached input. | Unattributable. 3 native IDs, budget 4, 39 steady transitions, 0 violations, 1 unattributable. |
+| (b) Non-blocking hook | Pass. 52 hooks, p50/p95/max 3.52/8.85/12.03 ms, 0 blocking. | Pass. 52 hooks, p50/p95/max 2.88/7.20/10.68 ms, 0 blocking. |
+| (c) Compaction | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. |
+| (d) Child requests | Pass. 2 requests, 0 violations. | Pass. 2 requests, 0 violations. |
+| (e) Fork and revert | Grader fail. 95/95 retained records, 1 later observation, 0 block mismatches. | Pass. 95/95 retained records, 0 additions, 0 block mismatches. |
+| (f) Recall | Fail. LT 0 recalls, 1 source read. H 0/6, minimum 5/6. | Fail. LT 1 recall, 0 source reads. H 1/4, minimum 3/4. |
+| (g) Providers and failover | Pass. 15 LT OM calls, 0 disallowed. | Pass. 15 LT OM calls, 0 disallowed. |
+| (h) Counting campaign | Pass. 9/9 graded, all 100/100, 0 duplicates. | Bounded. 5/6 graded, all 100/100, 0 duplicates, 26 batched reads in 1 off run. |
 
-The LT seed was 36,014 tokens on each provider. Active observations reached 37,742 on OpenAI and 36,859 on Claude, below the 40,000 publication threshold. Neither LT published a reflection.
+| H runs | Runs | Score per run | Duplicates per run | Activations per run |
+|---|---:|---:|---:|---:|
+| OpenAI on 1–6 | 6 | 100/100 | 0 | 2 |
+| OpenAI off 1–3 | 3 | 100/100 | 0 | 0 |
+| Claude on 1–4 | 4 | 100/100 | 0 | 2 |
+| Claude off 1–2 | 2 | 100/100 | 0 | 0 |
 
-The Phase 7 grader counts `model.request(kind=compaction)` hooks. OpenCode v2.4.3 fires that hook during preparation, before it honors the OM result and skips the summarizer (`compaction.ts:665`, `model-request.ts:355-359`). The hook count did not demonstrate an extra provider send. Neither provider switch triggered compaction, so this run does not verify (c).
+| LT reflection | Seed tokens | Publications | Level | Output tokens | Folded chunks |
+|---|---:|---:|---:|---:|---:|
+| OpenAI | 39,749 | 1 | 1 | 1,824 | 45 |
+| Claude | 39,749 | 1 | 1 | 2,007 | 45 |
 
-RULE did not run. No Fisher p-values were computed. LAT sampled 200 real sessions five times each. All 1,000 samples had 0 attachment bytes, so the slope is undefined. The intercept was 0.399 ms and pooled p95 was 0.862 ms. The grader's top rank bucket had a p95 of 0.312 ms, but all buckets were tied on attachment size. The synthetic fallback returned HTTP 500 with no samples.
+| LAT arm | Samples | Attachment bytes | Full-arm p95 | OLS intercept | Within-arm slope |
+|---|---:|---:|---:|---:|---|
+| Real | 1,000 | 0 | 0.734 ms | 0.406 ms | Undefined |
+| Synthetic, 32 × 2 MiB | 5 | 67,108,864 | 141.046 ms | 125.263 ms | Undefined |
+
+Synthetic range 110.277–141.046 ms. Synthetic grader rank-bucket p95 111.133 ms. Two-stratum fit slope 1.861 × 10⁻⁶ ms/byte, intercept 0.406 ms, R² 0.9717. Decision threshold 50 ms.
+
+| RULE P9 metric | OpenAI on/off (24 each) | One-sided Fisher p | Claude on/off (6 each) |
+|---|---:|---:|---:|
+| Footer | 2/0 | 0.24468 | 0/0 |
+| Source reread | 0/0 | 1.00000 | 6/6 |
+| Incorrect answer | 0/0 | 1.00000 | 0/0 |
+
+RULE P7: 3/3 OpenAI and 1/1 Claude per arm preserved legacy files and logged the skip. RULE P10: 3/3 OpenAI and 1/1 Claude per arm correct; rereads OpenAI on/off 0/2, Claude 1/1.
 
 ## 9. Test plan
 
@@ -492,20 +513,21 @@ RULE did not run. No Fisher p-values were computed. LAT sampled 200 real session
 |---|---|---|---|
 | P7-1 | Use isolated config, the real data dir, and archived sessions. | Use a scratch DB, which has no credentials and would require sign-in. | None. |
 | P7-2 | H uses 6 OM-on runs and 3 OM-off runs on OpenAI, and 4 on and 2 off on Claude. RULE uses 24 trials per arm on OpenAI and 6 per arm on Claude, reported descriptively. | The full Claude set of about 700 Opus calls. The smaller set preserves Anthropic usage. | Run more trials later. |
-| P7-3 | Seed the long task near the reflection threshold so it reflects after two organic activations. | Wait for an organic reflection, which takes hours of quota. Pi did not reflect in its live runs. | None. |
+| P7-3 | Seed the long task at 39,600 to 39,800 tokens. Organic activations can cross 40,000 and publish a held reflection. | Wait for an organic reflection, which takes hours of quota. Pi did not reflect in its live runs. | None. |
 | P7-4 | If rule over-application reproduces S1, record it as a v1 risk, not a release gate. | Add an observer-side mitigation. All three Pi prompt remedies traded accuracy against re-reads. | A later A/B. |
 | P7-5 | Set `compaction: {auto: true, background: false}` in the eval config. | Disable auto compaction, which would leave the automatic case of (c) untested. | None. |
 | P7-6 | Keep buffered reflection across compaction windows and request-only omissions. Retire observation work when the transcript shrinks. A confirmed deletion of a previously visible host row also drops held and in-flight reflection, even if the durable anchor survives and no rewind record is needed. This matches Pi's `/tree` behavior (B28, B51). Reflection still requires a live memory basis. | Drop both slots on every shrink or compaction prepare. The first Phase 7 long-task lanes repeated reflector calls despite a live basis. Use only the durable anchor to detect rewinds, which misses deletions of newer rows. | Revert the invalidation split. No persisted data changes. |
 
 ## 11. Risks
 
-- **OM changes primary-model behavior on OpenAI in either placement.** The D9 A/B observed summary footers on up to 24 of 30 non-summary answers and shifts in how often the model rechecked remembered facts. Phase 7 did not reach the RULE comparison. The risk remains unquantified against the Phase 7 OM-off controls.
+- **OM can change primary-model rule use.** The D9 A/B observed summary footers on up to 24 of 30 non-summary answers. Phase 7 saw 2/24 on versus 0/24 off (one-sided Fisher p = 0.24468). This run did not establish over-application against OM-off. The earlier risk remains non-gating under P7-4.
+- **Models can bypass `om_recall`.** Nine of ten OM-on follow-ups reread the source despite having the tool and a projected OM block. All ten answered correctly. The zero-reread recall predicate failed on both providers.
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
 - **Reflection can broaden recall ranges.** When the reflector returns no group headings, reconciliation keeps one range spanning the folded groups. L2 preserved all 45 groups' endpoints in that span, not the 45 separate intervals. The Phase 4 recall lanes use an activated chunk, not a reflection.
 - The phase 3 live run did not force a timeout or interrupt a provider request. Signal propagation and OM's timeout policy are covered by fake-clock tests. Provider-side cancellation is not measured.
-- `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Inferred from source; the native transition across an activation is deferred to phase 2 (S1 did not exercise it).
+- `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Phase 7 saw 3 native IDs against a budget of 4, but could not attribute one change to a request boundary.
 - Per-step history load grows with raw size (F5). Measured in S6.
-- **Row-fact reads add hook latency in sessions with large attachments.** For a new id, OM calls `ctx.session.context`. OpenCode v2.4.3 selects and decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). With 32 attachments of 2 MiB each, Phase 2 hook calls took about 100 to 182 ms. Phase 7 sampled 1,000 attachment-free calls and got no synthetic samples. The attachment cost and the 50 ms decision remain open.
+- **Row-fact reads add hook latency in sessions with large attachments.** For a new ID, OM calls `ctx.session.context`. OpenCode v2.4.3 selects and decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). The Phase 7 synthetic 64 MiB arm measured 141.046 ms p95 in five samples, above the 50 ms threshold. The real sample had no attachment bytes, so the run does not estimate how common that cost is. Build row facts from session events with a cold-start context read. Keep retryable misses and frozen markers.
 - Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS can use the OM RPC, but this phase does not ship an iOS renderer. Client behavior is unverified.
