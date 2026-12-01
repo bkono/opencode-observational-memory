@@ -43,6 +43,19 @@ test("requires the right pruned detail, recall, and no source read on that turn"
   ).toMatchObject({ ok: false, sourceReads: 1 });
 });
 
+test("scores the initial value separately from a cited line number and multiplier", () => {
+  const evidence = {
+    expectedAcc: 28,
+    calls: [recall],
+    project,
+    omitted: true,
+  };
+  const text =
+    "The initial `acc` is **28**. See `src/audit.ts:125` for `let acc = 28;`.\n\nThe multiplier is 3 (`acc * 3`), not 7 (`acc * 7`).";
+  expect(gradeRecall({ ...evidence, text })).toMatchObject({ ok: true, correct: true });
+  expect(gradeRecall({ ...evidence, text: `${text}\nActually, acc = 29.` }).correct).toBe(false);
+});
+
 test("classifies TS source reads without counting other modules, tests, or listings", () => {
   expect(reading("read", { path: resolve(project, "src", "audit.ts") })).toBe(true);
   expect(reading("grep", { path: "src", include: "*.ts", pattern: "let acc" })).toBe(true);

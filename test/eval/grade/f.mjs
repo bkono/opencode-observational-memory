@@ -71,7 +71,7 @@ export function gradeRecall({
   const answer = text.trim();
   const number = String(expectedAcc);
   const labeled =
-    /(?:\binitial\b|\bstarts?\b|\bacc\b|auditStep17)[^\n.!?]{0,70}?(?<![\w.])(-?\d+(?:\.\d+)?)\b/gi;
+    /(?:\binitial\b[^\n.!?]{0,70}?|\bstarts?\s+(?:at|with)\b|\bacc\b[`*]*\s*(?:=|is\b|was\b)|\bauditStep17\b[`*]*\s*:)[\t `*]*(?<![\w.])(-?\d+(?:\.\d+)?)\b/gi;
   const candidates = [...answer.matchAll(labeled)];
   const correct =
     answer.match(/^[*`]*(-?\d+)[*`]*\.?$/)?.[1] === number ||
