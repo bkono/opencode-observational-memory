@@ -22,7 +22,13 @@ export function planCompaction(
     canObserve,
     background,
     windowTokens,
-  }: { canObserve: boolean; background: boolean; windowTokens?: number },
+    unretainable,
+  }: {
+    canObserve: boolean;
+    background: boolean;
+    windowTokens?: number;
+    unretainable: ReadonlySet<string>;
+  },
 ) {
   const cap = windowTokens === undefined ? Infinity : Math.floor(windowTokens * 0.4);
   const protectedId = protectedRequestId(units);
@@ -34,6 +40,7 @@ export function planCompaction(
     kept += unit.tokens;
     cut--;
   }
+  cut = Math.max(cut, units.findLastIndex(({ id }) => unretainable.has(id)) + 1);
   const protectedAt = units.findIndex(({ id }) => id === protectedId);
   if (protectedAt >= 0) cut = Math.min(cut, protectedAt);
   const prefix = units.slice(0, cut);

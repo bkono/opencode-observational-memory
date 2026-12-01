@@ -658,17 +658,24 @@ export class Session {
           );
           const canObserve = port?.available() ?? false;
           const { units } = transcript;
+          const unretainable = new Set(
+            input.rows
+              .filter(({ checkpoint }) => checkpoint?.status === "completed")
+              .map(({ id }) => input.aliases.get(id) ?? id)
+              .filter((id) => transcript.unitsById.has(id)),
+          );
           const { batches, activate } = planCompaction(units, snapshot.engine, {
             canObserve,
             background: !input.running,
             windowTokens,
+            unretainable,
           });
           if (input.running && !canObserve && computeStatus(units, snapshot.engine).mustBlock) {
             this.deps.fail(this.id, "compaction");
             return;
           }
           const prior = matchingPreparation({ ...snapshot, aliases: input.aliases }, input.rows);
-          return { snapshot, transcript, batches, activate, prior };
+          return { snapshot, transcript, batches, activate, prior, unretainable };
         });
         if (!plan) return;
         const chunks: ChunkDraft[] = [];
@@ -716,6 +723,10 @@ export class Session {
             ...plan.snapshot.engine.observedUnitIds,
             ...prospective.flatMap(({ unitIds }) => unitIds),
           ]);
+          if ([...plan.unretainable].some((id) => !covered.has(id))) {
+            this.deps.fail(this.id, "compaction");
+            return;
+          }
           const keep = chooseKeep(units, covered);
           if (!keep || !input.facts.has(keep.visibleId)) return;
           if (work.checkpoint && chunks.length) {

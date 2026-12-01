@@ -255,6 +255,8 @@ test("B55: two completed checkpoints before a primary request carry unpublished 
   f.user(bulk(2_100));
   const first = await f.compact("first-checkpoint");
   f.finishCompaction("first-checkpoint", first?.metadata);
+  f.user("Between checkpoints");
+  f.assistant();
   const second = await f.compact("second-checkpoint");
   f.finishCompaction("second-checkpoint", second?.metadata);
   f.user("After two compactions");
@@ -262,4 +264,27 @@ test("B55: two completed checkpoints before a primary request carry unpublished 
   expect(activations(f)).toMatchObject([
     { trigger: "compaction", preparation: second?.metadata?.omPreparation },
   ]);
+});
+
+test("B55: an older checkpoint is observed before the host drops its text from the retained tail", async () => {
+  const run = vi.fn(async () => observed);
+  const f = fixture({ observer: { available: () => true, run } });
+  f.finishCompaction("older-checkpoint", {});
+  const keep = f.user("Short next request");
+  f.assistant("Short answer");
+  expect((await f.compact("new-checkpoint"))?.metadata?.keepID).toBe(keep);
+  expect(f.store.records(SID)[0]).toMatchObject({
+    kind: "chunk",
+    unitIds: ["older-checkpoint"],
+  });
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test("B55/P5-4: the host takes over if an older checkpoint cannot be observed or retained", async () => {
+  const f = fixture();
+  f.finishCompaction("older-checkpoint", {});
+  f.user("Short next request");
+  f.assistant("Short answer");
+  expect(await f.compact("new-checkpoint")).toBeUndefined();
+  expect(f.store.records(SID)).toEqual([]);
 });
