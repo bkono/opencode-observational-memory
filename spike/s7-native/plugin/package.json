@@ -1,0 +1,8 @@
+{
+  "name": "opencode-om-s7-native-spike",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./server": "./server.ts"
+  }
+}
