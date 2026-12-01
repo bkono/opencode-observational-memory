@@ -590,7 +590,7 @@ const goalLane = lanes.indexOf("L15");
 if (goalLane === -1) {
   await runBatch(indexedLanes);
 } else {
-  // Another host on the shared database can pause L15's active goal as stale.
+  // L15 runs alone because another host on the shared data directory can pause its goal (F62).
   await runBatch(indexedLanes.slice(0, goalLane));
   await runBatch(indexedLanes.slice(goalLane, goalLane + 1));
   await runBatch(indexedLanes.slice(goalLane + 1));
