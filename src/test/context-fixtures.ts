@@ -1,6 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import type { SessionContext } from "@opencode/plugin/promise/session";
-import type { ContextHost, ModelRef, RowFact } from "../host.ts";
+import { type ContextHost, historyRows, type ModelRef, type RowFact } from "../host.ts";
 import { createContext } from "../plugin.ts";
 import {
   createMemoryStore,
@@ -92,6 +92,7 @@ export function fixture(options: HarnessOptions = {}) {
     },
     host: {
       rows: async () => rows,
+      owns: async () => true,
       parentOf: async (id) => (id === CHILD ? SID : undefined),
       titleOf: async () => "Fixture session title",
       cacheTtlMs: async () => 10 * MINUTE,
@@ -179,6 +180,7 @@ export function fixture(options: HarnessOptions = {}) {
         sessionId: SID,
         anchor: raw.at(-1)?.id ?? unitIds.at(-1) ?? "fixture",
         at: now,
+        seen: historyRows(rows).map(({ id, type, created }) => [id, type, created]),
         change: {
           kind: "buffer",
           chunk: {

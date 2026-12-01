@@ -22,7 +22,14 @@ import {
   THRESHOLDS,
   type Unit,
 } from "./engine/index.ts";
-import type { ContextHost, ModelRef, SessionID } from "./host.ts";
+import { firstDeleted } from "./history.ts";
+import {
+  type ContextHost,
+  historyRow,
+  historyRows,
+  type ModelRef,
+  type SessionID,
+} from "./host.ts";
 import { type Attempt, ChainError, type ModelText } from "./models.ts";
 import type { Observed, ObserveInput } from "./observer.ts";
 import { activeObservations, createProjection, type timeFormats } from "./projection.ts";
@@ -53,7 +60,9 @@ export interface ModelPort<Input, Output = ModelText> {
   run(input: Input & { readonly signal: AbortSignal }): Promise<Output>;
 }
 
-export type FailureStage = "gate" | "context" | BackoffKind;
+type RewindSource = "history" | "event";
+type Anchor = { readonly anchor?: string; readonly seen: readonly IndexEntry[] };
+export type FailureStage = "gate" | "context" | "revert" | BackoffKind;
 
 export interface SessionDeps {
   readonly host: ContextHost;
@@ -64,6 +73,7 @@ export interface SessionDeps {
   readonly reflector?: ModelPort<ReflectInput, Reflected>;
   readonly fail: (sessionID: SessionID, stage: FailureStage, attempts?: readonly Attempt[]) => void;
   readonly served: (sessionID: SessionID, kind: BackoffKind, result: ModelText) => void;
+  readonly rewound: (sessionID: SessionID, to: string, source: RewindSource) => void;
 }
 
 type Work = { readonly epoch: number; readonly abort: AbortController };
@@ -82,13 +92,40 @@ type ModelOutcome<Output> =
 
 const IDLE: Idle = { kind: "idle" };
 
+function latestUnits(ids: ReadonlySet<string>, facts: RowFactIndex): Anchor {
+  const seen: IndexEntry[] = [];
+  let anchor: string | undefined;
+  for (const id of ids) {
+    anchor = id;
+    const fact = facts.get(id);
+    if (!fact) continue;
+    const { type, created } = historyRow(id, fact);
+    seen.push([id, type, created]);
+  }
+  return { anchor, seen };
+}
+
 class Lock {
-  private tail: Promise<unknown> = Promise.resolve();
+  private tail?: Promise<void>;
 
   run<T>(work: () => Promise<T> | T): Promise<T> {
-    const result = this.tail.then(work);
-    this.tail = result.catch(() => {});
+    const result = (this.tail ?? Promise.resolve()).then(work);
+    const settled = () => {
+      if (this.tail === tail) this.tail = undefined;
+    };
+    const tail = result.then(settled, settled);
+    this.tail = tail;
     return result;
+  }
+
+  async drain(ms: number, late: () => void) {
+    if (!this.tail) return;
+    const alarm = setTimeout(late, ms);
+    try {
+      await this.tail;
+    } finally {
+      clearTimeout(alarm);
+    }
   }
 }
 
@@ -172,9 +209,9 @@ export class Session {
   private readonly markers = new Map<string, string | undefined>();
   private readonly tokens = new Map<string, number>();
   private visibleIds = new Set<string>();
+  private checkedAnchor?: string;
   private lastRunStart?: string;
-  private anchor?: string;
-  private seen: readonly IndexEntry[] = [];
+  private boundary: Anchor = { seen: [] };
   private readOnly?: MemorySnapshot["readOnly"];
   private epoch = 0;
   private disposed = false;
@@ -196,6 +233,7 @@ export class Session {
 
   private async shapeTurn(messages: readonly RequestMessage[], model: ModelRef) {
     const prepared = await this.lock.run(async () => {
+      if (this.disposed) return;
       const tape = transcriptTape(messages);
       const visibleIds = new Set(tape.heads.keys());
       let shrank = false;
@@ -205,24 +243,32 @@ export class Session {
         shrank = true;
       }
       if (shrank) this.invalidateWork();
-      this.visibleIds = visibleIds;
-      this.facts = await refreshRowFacts(tape, this.facts, () => this.deps.host.rows(this.id));
-      const snapshot = await this.deps.store.read(this.id);
+      let rows: Promise<RowFactIndex> | undefined;
+      const loadRows = () => (rows ??= this.deps.host.rows(this.id));
+      this.facts = await refreshRowFacts(tape, this.facts, loadRows);
+      let snapshot = await this.deps.store.read(this.id);
       this.readOnly = snapshot.readOnly;
-      if (snapshot.readOnly) return;
+      if (snapshot.readOnly || this.disposed) return;
+      const unchanged = !shrank && visibleIds.size === this.visibleIds.size;
+      const boundary = latestUnits(visibleIds, this.facts);
+      if (
+        snapshot.lastAnchor &&
+        !visibleIds.has(snapshot.lastAnchor) &&
+        (!unchanged || this.checkedAnchor !== snapshot.lastAnchor)
+      ) {
+        const to = firstDeleted(snapshot, historyRows(await loadRows()), snapshot.aliases);
+        if (to !== undefined && !this.disposed)
+          snapshot = await this.rewind(to, "history", boundary);
+      }
+      this.checkedAnchor = snapshot.lastAnchor;
+      this.visibleIds = visibleIds;
+      if (this.disposed) return;
       let { engine } = snapshot;
       const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
         observedUnitIds: engine.observedUnitIds,
         memo: this.tokens,
       });
-      this.anchor = transcript.units.at(-1)?.id;
-      this.seen = transcript.units.flatMap(({ id }): IndexEntry[] => {
-        const fact = this.facts.get(id);
-        if (!fact || fact.kind === "system") return [];
-        const type =
-          fact.kind === "injected" ? fact.type : fact.kind === "request" ? "user" : fact.kind;
-        return [[id, type, fact.createdAt]];
-      });
+      this.boundary = boundary;
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
       const now = this.deps.clock();
@@ -230,13 +276,12 @@ export class Session {
       if (chunkIds.length > 0) {
         ({ engine } = await this.deps.store.commit({
           sessionId: this.id,
-          anchor: this.anchor,
-          seen: this.seen,
+          ...boundary,
           at: now,
           change: { kind: "discard", chunkIds },
         }));
       }
-      const actions = !this.anchor
+      const actions = !boundary.anchor
         ? []
         : runStart
           ? decideRunStart(transcript.units, engine, {
@@ -288,6 +333,39 @@ export class Session {
     this.invalidateWork();
   }
 
+  drain() {
+    return this.lock.drain(5_000, () => {
+      process.stderr.write("[opencode-om] waiting for an admitted storage write\n");
+    });
+  }
+
+  onRevert(messageID: string) {
+    return this.turns.run(() =>
+      this.lock.run(async () => {
+        if (this.disposed) return;
+        const snapshot = await this.deps.store.read(this.id);
+        if (!snapshot.nextSeq || snapshot.readOnly) return;
+        const eventId = snapshot.aliases.get(messageID) ?? messageID;
+        if (!snapshot.index.pos.has(eventId) && !this.visibleIds.has(messageID)) return;
+        const rows = historyRows(await this.deps.host.rows(this.id));
+        if (this.disposed || rows.some(({ id }) => id === messageID)) return;
+        const to = firstDeleted(snapshot, rows, snapshot.aliases);
+        const cut = to === undefined ? undefined : snapshot.index.pos.get(to);
+        if (
+          to !== undefined &&
+          cut !== undefined &&
+          snapshot.live.some(
+            ({ anchor }) => anchor && (snapshot.index.pos.get(anchor) ?? -1) >= cut,
+          )
+        ) {
+          await this.rewind(to, "event", { seen: [] });
+        } else if (this.visibleIds.has(messageID)) {
+          this.resetHistoryWork();
+        }
+      }),
+    );
+  }
+
   modelBackoff(): Backoff {
     return this.backoff;
   }
@@ -301,6 +379,26 @@ export class Session {
     this.reflected = undefined;
     this.retire("observation");
     this.retire("reflection");
+  }
+
+  private resetHistoryWork() {
+    this.invalidateWork();
+    this.boundary = { seen: [] };
+    this.lastRunStart = undefined;
+    this.checkedAnchor = undefined;
+  }
+
+  private async rewind(to: string, source: RewindSource, boundary: Anchor) {
+    this.resetHistoryWork();
+    const { store } = this.deps;
+    const snapshot = await store.commit({
+      sessionId: this.id,
+      at: this.deps.clock(),
+      ...boundary,
+      change: { kind: "rewind", to, source },
+    });
+    this.deps.rewound(this.id, to, source);
+    return snapshot;
   }
 
   private gates(now: number) {
@@ -333,11 +431,13 @@ export class Session {
   }
 
   private commit(change: AnchoredMemoryChange) {
-    if (!this.anchor) throw new Error("No visible unit for a memory record");
+    const { anchor, seen } = this.boundary;
+    if (!anchor) throw new Error("No visible unit for a memory record");
+    if (this.disposed) throw new Error("OM session is disposed");
     return this.deps.store.commit({
       sessionId: this.id,
-      anchor: this.anchor,
-      seen: this.seen,
+      anchor,
+      seen,
       at: this.deps.clock(),
       change,
     });

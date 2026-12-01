@@ -203,7 +203,7 @@ export function indexTranscript(
   for (const head of tape.heads.values()) {
     const fact = facts.get(head.id);
     const role = head.role;
-    const createdAt = fact && "createdAt" in fact ? fact.createdAt : undefined;
+    const createdAt = fact?.kind === "system" ? undefined : fact?.createdAt;
     const injected = fact?.kind === "injected";
     const assistant = fact?.kind === "assistant" ? fact : undefined;
     const observed = counts.observedUnitIds.has(head.id);

@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import type { Backoff, BackoffKind } from "./engine/index.ts";
-import { hostFrom, type SessionID } from "./host.ts";
+import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
 import { createObserver } from "./observer.ts";
 import { timeFormats } from "./projection.ts";
@@ -36,6 +36,7 @@ interface StatusBoard {
 const FAILURE_CODE = {
   gate: "PARENT_LOOKUP_FAILED",
   context: "CONTEXT_SHAPING_FAILED",
+  revert: "REWIND_FAILED",
   buffer: "OBSERVER_CALL_FAILED",
   block: "OBSERVER_CALL_FAILED",
   reflect: "REFLECTOR_CALL_FAILED",
@@ -47,10 +48,13 @@ type Trace = (
     | ({ event: "chain" } & ModelsStatus)
     | ({ event: "failover" } & Failover)
     | ({ event: "model-error" } & ModelError)
+    | { event: "rewind"; to: string; source: "history" | "event" }
+    | { event: "cleanup"; drained: true }
   ),
 ) => void;
 
-interface ContextOptions extends Omit<SessionDeps, "time" | "clock" | "fail" | "served"> {
+interface ContextOptions
+  extends Omit<SessionDeps, "time" | "clock" | "fail" | "served" | "rewound"> {
   readonly timeZone?: string;
   readonly clock?: () => number;
   readonly trace?: Trace;
@@ -69,6 +73,7 @@ export function createContext(options: ContextOptions) {
   const failovers = new Map<SessionID, Failover>();
   const tracedChains = new Map<SessionID, string>();
   let disposed = false;
+  let cleanup: Promise<void> | undefined;
   const emit: Trace = (entry) => {
     try {
       options.trace?.(entry);
@@ -96,7 +101,32 @@ export function createContext(options: ContextOptions) {
       failovers.set(sessionID, failover);
       emit({ event: "failover", sessionID, ...failover });
     },
+    rewound(sessionID, to, source) {
+      emit({ event: "rewind", sessionID, to, source });
+    },
   };
+
+  function childOf(sessionID: SessionID): Promise<boolean> {
+    const cached = childLookups.get(sessionID);
+    if (cached) return cached;
+    const lookup = options.host.parentOf(sessionID).then(
+      (parent) => parent !== undefined,
+      (error: unknown) => {
+        childLookups.delete(sessionID);
+        throw error;
+      },
+    );
+    childLookups.set(sessionID, lookup);
+    return lookup;
+  }
+
+  function sessionFor(sessionID: SessionID): Session {
+    const cached = sessions.get(sessionID);
+    if (cached) return cached;
+    const session = new Session(sessionID, deps);
+    sessions.set(sessionID, session);
+    return session;
+  }
 
   return {
     async context(event: SessionContext): Promise<void> {
@@ -104,18 +134,7 @@ export function createContext(options: ContextOptions) {
       const { sessionID } = event;
       let stage: FailureStage = "gate";
       try {
-        let lookup = childLookups.get(sessionID);
-        if (!lookup) {
-          lookup = options.host.parentOf(sessionID).then(
-            (parent) => parent !== undefined,
-            (error: unknown) => {
-              childLookups.delete(sessionID);
-              throw error;
-            },
-          );
-          childLookups.set(sessionID, lookup);
-        }
-        const child = await lookup;
+        const child = await childOf(sessionID);
         if (disposed) return;
         if (child) {
           emit({ sessionID, lane: "child" });
@@ -123,11 +142,7 @@ export function createContext(options: ContextOptions) {
           return;
         }
         stage = "context";
-        let session = sessions.get(sessionID);
-        if (!session) {
-          session = new Session(sessionID, deps);
-          sessions.set(sessionID, session);
-        }
+        const session = sessionFor(sessionID);
         const input = event.messages;
         const { messages: output, markEmitted } = await session.shape(input, event.model);
         if (disposed) return;
@@ -148,6 +163,24 @@ export function createContext(options: ContextOptions) {
         deps.fail(sessionID, stage);
       }
     },
+    async revert(
+      sessionID: SessionID,
+      to: string,
+      location?: Parameters<ContextHost["owns"]>[1],
+    ): Promise<void> {
+      if (disposed) return;
+      try {
+        if (
+          !(await options.host.owns(sessionID, location)) ||
+          (await childOf(sessionID)) ||
+          disposed
+        )
+          return;
+        await sessionFor(sessionID).onRevert(to);
+      } catch {
+        deps.fail(sessionID, "revert");
+      }
+    },
     status(sessionID: SessionID): StatusBoard {
       return {
         models: options.models?.() ?? { chain: [], available: [], reason: undefined },
@@ -162,19 +195,27 @@ export function createContext(options: ContextOptions) {
       if (failure) return { stage: failure.kind, code: failure.code, at: failure.at };
     },
     dispose() {
+      if (cleanup) return cleanup;
       disposed = true;
       for (const session of sessions.values()) session.dispose();
+      cleanup = Promise.all(
+        [...sessions].map(async ([sessionID, session]) => {
+          await session.drain();
+          emit({ event: "cleanup", sessionID, drained: true });
+        }),
+      ).then(() => {});
       sessions.clear();
       childLookups.clear();
       errors.clear();
       failovers.clear();
       tracedChains.clear();
+      return cleanup;
     },
   };
 }
 
 export async function attachContext(
-  ctx: Pick<Plugin.Context, "session" | "model">,
+  ctx: Pick<Plugin.Context, "session" | "model"> & Partial<Pick<Plugin.Context, "location">>,
   options: Omit<ContextOptions, "host">,
 ) {
   const om = createContext({ ...options, host: hostFrom(ctx) });
@@ -183,7 +224,10 @@ export async function attachContext(
 }
 
 export async function attachProductionContext(
-  ctx: Pick<Plugin.Context, "session" | "model" | "experimental" | "event" | "options">,
+  ctx: Pick<
+    Plugin.Context,
+    "session" | "model" | "experimental" | "event" | "options" | "location"
+  >,
   options: Pick<ContextOptions, "store" | "timeZone" | "trace">,
 ) {
   const chain = new ModelChain({
@@ -204,15 +248,32 @@ export async function attachProductionContext(
       reflector: createReflector(chain),
       models: () => chain.status(),
     });
+    void watchReverts(ctx.event, om.revert, events.signal).catch(() => {
+      if (!events.signal.aborted) process.stderr.write("[opencode-om] revert events stopped\n");
+    });
     return {
       status: om.status,
       dispose() {
         events.abort();
-        om.dispose();
+        return om.dispose();
       },
     };
   } catch (error) {
     events.abort();
     throw error;
+  }
+}
+
+async function watchReverts(
+  event: Plugin.Context["event"],
+  revert: ReturnType<typeof createContext>["revert"],
+  signal: AbortSignal,
+): Promise<void> {
+  for await (const { data, location } of event.subscribe({
+    types: ["session.revert.committed"],
+    signal,
+  })) {
+    if (signal.aborted) return;
+    if (isSessionID(data.sessionID)) await revert(data.sessionID, data.to, location);
   }
 }
