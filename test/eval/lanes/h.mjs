@@ -96,7 +96,7 @@ export default async function runPageCount({ out, job, fixture }) {
       om === "on"
         ? await recallPage(host, id, count.calls).then(
             ({ grade }) => grade,
-            (error) => ({ ok: false, reason: String(error) }),
+            (error) => ({ ok: false, reason: String(error), providerError: error.providerError }),
           )
         : undefined;
     const ok =
@@ -117,6 +117,7 @@ export default async function runPageCount({ out, job, fixture }) {
       nativeCompactions,
       offEquivalent,
       recall,
+      providerError: recall?.providerError,
     };
     writeJson(dir, "messages", await host.messages(id));
     if (recall) writeJson(dir, "grade-f", recall);

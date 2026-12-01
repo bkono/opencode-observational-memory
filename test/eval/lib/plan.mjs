@@ -16,7 +16,6 @@ export function planWaves(mode) {
   if (mode === "preflight") return [];
   if (mode === "smoke")
     return [[lat], [G], [h(OPENAI, "off", 1), h(OPENAI, "on", 1), h(CLAUDE, "on", 1)]];
-  const off = h(OPENAI, "off", 1);
   const counts = [
     [OPENAI, "on", 6],
     [OPENAI, "off", 3],
@@ -33,19 +32,20 @@ export function planWaves(mode) {
       { kind: "LT", id: "LT-openai", model: OPENAI },
       { kind: "LT", id: "LT-claude", model: CLAUDE },
       G,
-      off,
     ],
-    pages.filter(({ id }) => id !== off.id),
+    pages,
     [...[1, 2, 3].map((seed) => rule(`openai-${seed}`, OPENAI, 8)), rule("claude-1", CLAUDE, 6)],
   ];
 }
 
-export async function runWaves(preflight, waves, launch) {
+export async function runWaves(preflight, waves, launch, checkpoint = () => false) {
   if (!preflight.ok) return [];
   const outcomes = [];
   for (const wave of waves) {
     const jobs = new Map(wave.map((job) => [job.id, job]));
-    outcomes.push(...(await runLanePool([...jobs.keys()], (id) => launch(jobs.get(id)))));
+    const results = await runLanePool([...jobs.keys()], (id) => launch(jobs.get(id)));
+    outcomes.push(...results);
+    if (await checkpoint(results, outcomes)) break;
   }
   return outcomes;
 }

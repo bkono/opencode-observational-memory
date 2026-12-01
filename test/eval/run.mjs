@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   mkdirSync,
@@ -15,6 +16,7 @@ import runPageCount from "./lanes/h.mjs";
 import runLatency from "./lanes/lat.mjs";
 import runLongTask from "./lanes/lt.mjs";
 import runRuleProbe from "./lanes/rule.mjs";
+import { runAttempts } from "./lib/attempt.mjs";
 import { writeJson } from "./lib/files.mjs";
 import { generateFixture, generator } from "./lib/fixture.mjs";
 import { gradeCampaign, planWaves, runWaves } from "./lib/plan.mjs";
@@ -51,6 +53,7 @@ async function run() {
     throw new Error("Choose exactly one of --preflight-only, --smoke, or --full");
   const [mode] = modes;
   process.umask(0o077);
+  const started = performance.now();
   const start = hostLoad();
   const head = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: new URL("../../", import.meta.url),
@@ -66,6 +69,12 @@ async function run() {
     out = mkdtempSync(join(base, "run-"));
   }
   console.log(`Evidence: ${out}`);
+  const sampleLoad = () =>
+    appendFileSync(
+      join(out, "load.jsonl"),
+      `${JSON.stringify({ at: Date.now(), ...hostLoad() })}\n`,
+      { mode: 0o600 },
+    );
   const waves = planWaves(mode);
   let fixture;
   if (waves.flat().some(({ kind }) => kind === "H" || kind === "LT")) {
@@ -83,22 +92,58 @@ async function run() {
       { mode: 0o600 },
     );
   }
-  const preflight = await runPreflight(out);
-  const outcomes = await runWaves(preflight, waves, async (job) => {
-    console.log(`Starting ${job.id}`);
-    const output = await lanes
-      .get(job.kind)({ out, job, fixture, seedDir: values["seed-dir"] })
-      .catch((error) => ({
-        status: "failed",
-        provider: job.model?.providerID,
-        om: job.om,
-        reason: String(error),
-      }));
-    console.log(`${job.id}: ${output.status}`);
-    return output;
-  });
+  let preflight;
+  let outcomes;
+  let hold;
+  sampleLoad();
+  const sampler = setInterval(sampleLoad, 15_000).unref();
+  try {
+    preflight = await runPreflight(out);
+    outcomes = await runWaves(
+      preflight,
+      waves,
+      async (job) => {
+        console.log(`Starting ${job.id}`);
+        const output = await runAttempts({
+          job,
+          out,
+          retry: mode === "full",
+          run: (root) =>
+            lanes.get(job.kind)({ out: root, job, fixture, seedDir: values["seed-dir"] }),
+        });
+        console.log(`${job.id}: ${output.status}${output.reason ? ` (${output.reason})` : ""}`);
+        return output;
+      },
+      (results, completed) => {
+        writeJson(out, "progress", { head, outcomes: completed });
+        if (mode !== "full") return false;
+        hold = results
+          .filter(
+            ({ lane, status, grades = {} }) =>
+              lane.startsWith("LT-") &&
+              status !== "passed" &&
+              (!Object.keys(grades).length ||
+                ["a", "b", "c", "d", "e", "g"].some((item) => grades[item]?.ok !== true)),
+          )
+          .map(({ lane }) => lane);
+        return hold.length > 0;
+      },
+    );
+  } finally {
+    clearInterval(sampler);
+    sampleLoad();
+  }
   const campaign = mode === "full" && preflight.ok ? gradeCampaign(outcomes) : undefined;
-  writeReport(out, { head, mode, preflight, load: { start, end: hostLoad() }, outcomes, campaign });
+  writeReport(out, {
+    head,
+    mode,
+    preflight,
+    load: { start, end: hostLoad() },
+    outcomes,
+    campaign,
+    hold,
+    wallMs: performance.now() - started,
+  });
   if (!preflight.ok)
     console.error(`Preflight failed: ${preflight.failure.detail ?? preflight.failure.status}`);
   for (const { lane, status, reason } of outcomes) {

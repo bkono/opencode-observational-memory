@@ -106,11 +106,21 @@ export async function withEval(
         const admission = await api("POST", `/api/session/${id}/prompt`, { text });
         await archiveSession(api, id);
         const settled = await waitForIdle(api, id);
-        assert.equal(
-          settled.outcome,
-          "succeeded",
-          `Primary ${modelName(expected)} ${settled.outcome}`,
-        );
+        if (settled.outcome !== "succeeded") {
+          const rows = await readMessages(api, id);
+          const start = rows.findLastIndex(({ id }) => id === admission.id);
+          const providerError =
+            start === -1
+              ? undefined
+              : rows.slice(start).findLast(({ type, error }) => type === "assistant" && error)
+                  ?.error;
+          throw Object.assign(
+            new Error(
+              `Primary ${modelName(expected)} ${settled.outcome}${providerError ? `: ${providerError.message}` : ""}`,
+            ),
+            { providerError },
+          );
+        }
         assert.equal(modelName(settled.model), modelName(expected));
         assert.ok(settled.time.archived, "Eval session was unarchived");
         return admission.id;

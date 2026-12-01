@@ -97,7 +97,10 @@ test("schedules only the requested smoke jobs and never launches one after faile
 });
 
 test("keeps the full trial counts distinct from the smoke", () => {
-  const jobs = planWaves("full").flat();
+  const waves = planWaves("full");
+  expect(waves[1].map(({ id }) => id)).toEqual(["LT-openai", "LT-claude", "G"]);
+  expect(waves[2].every(({ kind }) => kind === "H")).toBe(true);
+  const jobs = waves.flat();
   const count = (kind, provider, om) =>
     jobs.filter(
       (job) =>
@@ -111,6 +114,21 @@ test("keeps the full trial counts distinct from the smoke", () => {
   expect(count("H", "claude-agent", "off")).toHaveLength(2);
   expect(count("RULE", "openai").map(({ trials }) => trials)).toEqual([8, 8, 8]);
   expect(count("RULE", "claude-agent").map(({ trials }) => trials)).toEqual([6]);
+});
+
+test("records a wave before holding later evidence at a predicate checkpoint", async () => {
+  const sent = [];
+  const outcomes = await runWaves(
+    { ok: true },
+    [[{ id: "lt" }], [{ id: "h" }]],
+    (job) => {
+      sent.push(job.id);
+      return { status: "failed" };
+    },
+    (wave, all) => wave[0].lane === "lt" && all.length === 1,
+  );
+  expect(sent).toEqual(["lt"]);
+  expect(outcomes.map(({ lane }) => lane)).toEqual(["lt"]);
 });
 
 test("writes private reports with preflight and graded lane numbers", () => {
