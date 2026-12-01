@@ -134,6 +134,7 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F48 | A reasoning-only assistant row can disappear from model input when its native metadata is unavailable, then reappear before rows OM has indexed. Fork copies still follow stored row sequence. | R `core/src/session/runner/to-llm-message.ts:184-225`, `core/src/session/projector.ts:199-233` |
 | F49 | Native history search with `sessionID` filters to that exact session. Searching a fork's ancestor cannot find messages added only to the fork. | R `core/src/session/search.ts:214,559-566` |
 | F50 | Under 13 parallel live lanes, first-hook spikes came from awaited OpenCode calls, not OM work. At a one-minute load average of 8 to 16 on 10 CPUs, `ctx.session.get` or `ctx.session.context` took 17 to 46 ms. OM CPU time stayed at or below 15 ms, and OM lock waits stayed below 0.02 ms. | L `~/.local/state/opencode-om/phase4-probe-9f21d2d/summary.json` |
+| F51 | On v2.4.3, a commit-time compaction hook sees one running row. Its `reason` is `manual` for manual compaction and `auto` for ceiling, overflow, or provider-switch compaction. The background hook sees no running row. Reuse does not call the hook again. | L [S7](../spike/s7-native/README.md), `s7/run-HJpLF3/` |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -363,6 +364,7 @@ Evidence directories are under `~/.local/state/opencode-om/spikes/`. Each spike'
 | S4 | **Partial.** Stored-row mapping is exact on full, `before`, nested, in-flight and compacted forks, but only through `seq` read with direct SQL, which plugins lack. Revert commit was delivered once to the owner and also to another location. Context absence is not deletion. Revert-before-next-hook ordering is unproven. Fork parity after compaction and revert ordering are gated on phase-4 tests (F31, F32, §6.2, §6.8). | `spike/s4-fork-revert/README.md`, `s4/run-21hrMl/` |
 | S5 | **Pass; D7 stands.** On openai observers, folded `generate.text` matched or beat the Effect system path on mean facts (terra 16.25 against 15.67, luna 14.42 against 12.83 of 17); both placements have low outliers. The Haiku system arm is withdrawn (the observer prompt likely never reached Haiku). Slice latency p50/p95: terra 5.7/9.6 s, luna 7.1/10.2 s, `claude-agent/haiku` 4.8/7.9 s. First-call `ModelNotFoundError` (F29). Calibration via step-to-step slope (F30, §6.5). | `spike/s5-observer/README.md`, `s5/run1/`, `s5/slices1/`, `s5-first-call/`, `s1-d9/run1/calibration.json` |
 | S6 | **Pass.** History load adds 3 ms (200k) to 7 to 10 ms p50, 13 ms p95 (2M stored tokens); OM-triggered compaction not needed for v1 (F35). | `spike/s6-load/README.md`, `s6/run-EuR7I2/`, `s6/run-iFUgEX/` |
+| S7 | **L4a decided: text everywhere** (lock L10, P5-11). Native replay worked on the writing model in C1 to C3 and C5b. Background reuse lost rows, Claude Agent flattened the request, a different compaction model caused a loop, and switching away from the writing provider reopened raw history. The running-row discriminator held (F51). | [S7 results](../spike/s7-native/README.md), `s7/run-HJpLF3/` |
 
 ### 7.2 D9: behavioral A/B result
 
@@ -424,6 +426,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | P5-8 | Keep `generate` read-only. Apply a matching unpublished preparation in memory. Pass the request through raw and trace `generate-raw` if a rewind or fork seed is needed. | Write records from the `generate` hook. | Small. |
 | P5-9 | Keep warming activity as per-session `lastShapedGenerate {at, providerID, id}` in memory. Restart loses it. | Persist every warming ping. | Small. |
 | P5-10 | Keep the prepare, ordinary request, then reuse gate as a fake-host test and a probe-only live lane (L14). It needs background precompute, which D14 forbids. | Drop the gate. | Not applicable. |
+| P5-11 | L4a resolved in L10. Use a text `summary` and `metadata.keepID` on every compaction. On that turn, B33 does not hold. The `preparation.mode` field stays in v1 and OM writes `"text"`. | Use native windows for same-model commit-time hooks except on Claude Agent. Switching providers would reopen raw history and could cause another compaction. | Additive. Native support can use the existing `mode` field without changing the format. |
 
 ## 11. Risks
 
