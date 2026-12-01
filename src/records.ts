@@ -47,15 +47,30 @@ const reflection = envelope.extend({
 });
 export type ReflectionRecord = z.infer<typeof reflection>;
 
+const preparation = envelope.extend({
+  kind: z.literal("preparation"),
+  id: z.string(),
+  keep: z.string(),
+  keepID: z.string(),
+  chunkIds: ids,
+  checkpoint: z.string().optional(),
+  base: z.string().optional(),
+  mode: z.enum(["text", "native"]),
+  kept: z.array(indexEntry).readonly(),
+});
+export type PreparationRecord = z.infer<typeof preparation>;
+
 const data = z.discriminatedUnion("kind", [
   chunk,
   reflection,
+  preparation,
   envelope.extend({ kind: z.literal("discard"), chunkIds: ids }),
   envelope.extend({
     kind: z.literal("activation"),
     chunkIds: ids,
     exempt: ids,
     trigger: z.enum(["threshold", "ttl", "provider_change", "block", "compaction"]),
+    preparation: z.string().optional(),
   }),
 ]);
 
@@ -84,7 +99,7 @@ type UnknownRecord = Envelope & { kind: "unknown"; value: Json };
 export type DataRecord = z.infer<typeof data> | UnknownRecord;
 export type OmRecord = DataRecord | z.infer<typeof rewind> | ForkRecord;
 
-const known = new Set(["chunk", "reflection", "activation", "discard", "fork", "rewind"]);
+const known = new Set(["chunk", "reflection", "activation", "discard", "preparation"]);
 const kindHeader = envelope.extend({ kind: z.string() });
 
 export function parseRecord(value: unknown): OmRecord | undefined {

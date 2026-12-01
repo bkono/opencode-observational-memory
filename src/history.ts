@@ -5,6 +5,20 @@ export interface Row {
   readonly id: string;
   readonly type: string;
   readonly created: number;
+  readonly checkpoint?: {
+    readonly status: "running" | "failed" | "completed";
+    readonly preparation?: string;
+  };
+}
+
+export function matchingPreparation(snapshot: MemorySnapshot, rows: readonly Row[]) {
+  const { preparation, aliases } = snapshot;
+  const first = rows[0];
+  if (!preparation || preparation.published || first?.checkpoint?.status !== "completed") return;
+  const id = aliases.get(first.id) ?? first.id;
+  if (id === preparation.base || first.checkpoint.preparation !== preparation.id) return;
+  if (preparation.checkpoint !== undefined && id !== preparation.checkpoint) return;
+  return preparation;
 }
 
 const fingerprint = (type: string, created: number) => `${type}:${created}`;
