@@ -279,6 +279,40 @@ test("§6.7 gate 2/B56/L9: prepare then cancel writes no activation and leaves c
   expect(activations(f)).toMatchObject([{ trigger: "ttl" }]);
 });
 
+test("B60: compacting clears after a cancelled compaction", async () => {
+  const f = fixture({ observer: { available: () => true, run: async () => observed } });
+  f.user(bulk(3_000));
+  f.assistant();
+  f.user(bulk(2_100));
+  const result = await f.compact("cancelled-checkpoint");
+  expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+  f.finishCompaction("cancelled-checkpoint");
+
+  expect.soft((await f.status(SID)).work.compacting).toBe(false);
+  f.user("Continue after cancellation");
+  await f.send();
+  expect((await f.store.read(SID)).preparation).toMatchObject({ published: false });
+  expect((await f.status(SID)).work.compacting).toBe(false);
+});
+
+test("B60: compacting is false after a restart with an unpublished preparation", async () => {
+  const storage = memoryStorage();
+  const first = fixture({
+    storage,
+    observer: { available: () => true, run: async () => observed },
+  });
+  first.user(bulk(3_000));
+  first.assistant();
+  first.user(bulk(2_100));
+  const result = await first.compact("unpublished-checkpoint");
+  expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+  await first.dispose();
+
+  const restarted = fixture({ storage });
+  expect((await restarted.store.read(SID)).preparation).toMatchObject({ published: false });
+  expect((await restarted.status(SID)).work.compacting).toBe(false);
+});
+
 test.each([{}, { omPreparation: "other" }])(
   "§6.7/B55: a new checkpoint with different or absent omPreparation settles without activation (%o)",
   async (metadata) => {

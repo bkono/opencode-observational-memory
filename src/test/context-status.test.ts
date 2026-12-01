@@ -133,7 +133,7 @@ test("B60: a compaction failure survives a shape and clears when compaction prep
   const result = await prepare;
   expect(result?.metadata?.omPreparation).toBeDefined();
   const prepared = await f.status(SID);
-  expect(prepared.work.compacting).toBe(true);
+  expect(prepared.work.compacting).toBe(false);
   expect(prepared.lastFailure).toBeUndefined();
   f.finishCompaction("prepared", result?.metadata);
   f.user("After compaction");

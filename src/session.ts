@@ -297,7 +297,6 @@ export class Session {
   private statusSnapshot?: MemorySnapshot;
   private counts?: Pick<OmStatus, "pendingTokens" | "unbufferedTokens">;
   private cacheTtlMs?: number;
-  private settledPreparation?: string;
 
   constructor(
     private readonly id: SessionID,
@@ -566,7 +565,6 @@ export class Session {
       ...boundary,
       anchor: snapshot.aliases.get(checkpoint.id) ?? checkpoint.id,
     });
-    this.settledPreparation = match.id;
     if (saved.preparation?.published)
       this.deps.traced(this.id, {
         event: "published",
@@ -861,7 +859,7 @@ export class Session {
   }
 
   async statusFacts() {
-    const { engine, readOnly, preparation } = await this.readStatusSnapshot();
+    const { engine, readOnly } = await this.readStatusSnapshot();
     const observation = this.observation;
     const work: OmStatus["work"] = {
       ...(observation.kind !== "idle" && {
@@ -872,11 +870,7 @@ export class Session {
           observingTokens: observation.tokens,
         }),
       ...(this.reflection.kind !== "idle" && { reflecting: this.reflection.kind }),
-      compacting:
-        this.preparing !== undefined ||
-        Boolean(
-          preparation && !preparation.published && preparation.id !== this.settledPreparation,
-        ),
+      compacting: this.preparing !== undefined,
     };
     return {
       pendingTokens: this.counts?.pendingTokens ?? null,
