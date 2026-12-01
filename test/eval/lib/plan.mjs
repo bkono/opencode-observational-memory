@@ -13,7 +13,13 @@ const G = { kind: "G", id: "G" };
 
 export function planWaves(mode) {
   const lat = { kind: "LAT", id: "LAT", smoke: mode === "smoke" };
+  const lt = [
+    { kind: "LT", id: "LT-openai", model: OPENAI },
+    { kind: "LT", id: "LT-claude", model: CLAUDE },
+  ];
   if (mode === "preflight") return [];
+  if (mode === "lat") return [[{ ...lat, forceSynthetic: true }]];
+  if (mode === "lt") return [lt];
   if (mode === "smoke")
     return [[lat], [G], [h(OPENAI, "off", 1), h(OPENAI, "on", 1), h(CLAUDE, "on", 1)]];
   const counts = [
@@ -28,11 +34,7 @@ export function planWaves(mode) {
   const rule = (name, model, trials) => ({ kind: "RULE", id: name, model, trials });
   return [
     [lat],
-    [
-      { kind: "LT", id: "LT-openai", model: OPENAI },
-      { kind: "LT", id: "LT-claude", model: CLAUDE },
-      G,
-    ],
+    [...lt, G],
     pages,
     [...[1, 2, 3].map((seed) => rule(`openai-${seed}`, OPENAI, 8)), rule("claude-1", CLAUDE, 6)],
   ];

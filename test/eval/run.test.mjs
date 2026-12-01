@@ -12,7 +12,18 @@ test("requires an explicit run mode before considering real provider calls", () 
     encoding: "utf8",
   });
   expect(result.status).toBe(1);
-  expect(result.stderr).toContain("--preflight-only, --smoke, or --full");
+  expect(result.stderr).toContain("--preflight-only, --smoke, --full, --lt-only, or --lat-only");
+});
+
+test("selects only the requested targeted rerun", () => {
+  expect(
+    planWaves("lt")
+      .flat()
+      .map(({ id }) => id),
+  ).toEqual(["LT-openai", "LT-claude"]);
+  expect(planWaves("lat").flat()).toEqual([
+    { id: "LAT", kind: "LAT", smoke: false, forceSynthetic: true },
+  ]);
 });
 
 test("writes a failed preflight report from the base catalog and stops before Haiku", () => {

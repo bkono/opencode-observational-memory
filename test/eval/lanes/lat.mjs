@@ -1,31 +1,16 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gradeLatency } from "../grade/latency.mjs";
 import { writeJson } from "../lib/files.mjs";
+import { copyLatencyHistory } from "../lib/lat-db.mjs";
 import { until } from "../lib/preflight.mjs";
 import { databasePath, startServer } from "../lib/server.mjs";
 
 const plugin = fileURLToPath(new URL("../plugin/lat", import.meta.url));
 const pluginID = "opencode-om.eval.row-facts";
 const MiB = 1024 ** 2;
-
-async function recentIDs(copy, limit) {
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(copy, { readOnly: true });
-  try {
-    return db
-      .prepare(
-        "SELECT id FROM session_v2 s WHERE EXISTS (SELECT 1 FROM session_message m WHERE m.session_id = s.id) ORDER BY s.time_updated DESC LIMIT ?",
-      )
-      .all(limit)
-      .map(({ id }) => id);
-  } finally {
-    db.close();
-  }
-}
 
 async function seedAttachments(copy, sessionID) {
   const { DatabaseSync } = await import("node:sqlite");
@@ -67,14 +52,6 @@ export default async function runLatency({ out, job }) {
   let failure;
   let useSynthetic = false;
   try {
-    execFileSync("sqlite3", [
-      "-readonly",
-      databasePath(),
-      `.backup "${copy.replaceAll('"', '\\"')}"`,
-    ]);
-    chmodSync(copy, 0o600);
-    const ids = await recentIDs(copy, job.smoke ? 1 : 200);
-    if (!ids.length) throw new Error("The private DB copy has no sessions to measure");
     writeJson(config, "opencode", {
       plugins: [{ package: plugin }],
       snapshots: false,
@@ -84,7 +61,7 @@ export default async function runLatency({ out, job }) {
       dir: scratch,
       project,
       config,
-      env: { OPENCODE_DB: copy, XDG_DATA_HOME: join(scratch, "data") },
+      env: { HOME: scratch, OPENCODE_DB: copy, XDG_DATA_HOME: join(scratch, "data") },
     });
     const locate = new URLSearchParams({ "location[directory]": project });
     const registered = await until(async () => {
@@ -92,6 +69,9 @@ export default async function runLatency({ out, job }) {
       return plugins.some(({ id, state }) => id === pluginID && state.status === "active");
     }, 30_000);
     if (!registered) throw new Error("Latency probe plugin did not register");
+    chmodSync(copy, 0o600);
+    const ids = await copyLatencyHistory(databasePath(), copy, job.smoke ? 1 : 200);
+    if (!ids.length) throw new Error("The private DB copy has no sessions to measure");
     const measure = async (sessionID) => {
       const { output } = await host.api("POST", `/api/rpc/${pluginID}/measure?${locate}`, {
         input: { sessionID },
@@ -107,7 +87,7 @@ export default async function runLatency({ out, job }) {
       }
     }
     useSynthetic = !job.smoke && large < 5;
-    if (useSynthetic) {
+    if (useSynthetic || job.forceSynthetic) {
       const { id } = await host.api("POST", "/api/session", {
         title: "Synthetic latency attachments",
         location: { directory: project },

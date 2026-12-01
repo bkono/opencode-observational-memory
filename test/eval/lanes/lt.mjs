@@ -1,42 +1,24 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { estimateTokenCount } from "tokenx";
-import { createProjection, timeFormats } from "../../../src/projection.ts";
 import { PLUGIN_ID } from "../../../src/server.ts";
-import { replay } from "../../../src/store.ts";
 import { parseObserverOutput } from "../../../src/upstream/observer-agent.ts";
-import { gradeClaude, gradeOpenAI } from "../grade/a.mjs";
-import { gradeHooks } from "../grade/b.mjs";
-import { gradeCompaction } from "../grade/c.mjs";
-import { gradeChildren } from "../grade/d.mjs";
-import { gradeForkRevert } from "../grade/e.mjs";
-import { gradeProviders } from "../grade/g.mjs";
 import {
   captureClaudeCompaction,
   listClaudeTranscripts,
   pollClaudeRecords,
 } from "../lib/claude-sync.mjs";
-import {
-  contextPairs,
-  finalText,
-  gradeCheckpointRows,
-  joinClaude,
-  joinOpenAI,
-  recordChanges,
-  turnRows,
-} from "../lib/evidence.mjs";
+import { recordChanges } from "../lib/evidence.mjs";
 import { writeJson } from "../lib/files.mjs";
 import { dumpMemory } from "../lib/kv-dump.mjs";
 import { CLAUDE, OPENAI } from "../lib/preflight.mjs";
 import { databasePath, hostLoad, waitForIdle } from "../lib/server.mjs";
 import { withEval } from "../lib/session.mjs";
+import { afterMarker, beforeMarker, regrade } from "../regrade.mjs";
 import { countPages, installPages, recallPage } from "./h.mjs";
 
-const beforeMarker = "CEDAR-LANTERN-8421";
-const afterMarker = "MARBLE-KITE-3956";
 const quiet = "Reply READY. Do not use tools.";
 const millis = () => performance.timeOrigin + performance.now();
 
@@ -82,14 +64,6 @@ export function loadSeed(
   return seed;
 }
 
-function blockSha(snapshot, at) {
-  const project = createProjection(timeFormats("UTC").day);
-  const result = project({ entries: [], unitsById: new Map() }, snapshot, at);
-  const part = result.messages[0]?.content[0];
-  if (part?.type === "text")
-    return createHash("sha256").update(JSON.stringify(part.text)).digest("hex");
-}
-
 function memory(sessionID) {
   return dumpMemory({ dbPath: databasePath(), pluginID: PLUGIN_ID, sessionID });
 }
@@ -102,20 +76,20 @@ async function childEvidence(host, parent, model) {
     if (id !== parent && (await host.api("GET", `/api/session/${id}`)).parentID === parent)
       children.add(id);
   }
-  const requests = [...children].flatMap((id) => contextPairs(host.trace("context-pre"), post, id));
-  const agent = requests.find(({ post }) => post)?.post.agent;
-  let offToolNames;
+  const pre = host.trace("context-pre");
+  const agent = [...children]
+    .map((id) => post.find(({ sessionID }) => sessionID === id))
+    .find(Boolean)?.agent;
+  let off;
   if (agent) {
     const control = await host.create();
     const child = await host.create({ parentID: control, agent });
     host.markOff(control);
     host.markOff(child);
     await host.send(child, quiet, model);
-    offToolNames = host
-      .trace("context-post")
-      .find(({ sessionID }) => sessionID === child)?.toolNames;
+    off = host.trace("context-post").find(({ sessionID }) => sessionID === child);
   }
-  return gradeChildren({ requests, offToolNames });
+  writeJson(host.dir, "child-context", { ids: [...children], pre, post, off });
 }
 
 async function forkAndRevert(host, id, before, boundary, model) {
@@ -126,67 +100,30 @@ async function forkAndRevert(host, id, before, boundary, model) {
     "What are the pre-cut marker and the post-cut marker? If a marker is absent, answer UNKNOWN for it.",
     model,
   );
-  const answer = finalText(turnRows(await host.messages(fork), admission));
-  const forkPost = host.trace("context-post").find(({ sessionID }) => sessionID === fork);
-  const recall = {
-    beforeAnswered: answer.includes(beforeMarker),
-    afterAnswered: answer.includes(afterMarker),
-  };
-  const forkEvidence = {
-    expectedSha: blockSha(before.snapshot, forkPost?.at ?? Date.now()),
-    blockSha: forkPost?.memorySha,
-    expectedRecords: before.snapshot.live,
-    replayedRecords: forked.snapshot.live,
-  };
+  writeJson(host.dir, "rows-fork", await host.messages(fork));
+  const post = host.trace("context-post").find(({ sessionID }) => sessionID === fork);
   const current = await memory(id);
+  const records = { counted: before.records, source: current.records, fork: forked.records };
+  writeJson(host.dir, "kv-dump", records);
+  writeJson(host.dir, "fork-context", { admission, post });
   const reflection = current.records.find(({ kind }) => kind === "reflection");
-  if (!reflection?.anchor) return gradeForkRevert({ fork: forkEvidence, recall });
-  const cut = current.snapshot.index.pos.get(reflection.anchor);
-  if (cut === undefined) return gradeForkRevert({ fork: forkEvidence, recall });
-  const expectedRecords = current.snapshot.live.filter(
-    ({ anchor }) =>
-      anchor === undefined || (current.snapshot.index.pos.get(anchor) ?? Infinity) < cut,
-  );
-  const expected = replay(expectedRecords);
-  const canonical = ({ id: rowID }) => current.snapshot.aliases.get(rowID) ?? rowID;
-  const beforeRows = (await host.messages(id)).map(canonical);
+  if (!reflection?.anchor || !current.snapshot.index.pos.has(reflection.anchor)) return;
+  writeJson(host.dir, "rows-revert-before", await host.messages(id));
   await host.api("POST", `/api/session/${id}/revert/stage`, {
     messageID: reflection.anchor,
     files: false,
   });
   await host.api("POST", `/api/session/${id}/revert/commit`);
-  const afterRows = new Set((await host.messages(id)).map(canonical));
-  const deletedUnitIds = beforeRows.filter((rowID) => !afterRows.has(rowID));
+  writeJson(host.dir, "rows-revert-after", await host.messages(id));
   const oldCall =
     host.trace("context-post").findLast(({ sessionID }) => sessionID === id)?.call ?? 0;
   await host.send(id, quiet, model);
   const actual = await memory(id);
-  const rewind = actual.records.find(
-    ({ kind, seq, to }) =>
-      kind === "rewind" && seq >= current.snapshot.nextSeq && to === reflection.anchor,
-  );
   const rewound = host
     .trace("context-post")
     .find(({ sessionID, call }) => sessionID === id && call > oldCall);
-  writeJson(host.dir, "kv-dump", {
-    source: current.records,
-    fork: forked.records,
-    reverted: actual.records,
-    rewindSeq: rewind?.seq,
-    deletedUnitIds,
-  });
-  return gradeForkRevert({
-    fork: forkEvidence,
-    revert: {
-      expectedSha: blockSha(expected, rewound?.at ?? Date.now()),
-      blockSha: rewound?.memorySha,
-      expectedRecords,
-      records: actual.records,
-      rewindSeq: rewind?.seq,
-      deletedUnitIds,
-    },
-    recall,
-  });
+  writeJson(host.dir, "kv-dump", { ...records, reverted: actual.records });
+  writeJson(host.dir, "fork-context", { admission, post, rewound });
 }
 
 export default async function runLongTask({ out, job, fixture, seedDir }) {
@@ -243,15 +180,14 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
       try {
         await host.send(id, `Remember this pre-cut marker: ${beforeMarker}. ${quiet}`);
         const count = await countPages(host, id, fixture);
-        const changes = () => recordChanges(host.trace(), id);
-        const trace = () => host.trace().filter(({ sessionID }) => sessionID === id);
-        const requests = () =>
-          host.trace("model-requests").filter(({ sessionID }) => sessionID === id);
         const countedAt = millis();
+        writeJson(dir, "rows-count", count.rows);
         const before = await memory(id);
         const recallStartedAt = millis();
         const recall = await recallPage(host, id, count.calls);
-        const d = await childEvidence(host, id, model);
+        writeJson(dir, "rows-recall", recall.rows);
+        writeJson(dir, "recall-context", recall.evidence);
+        await childEvidence(host, id, model);
         const branches = await captureClaudeCompaction({
           configDir,
           ids: nativeIDs(),
@@ -260,18 +196,13 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
             await waitForIdle(host.api, id);
           },
         });
-        const manual = await host.messages(id);
+        writeJson(dir, "rows-manual", await host.messages(id));
         await host.send(id, `Remember this post-cut marker: ${afterMarker}. ${quiet}`);
-        const e = await forkAndRevert(host, id, before, recall.prompt, model);
+        await forkAndRevert(host, id, before, recall.prompt, model);
         await host.api("POST", `/api/session/${id}/model`, { model: destination });
         const switchedAt = Date.now();
         await host.send(id, quiet, destination);
-        const rows = await host.messages(id);
-        const checkpoints = new Map(
-          [...gradeCheckpointRows(manual, id), ...gradeCheckpointRows(rows, id, switchedAt)].map(
-            (row) => [row.id, row],
-          ),
-        );
+        writeJson(dir, "rows-switch", await host.messages(id));
         controller.abort();
         const watchError = await collect;
         if (watchError) throw watchError;
@@ -287,55 +218,26 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
             [...transcripts, ...branches].map((row) => [row.claudeSessionID, row]),
           ).values(),
         ];
-        const deltas = host.trace("compaction-deltas");
-        const c = gradeCompaction({
-          modelRequests: requests(),
-          checkpoints: [...checkpoints.values()],
-          trace: trace(),
-          wire: host.trace("wire").filter(({ sessionID }) => sessionID === id),
-          deltas: deltas.filter(({ sessionID }) => sessionID === id),
-          deltaCaptureOk: !deltas.some(({ type }) => type === "capture-error"),
-          claudeBranches: transcriptEvidence.filter(({ compaction }) => compaction),
+        const trace = host.trace();
+        writeJson(dir, "lt-traces", {
+          trace,
+          requests: host.trace("model-requests"),
+          context: host.trace("context-post"),
+          wire: host.trace("wire"),
+          received: host.trace("wire-receive"),
+          deltas: host.trace("compaction-deltas"),
         });
-        const context = host.trace("context-post").filter(({ sessionID }) => sessionID === id);
-        const post = context.filter(({ at }) => at <= countedAt);
-        const sampleCutoff = context.find(({ at }) => at > countedAt)?.at ?? recallStartedAt;
-        const primaryCalls = new Set(
-          requests()
-            .filter(
-              ({ kind, model, at }) =>
-                kind === "primary" && model.providerID === CLAUDE.providerID && at <= countedAt,
-            )
-            .map(({ call }) => call),
-        );
-        const a = isClaude
-          ? gradeClaude(
-              joinClaude({
-                samples: samples.filter(({ at }) => at < sampleCutoff),
-                changes: changes(),
-                rows: manual,
-                primary: post.filter(({ call }) => primaryCalls.has(call)),
-              }),
-            )
-          : gradeOpenAI(
-              joinOpenAI({
-                sessionID: id,
-                post,
-                requests: requests().filter(({ at }) => at <= countedAt),
-                wire: host.trace("wire"),
-                received: host.trace("wire-receive"),
-                rows: manual.filter(({ time }) => time.created <= countedAt),
-                changes: changes(),
-              }),
-            );
-        if (isClaude) {
-          writeJson(dir, "claude-records", { samples, transcripts: transcriptEvidence });
-        }
-        const hooks = trace().filter(({ event }) => event === "hook");
-        const b = gradeHooks(hooks, { ...load, end: hostLoad() });
-        const g = gradeProviders(trace());
-        const grades = { a, b, c, d, e, f: recall.grade, g };
-        const counts = changes();
+        writeJson(dir, "lt-input", {
+          sessionID: id,
+          provider: model.providerID,
+          countedAt,
+          recallStartedAt,
+          switchedAt,
+          load: { ...load, end: hostLoad() },
+        });
+        writeJson(dir, "claude-records", { samples, transcripts: transcriptEvidence });
+        const grades = regrade(dir);
+        const counts = recordChanges(trace, id);
         const activations = Math.max(
           0,
           counts.filter(({ kind }) => kind === "activation").length - 1,
@@ -346,11 +248,10 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
           count.grade.status === "pass" &&
           activations >= 2 &&
           reflections >= 1;
-        writeJson(dir, "messages", rows);
         writeJson(dir, "grade-h", count.grade);
         for (const [name, grade] of Object.entries(grades)) writeJson(dir, `grade-${name}`, grade);
         const summary = {
-          status: !measured ? "failed" : a.ok === null ? "ungraded" : "passed",
+          status: !measured ? "failed" : grades.a.ok === null ? "ungraded" : "passed",
           grades,
           activations,
           reflections,

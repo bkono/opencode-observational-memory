@@ -44,16 +44,21 @@ export function gradeLatency(samples) {
     start = end;
   }
   const p95Rank = Math.ceil(points.length * 0.95);
-  const bucket95 = deciles.find(
-    ({ decile }) => Math.ceil((points.length * decile) / 10) >= p95Rank,
+  const p95AttachmentBytes = points[p95Rank - 1]?.bytes ?? null;
+  const p95MsAtP95AttachmentBytes = nearestRank(
+    points
+      .filter(({ bytes }) => bytes === p95AttachmentBytes)
+      .map(({ ms }) => ms)
+      .sort((a, b) => a - b),
+    0.95,
   );
   return {
     samples: points.length,
     rejected: samples.length - points.length,
     fit: ols(points),
     deciles,
-    p95AttachmentBytes: points[p95Rank - 1]?.bytes ?? null,
-    p95MsAtP95AttachmentBytes: bucket95?.p95Ms ?? null,
-    needsRowEvents: bucket95 ? bucket95.p95Ms >= 50 : null,
+    p95AttachmentBytes,
+    p95MsAtP95AttachmentBytes,
+    needsRowEvents: p95MsAtP95AttachmentBytes === null ? null : p95MsAtP95AttachmentBytes >= 50,
   };
 }

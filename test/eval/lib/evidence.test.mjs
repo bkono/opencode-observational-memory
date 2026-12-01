@@ -107,7 +107,7 @@ test.each([
   ["unattributable", 19, [{ at: 18, kind: "activation" }], null],
   ["fresh-or-changed", 21, [{ at: 18, kind: "activation" }], true],
   ["fresh-or-changed", 21, [], false],
-  ["unattributable", 21, [{ at: 21.5, kind: "activation" }], null],
+  ["unattributable", 21, [{ at: 21.5, kind: "activation" }], false],
 ])(
   "attributes Claude native IDs using capture-post timestamps (%s)",
   (kind, since, changes, ok) => {

@@ -39,7 +39,9 @@ export function gradeCompaction({
       unmatched.push(id);
     }
   }
-  const missingTriggers = matchedTriggers.has("manual") ? [] : ["manual"];
+  const missingTriggers = ["manual", "provider-switch"].filter(
+    (trigger) => !matchedTriggers.has(trigger),
+  );
   return {
     ok:
       modelRequests.length > 0 &&

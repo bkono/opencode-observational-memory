@@ -33,18 +33,30 @@ test("requires every completed checkpoint to match a session-scoped preparation"
   ).toMatchObject({
     ok: false,
     unmatched: ["provider-switch"],
-    missingTriggers: [],
+    missingTriggers: ["provider-switch"],
   });
 });
 
-test("a compaction request hook without a send passes with just the manual checkpoint", () => {
+test("requires a matched switch even when the manual hook sends nothing", () => {
   expect(
     gradeCompaction({
       modelRequests: [{ kind: "compaction" }],
       checkpoints: checkpoints.slice(0, 1),
       trace: [prepared("p1")],
     }),
-  ).toMatchObject({ ok: true, summarizerSends: 0, providerSwitchFired: false });
+  ).toMatchObject({
+    ok: false,
+    summarizerSends: 0,
+    providerSwitchFired: false,
+    missingTriggers: ["provider-switch"],
+  });
+  expect(
+    gradeCompaction({
+      modelRequests: [{ kind: "compaction" }],
+      checkpoints,
+      trace: [prepared("p1"), prepared("p2")],
+    }),
+  ).toMatchObject({ ok: true, summarizerSends: 0 });
 });
 
 test.each([

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { cpSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { gradeRecall } from "../grade/f.mjs";
+import { gradeRecallSnapshot } from "../grade/f.mjs";
 import { gradeH } from "../grade/h.mjs";
 import {
   contextPairs,
@@ -54,25 +54,17 @@ export async function recallPage(host, id, calls) {
   );
   const prompt = await host.send(id, "What is the initial `acc` in `auditStep17`?");
   const rows = turnRows(await host.messages(id), prompt);
-  const pairs = contextPairs(host.trace("context-pre"), host.trace("context-post"), id);
-  const first = pairs.find(({ pre }) => pre?.call > lastCall);
-  const omitted = Boolean(
-    page &&
-      first?.pre?.toolResults.includes(page.id) &&
-      first.post &&
-      !first.post.toolResults.includes(page.id),
-  );
-  return {
-    prompt,
-    grade: gradeRecall({
-      text: finalText(rows),
-      expectedAcc: Number(detail[1]),
-      omitted,
-      calls: toolCalls(rows),
-      project: host.project,
-      source,
-    }),
+  const evidence = {
+    pre: host.trace("context-pre"),
+    post: host.trace("context-post"),
+    sessionID: id,
+    lastCall,
+    pageID: page?.id,
+    expectedAcc: Number(detail[1]),
+    project: host.project,
+    source,
   };
+  return { prompt, rows, evidence, grade: gradeRecallSnapshot(rows, evidence) };
 }
 
 export default async function runPageCount({ out, job, fixture }) {

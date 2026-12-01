@@ -38,6 +38,8 @@ async function run() {
       "preflight-only": { type: "boolean" },
       smoke: { type: "boolean" },
       full: { type: "boolean" },
+      "lt-only": { type: "boolean" },
+      "lat-only": { type: "boolean" },
       out: { type: "string" },
       "seed-dir": { type: "string" },
     },
@@ -46,11 +48,15 @@ async function run() {
     preflight: values["preflight-only"],
     smoke: values.smoke,
     full: values.full,
+    lt: values["lt-only"],
+    lat: values["lat-only"],
   })
     .filter(([, selected]) => selected)
     .map(([mode]) => mode);
   if (modes.length !== 1)
-    throw new Error("Choose exactly one of --preflight-only, --smoke, or --full");
+    throw new Error(
+      "Choose exactly one of --preflight-only, --smoke, --full, --lt-only, or --lat-only",
+    );
   const [mode] = modes;
   process.umask(0o077);
   const started = performance.now();
@@ -98,7 +104,8 @@ async function run() {
   sampleLoad();
   const sampler = setInterval(sampleLoad, 15_000).unref();
   try {
-    preflight = await runPreflight(out);
+    preflight =
+      mode === "lat" || mode === "lt" ? { ok: true, skipped: true } : await runPreflight(out);
     outcomes = await runWaves(
       preflight,
       waves,
@@ -107,7 +114,7 @@ async function run() {
         const output = await runAttempts({
           job,
           out,
-          retry: mode === "full",
+          retry: mode === "full" || mode === "lt",
           run: (root) =>
             lanes.get(job.kind)({ out: root, job, fixture, seedDir: values["seed-dir"] }),
         });

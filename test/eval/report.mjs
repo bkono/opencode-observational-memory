@@ -30,7 +30,7 @@ function predicate(summary) {
           b: () =>
             `${grade.measured} hooks; p50/p95/max ${[grade.p50, grade.p95, grade.max].map((value) => value?.toFixed(2) ?? "n/a").join("/")} ms; ${grade.blockedBelowBackstop.length} blocking`,
           c: () =>
-            `at least ${grade.summarizerSends} summarizer sends; ${grade.completed} checkpoints; ${grade.unmatched.length} unmatched${grade.missingTriggers.length ? "; missing manual checkpoint" : ""}${grade.deltaCaptureOk === false ? "; delta capture failed" : ""}; LT switch ${grade.providerSwitchFired ? "fired" : "did not fire"}; see Phase 5 L12 (stub small-window switch)`,
+            `at least ${grade.summarizerSends} summarizer sends; ${grade.completed} checkpoints; ${grade.unmatched.length} unmatched${grade.missingTriggers.length ? `; missing ${grade.missingTriggers.join(", ")} checkpoint` : ""}${grade.deltaCaptureOk === false ? "; delta capture failed" : ""}; LT switch ${grade.providerSwitchFired ? "fired" : "did not fire"}; see Phase 5 L12 (stub small-window switch)`,
           d: () => `${grade.requests} child requests; ${grade.failures.length} violations`,
           e: () => grade.failures.join(", ") || "Fork/revert SHA, records, and recall matched",
           f: () =>
@@ -97,10 +97,9 @@ function callTotals(summary) {
 export function writeReport(out, summary) {
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const privateNewFile = { flag: "wx", mode: 0o600 };
-  const tables =
-    summary.mode === "full"
-      ? { predicate: predicate(summary), callsByProvider: callTotals(summary) }
-      : {};
+  const tables = ["full", "lt", "lat"].includes(summary.mode)
+    ? { predicate: predicate(summary), callsByProvider: callTotals(summary) }
+    : {};
   writeFileSync(
     join(out, "summary.json"),
     `${JSON.stringify({ ...summary, ...tables }, null, 2)}\n`,
@@ -150,7 +149,7 @@ export function writeReport(out, summary) {
     "",
     `Commit: \`${summary.head}\``,
     `Mode: ${summary.mode}`,
-    `Preflight: ${summary.preflight.ok ? "passed" : `failed (${summary.preflight.failure.provider ?? summary.preflight.failure.status})`}`,
+    `Preflight: ${summary.preflight.skipped ? "not run (targeted rerun)" : summary.preflight.ok ? "passed" : `failed (${summary.preflight.failure.provider ?? summary.preflight.failure.status})`}`,
     `Host at start: ${host(start)}`,
     `Host at end: ${host(end)}`,
     ...(summary.wallMs === undefined

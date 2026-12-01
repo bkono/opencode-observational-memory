@@ -180,11 +180,7 @@ export function gradeClaude(samples) {
   }
   return {
     ok:
-      failures.length || ids.size > budget + unattributable
-        ? false
-        : unattributable
-          ? null
-          : steadyTransitions > 0,
+      failures.length || ids.size > budget ? false : unattributable ? null : steadyTransitions > 0,
     distinctIDs: ids.size,
     budget,
     steadyTransitions,

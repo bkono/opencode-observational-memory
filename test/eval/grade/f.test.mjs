@@ -3,7 +3,12 @@ import { expect, test } from "vitest";
 import { gradeRecall, gradeRecallRates, readsFixtureSource } from "./f.mjs";
 
 const project = resolve("project");
-const recall = { name: "om_recall", input: { query: "auditStep17" } };
+const recall = {
+  name: "om_recall",
+  input: { query: "auditStep17" },
+  status: "completed",
+  output: "export function auditStep17(input: number[]): number {\n let acc = 28;",
+};
 const reading = (name, input) =>
   readsFixtureSource({ name, input }, { project, source: "src/audit.ts" });
 
@@ -41,6 +46,20 @@ test("requires the right pruned detail, recall, and no source read on that turn"
       calls: [...evidence.calls, { name: "read", input: { path: "src/audit.ts", offset: 1 } }],
     }),
   ).toMatchObject({ ok: false, sourceReads: 1 });
+});
+
+test("rejects errored or irrelevant recall even when the model answers correctly", () => {
+  const evidence = { text: "28", expectedAcc: 28, omitted: true, project };
+  for (const changed of [
+    { ...recall, status: "error" },
+    { ...recall, output: "auditStep17 returned irrelevant data" },
+  ]) {
+    expect(gradeRecall({ ...evidence, calls: [changed] })).toMatchObject({
+      ok: false,
+      correct: true,
+      recalls: 0,
+    });
+  }
 });
 
 test("scores the initial value separately from a cited line number and multiplier", () => {

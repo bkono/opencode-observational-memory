@@ -93,3 +93,10 @@ test("checks Claude history extension and budgets native ID changes at observed 
     },
   );
 });
+
+test("rejects an unattributable native ID change above budget", () => {
+  const record = (claudeSessionID) => ({ claudeSessionID, history: [{ hash: "a" }] });
+  expect(
+    gradeClaude([{ record: record("a") }, { record: record("b"), unattributable: true }]),
+  ).toMatchObject({ ok: false, distinctIDs: 2, budget: 1, unattributable: 1 });
+});

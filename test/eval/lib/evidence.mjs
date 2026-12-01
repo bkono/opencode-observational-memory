@@ -49,6 +49,14 @@ export const toolCalls = (rows) =>
             step,
             input: state.input,
             status: state.status,
+            ...(name === "om_recall" && state.status === "completed" && state.content
+              ? {
+                  output: state.content
+                    .filter(({ type }) => type === "text")
+                    .map(({ text }) => text)
+                    .join("\n"),
+                }
+              : {}),
           }))
       : [],
   );

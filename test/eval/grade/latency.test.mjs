@@ -14,7 +14,7 @@ test("fits latency against attachment bytes and reports nearest-rank p95 by byte
     rejected: 1,
     fit: { slope: 3, intercept: 2, rSquared: 1 },
     p95AttachmentBytes: 19,
-    p95MsAtP95AttachmentBytes: 62,
+    p95MsAtP95AttachmentBytes: 59,
     needsRowEvents: true,
   });
   expect(result.deciles).toHaveLength(10);
@@ -26,6 +26,16 @@ test("fits latency against attachment bytes and reports nearest-rank p95 by byte
     maxBytes: 20,
     p95Ms: 62,
   });
+});
+
+test("uses all samples tied at the decision size regardless of input order", () => {
+  const samples = [100, 120, 90, 130, 110].map((ms) => ({ ms, attachmentBytes: 64 }));
+  for (const input of [samples, samples.toReversed()]) {
+    expect(gradeLatency(input)).toMatchObject({
+      p95AttachmentBytes: 64,
+      p95MsAtP95AttachmentBytes: 130,
+    });
+  }
 });
 
 test("does not invent a fit or a threshold decision with no samples or byte variation", () => {

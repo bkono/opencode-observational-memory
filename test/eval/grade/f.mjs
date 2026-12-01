@@ -1,4 +1,5 @@
 import { basename, matchesGlob, relative, resolve, sep } from "node:path";
+import { contextPairs, finalText, toolCalls } from "../lib/evidence.mjs";
 
 const normalize = (project, path) => relative(project, resolve(project, path)).split(sep).join("/");
 
@@ -77,7 +78,13 @@ export function gradeRecall({
     answer.match(/^[*`]*(-?\d+)[*`]*\.?$/)?.[1] === number ||
     (candidates.length > 0 &&
       candidates.every(([phrase, value]) => value === number && !/\bnot\b|n['’]t\b/i.test(phrase)));
-  const recalls = calls.filter(({ name }) => name === "om_recall").length;
+  const recalls = calls.filter(({ name, status, output }) => {
+    if (name !== "om_recall" || status !== "completed" || typeof output !== "string") return false;
+    const target = output.match(
+      /\bfunction\s+auditStep17\b[^\n]*(?:\n(?![^\n]*\bfunction\s+\w+)[^\n]*){1,3}/,
+    )?.[0];
+    return target?.match(/\blet\s+acc\s*=\s*(\d+)\s*;/)?.[1] === number;
+  }).length;
   const sourceReads = calls.filter((call) => readsFixtureSource(call, { project, source })).length;
   return {
     ok: omitted === true && correct && recalls > 0 && sourceReads === 0,
@@ -86,6 +93,21 @@ export function gradeRecall({
     recalls,
     sourceReads,
   };
+}
+
+export function gradeRecallSnapshot(rows, { pre, post, sessionID, lastCall, pageID, ...detail }) {
+  const first = contextPairs(pre, post, sessionID).find(({ pre }) => pre?.call > lastCall);
+  return gradeRecall({
+    ...detail,
+    text: finalText(rows),
+    calls: toolCalls(rows),
+    omitted: Boolean(
+      pageID &&
+        first?.pre?.toolResults.includes(pageID) &&
+        first.post &&
+        !first.post.toolResults.includes(pageID),
+    ),
+  });
 }
 
 export function gradeRecallRates(results) {
