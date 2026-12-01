@@ -197,6 +197,8 @@ Every hook body is wrapped fail-open: on an internal error OM returns the event 
 
 ### 6.2 State (D3)
 
+Bryan approved record format v1 with amendments A1 through A7, the `om/v1/<sessionID>/r/<seq>.<writer>` key layout, and source ids as the canonical ids on forks. Revert uses the first deleted indexed unit because the event's `to` may be a non-unit row (`session/session.ts:304-313`, `session/revert.ts:83-90`).
+
 All state is in `ctx.storage`, key prefix `om/v1/<sessionID>/`.
 
 | Record | Holds |

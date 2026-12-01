@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L7** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L8** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -94,16 +94,16 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
-| B48 | `om_recall({range} \| {query})`. A range returns an inclusive slice. A query is a case-insensitive substring match, newest first, up to 5 hits with ±1 neighbour each. | `recall.ts` | keep | H | none in Pi; new tests here |
+| B48 | `om_recall({range} \| {query})`. A range returns an inclusive slice. A query is a case-insensitive substring match, newest first, up to 5 hits with ±1 neighbour each. | `recall.ts` | keep, with comma-segment ranges accepted (L8) | H, L8 | none in Pi; new tests here |
 | B49 | Recall caps: 20k tokens total, 8k per tool result, 4k chars of reasoning. | `recall.ts:7-8,28` | keep | H | new |
-| B50 | Recall reads the full raw history, including omitted units. | `recall.ts` | change: reads `ctx.session.context` (since the last compaction). For older ranges it returns ids and points to `opencode.session.read` (`sqlite_fts` on). | D4, D10 | new |
+| B50 | Recall reads the full raw history, including omitted units. | `recall.ts` | change: reads the last hook transcript through the observer's renderer. For older ranges it returns ids and points to `opencode.session.read` (Code Mode only, `sqlite_fts` on, at most 50 messages per call). | D4, D10, L8 | new |
 
 ## History changes and scope
 
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
-| B51 | Going back in history (Pi `/tree`) restores that point's memory. Background results from the old history are dropped. | `runtime.ts:251-261`, `state.ts:107` | change: anchored records plus the revert event (plan §6.8). **Gated:** revert-before-next-hook ordering is unproven (S4); a phase-4 test commits a revert and prompts immediately after. | D3, H | regression 4 |
-| B52 | A fork carries the memory of its fork point. | branch replay | change: copy and remap in the `fork` hook. **Gated:** after a compaction no released API maps pre-checkpoint anchors (S4, F31); a phase-4 plugin-only compacted-fork test decides whether parity holds or is reported as partial. | H | new |
+| B51 | Going back in history (Pi `/tree`) restores that point's memory. Background results from the old history are dropped. | `runtime.ts:251-261`, `state.ts:107` | change: anchored records and history-first rewind. The revert event only accelerates detection (plan §6.8). **Gated:** history alone restores the revert-point block before the next projection (event never delivered). Revert to an unindexed checkpoint window is detected from history with the event withheld. | D3, H, L8 | regression 4 |
+| B52 | A fork carries the memory of its fork point. | branch replay | change: copy and remap in the `fork` hook. Full parity through fingerprints. The partial fallback applies only if they collide. **Gated:** a compacted fork projects the source's block at the fork point. Compact then fork before the next OM write carries the source memory. | H, L8 | new |
 | B53 | OM never runs in subagent sessions. | pi-minions path filter, `subsessions/manager.ts:35-44` | change: checked inside OM by session identity (`parentID`). `om_recall` is removed for subagents. | H | new |
 | B54 | Raw history is never deleted, only omitted from the model's context. | design | keep (host rows; compaction never deletes) | H, D4 | n/a |
 
@@ -149,6 +149,11 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 - **L5** (2026-11-30, Bryan): L4b accepted: require `compaction.background: false` (B55 kept whole). B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. No proposed rows remain except L4a.
 - **L6** (2026-11-30, Bryan): B11 requires an unchanged content revision as well as presence. An activated unit stays omitted even if its content later changes (Pi parity).
 - **L7** (2026-11-30, Bryan): L6 withdrawn. Its premise (OpenCode rewrites settled rows under the same id) was false: v2.4.3 assigns each step a new assistant id and never rewrites a settled row (see plan F36). B11 is presence-only again. Activation stays permanent (Pi parity).
+- **L8** (2026-11-30, Bryan):
+  - **B51.** Gate on the history-alone test. Rows are deleted before the next request (`session/session.ts:178-179`, `session/projector.ts:1150-1166`).
+  - **B52.** Full parity through fingerprints. The partial fallback applies only if they collide.
+  - **B50.** Recall reads the last hook transcript through the observer's renderer. The older-history pointer names `opencode.session.read`, which is Code Mode only and returns at most 50 messages per call.
+  - **B48.** Comma-segment ranges are accepted.
 - **L4, proposed: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.
