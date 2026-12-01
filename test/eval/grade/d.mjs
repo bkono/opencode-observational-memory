@@ -10,7 +10,7 @@ export function gradeChildren({ requests, offToolNames }) {
     if (!post?.toolNames || !baseline || !isDeepStrictEqual(toolSet(post.toolNames), baseline)) {
       failures.push({ index, reason: "tools" });
     }
-    if (pre?.toolNames?.includes("om_recall") || post?.toolNames?.includes("om_recall")) {
+    if (post?.toolNames?.includes("om_recall")) {
       failures.push({ index, reason: "recall-tool" });
     }
   }

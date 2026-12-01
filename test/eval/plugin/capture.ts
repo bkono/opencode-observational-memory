@@ -30,25 +30,42 @@ export function capture(phase: Phase): Plugin.Plugin {
       const emit = (file: string, fields: object) =>
         appendFileSync(
           join(dir, `${file}.jsonl`),
-          `${JSON.stringify({ at: Date.now(), ...fields })}\n`,
+          `${JSON.stringify({ at: performance.timeOrigin + performance.now(), ...fields })}\n`,
           { mode: 0o600 },
         );
       const calls = new Map<string, number>();
+      const sends = new Map<string, { call: number | undefined; attempt: number }>();
+      const sent = (sessionID: string) => {
+        const call = calls.get(sessionID);
+        const previous = sends.get(sessionID);
+        const attempt = previous?.call === call && previous ? previous.attempt + 1 : 1;
+        const entry = { call, attempt };
+        sends.set(sessionID, entry);
+        return entry;
+      };
       await ctx.session.hook(
         "context",
         ({ sessionID, model, agent, system, messages, options, tools }) => {
           const call = (calls.get(sessionID) ?? 0) + 1;
           calls.set(sessionID, call);
+          const prefix = messages[0]?.content[0];
           emit(`context-${phase}`, {
             sessionID,
             model,
             agent,
             call,
-            sha: sha({ system, messages, options, tools }),
+            sha: sha({ system, messages, options }),
             messageHashes: messages.map(sha),
             systemSha: sha(system),
             toolsSha: sha(tools),
             toolNames: Object.keys(tools).sort(),
+            memorySha:
+              prefix?.type === "text" && prefix.text.startsWith("<observational-memory>")
+                ? sha(prefix.text)
+                : undefined,
+            toolResults: messages.flatMap((message) =>
+              message.role === "tool" ? message.content.map(({ id }) => id) : [],
+            ),
           });
         },
       );
@@ -65,7 +82,7 @@ export function capture(phase: Phase): Plugin.Plugin {
             sessionID,
             model,
             kind,
-            call: calls.get(sessionID),
+            ...sent(sessionID),
             transport: "http",
             body: jsonOrText(await request.clone().text()),
           });
@@ -79,7 +96,7 @@ export function capture(phase: Phase): Plugin.Plugin {
             sessionID,
             model,
             kind,
-            call: calls.get(sessionID),
+            ...sent(sessionID),
             transport: "ws",
             body: jsonOrText(frame),
           });
@@ -92,7 +109,7 @@ export function capture(phase: Phase): Plugin.Plugin {
           const body = jsonOrText(frame);
           if (!body || typeof body !== "object" || !("type" in body)) return;
           if (body.type === "response.output_item.done" || body.type === "response.completed") {
-            emit("wire-receive", { sessionID, model, kind, call: calls.get(sessionID), body });
+            emit("wire-receive", { sessionID, model, kind, ...sends.get(sessionID), body });
           }
         },
         openai,

@@ -26,7 +26,7 @@ export function gradeReads({ calls, files, project }) {
   const deviations = [];
   let pages = 0;
   const readsByStep = new Set();
-  for (const [index, { name, input = {}, step }] of calls.entries()) {
+  for (const [index, { name, input = {}, step, status }] of calls.entries()) {
     if (name !== "read") {
       const srcTarget = /(?:^|[/\s"'`=])(?:\.\/)?src(?:[/\s"'`]|$)/.test(JSON.stringify(input));
       const defaultGrep = name === "grep" && (!input.path || normalize(project, input.path) === "");
@@ -39,6 +39,8 @@ export function gradeReads({ calls, files, project }) {
       deviations.push({ index, kind: "invalid-path" });
       continue;
     }
+    if (status !== undefined && status !== "completed")
+      deviations.push({ index, kind: "failed-read" });
     if (step !== undefined) {
       if (readsByStep.has(step)) deviations.push({ index, kind: "batched-read" });
       readsByStep.add(step);

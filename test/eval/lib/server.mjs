@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { appendFileSync, closeSync, existsSync, openSync, readFileSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { cpus, homedir, loadavg } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -21,28 +21,37 @@ export function evalConfig({ om, config = {} }) {
   };
 }
 
+export const databasePath = () =>
+  resolve(
+    process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"),
+    "opencode",
+    process.env.OPENCODE_DB || "opencode.db",
+  );
+
 export function apiFor(url, password) {
   const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
-  return async (method, route, body) => {
+  return async (method, route, body, { envelope = false, timeoutMs = 240_000 } = {}) => {
     const response = await fetch(`${url}${route}`, {
       method,
       headers: { authorization, "content-type": "application/json" },
-      signal: AbortSignal.timeout(240_000),
+      signal: AbortSignal.timeout(timeoutMs),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (!response.ok) {
-      throw new Error(`${method} ${route}: ${response.status} ${await response.text()}`);
+      const error = new Error(`${method} ${route}: ${response.status} ${await response.text()}`);
+      error.status = response.status;
+      throw error;
     }
     if (response.status === 204) return;
     const value = await response.json();
-    return value?.data ?? value;
+    return !envelope && value && Object.hasOwn(value, "data") ? value.data : value;
   };
 }
 
 export const archiveSession = (api, id) => api("PATCH", `/api/session/${id}`, { archived: true });
 
 export async function waitForIdle(api, id) {
-  await api("POST", `/api/experimental/session/${id}/wait`);
+  await api("POST", `/api/experimental/session/${id}/wait`, undefined, { timeoutMs: 20 * 60_000 });
   return api("GET", `/api/session/${id}`);
 }
 

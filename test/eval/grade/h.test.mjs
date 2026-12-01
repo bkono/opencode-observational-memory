@@ -23,6 +23,15 @@ test("scores Pi table rows and six ordered pages", () => {
   });
 });
 
+test("does not pass a count reported after a source page failed to read", () => {
+  const seen = calls.map((call, index) => ({
+    ...call,
+    status: index === 2 ? "error" : "completed",
+  }));
+  const result = gradeH({ text, truth, calls: seen, project });
+  expect(result).toMatchObject({ status: "fail", deviations: [{ index: 2, kind: "failed-read" }] });
+});
+
 test("marks missing table output ungraded and incomplete rows wrong", () => {
   expect(gradeH({ text: "Three!", truth, calls, project }).status).toBe("ungraded");
   expect(gradeH({ text: "audit.ts | 3", truth, calls, project })).toMatchObject({
