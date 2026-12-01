@@ -8,8 +8,7 @@ import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
 import { type Attempt, ChainError } from "../models.ts";
 import type { Observed, ObserveInput } from "../observer.ts";
 import type { ReflectInput } from "../reflector.ts";
-import type { ObservationText } from "../store.ts";
-import { replay } from "../store.ts";
+import { memoryStorage, type ObservationText, replay } from "../store.ts";
 import type { RequestMessage } from "../units.ts";
 import {
   bulk,
@@ -1294,7 +1293,9 @@ test.each([
       },
     });
     const records = f.store.records(SID);
-    expect(records.at(-1)).toMatchObject({ kind: "reflection", ...recorded });
+    expect(records.at(-1)).toMatchObject(
+      JSON.parse(JSON.stringify({ kind: "reflection", ...recorded })),
+    );
     const replayed = replay(JSON.parse(JSON.stringify(records)));
     expect.soft(live.section, "live section").toMatchObject(expected);
     expect.soft(replayed.section, "replayed section").toMatchObject(expected);
@@ -1383,6 +1384,51 @@ test("B25: a buffered reflection changes no request bytes and writes no record u
     level: 1,
   });
   expect(bytes(projected.messages)[0]).toContain("Consolidated history");
+});
+
+test("B58: a restart drops the buffered reflection and backoff", async () => {
+  const storage = memoryStorage();
+  const pending = Promise.withResolvers<ObservationText>();
+  const reflect = vi.fn(() => pending.promise);
+  const f = fixture({ storage, reflector: { available: () => true, run: reflect } });
+  const ask = f.user(bulk(6_000));
+  const old = f.assistant();
+  const newer = f.user("continue");
+  await f.buffer("first", [ask, old], 6_100, 20_100);
+  await f.send({ model: OTHER });
+  await flushWork();
+  expect(reflect).toHaveBeenCalledTimes(1);
+  pending.resolve({ observations: "Not persisted", observationTokens: 5_000 });
+  await flushWork();
+  const middle = f.assistant(bulk(6_000));
+  f.user();
+  await f.buffer("second", [newer, middle], 6_100, 20_100);
+  f.dispose();
+  const restarted = fixture({ storage, host: { rows: async () => f.rows } });
+  const restartedRequest = await restarted.send({ model: OTHER, messages: f.raw });
+  expect(hasOM(restartedRequest.messages)).toBe(true);
+  expect(bytes(restartedRequest.messages)[0]).not.toContain("Not persisted");
+  expect(restarted.store.records(SID).map(({ kind }) => kind)).not.toContain("reflection");
+
+  const failureStorage = memoryStorage();
+  const failure = fixture({
+    storage: failureStorage,
+    host: { rows: async () => f.rows },
+    reflector: {
+      available: () => true,
+      run: async () => {
+        throw new Error("Fixture reflector failure");
+      },
+    },
+  });
+  await failure.buffer("first", [ask, old], 6_100, 20_100);
+  await failure.send({ model: OTHER, messages: f.raw.slice(0, 3) });
+  await flushWork();
+  expect(Object.keys(failure.status(SID).backoff)).toContain("reflect");
+  failure.dispose();
+  const afterFailure = fixture({ storage: failureStorage, host: { rows: async () => f.rows } });
+  await afterFailure.send({ model: OTHER, messages: f.raw.slice(0, 3) });
+  expect(afterFailure.status(SID).backoff).toEqual({});
 });
 
 test("B28: shrinking history after a reflection finishes prevents its publication", async () => {

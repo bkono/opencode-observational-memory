@@ -30,6 +30,7 @@ interface StatusBoard {
   readonly lastFailover?: Failover;
   readonly lastError?: ModelError;
   readonly backoff: Backoff;
+  readonly readOnly?: ReturnType<Session["readOnlyReason"]>;
 }
 
 const FAILURE_CODE = {
@@ -153,6 +154,7 @@ export function createContext(options: ContextOptions) {
         lastFailover: failovers.get(sessionID),
         lastError: errors.get(sessionID),
         backoff: sessions.get(sessionID)?.modelBackoff() ?? {},
+        readOnly: sessions.get(sessionID)?.readOnlyReason(),
       };
     },
     lastFailure(sessionID: SessionID) {

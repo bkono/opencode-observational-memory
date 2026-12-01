@@ -29,7 +29,8 @@ import { activeObservations, createProjection, type timeFormats } from "./projec
 import type { Reflected, ReflectInput } from "./reflector.ts";
 import {
   type AnchoredMemoryChange,
-  type ChunkRecord,
+  type ChunkDraft,
+  type IndexEntry,
   type MemorySnapshot,
   type MemoryStore,
   type ReflectionCandidate,
@@ -173,6 +174,8 @@ export class Session {
   private visibleIds = new Set<string>();
   private lastRunStart?: string;
   private anchor?: string;
+  private seen: readonly IndexEntry[] = [];
+  private readOnly?: MemorySnapshot["readOnly"];
   private epoch = 0;
   private disposed = false;
   private observation: Slot = IDLE;
@@ -204,12 +207,22 @@ export class Session {
       if (shrank) this.invalidateWork();
       this.visibleIds = visibleIds;
       this.facts = await refreshRowFacts(tape, this.facts, () => this.deps.host.rows(this.id));
-      let { engine } = await this.deps.store.read(this.id);
+      const snapshot = await this.deps.store.read(this.id);
+      this.readOnly = snapshot.readOnly;
+      if (snapshot.readOnly) return;
+      let { engine } = snapshot;
       const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
         observedUnitIds: engine.observedUnitIds,
         memo: this.tokens,
       });
       this.anchor = transcript.units.at(-1)?.id;
+      this.seen = transcript.units.flatMap(({ id }): IndexEntry[] => {
+        const fact = this.facts.get(id);
+        if (!fact || fact.kind === "system") return [];
+        const type =
+          fact.kind === "injected" ? fact.type : fact.kind === "request" ? "user" : fact.kind;
+        return [[id, type, fact.createdAt]];
+      });
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
       const now = this.deps.clock();
@@ -217,6 +230,8 @@ export class Session {
       if (chunkIds.length > 0) {
         ({ engine } = await this.deps.store.commit({
           sessionId: this.id,
+          anchor: this.anchor,
+          seen: this.seen,
           at: now,
           change: { kind: "discard", chunkIds },
         }));
@@ -237,6 +252,7 @@ export class Session {
       return { transcript, actions, runStart: runStart ? anchor : undefined };
     });
 
+    if (!prepared) return { messages: messages.slice(), markEmitted: () => {} };
     const { transcript, actions, runStart } = prepared;
     await this.perform(actions, transcript);
     if (runStart !== undefined) {
@@ -274,6 +290,10 @@ export class Session {
 
   modelBackoff(): Backoff {
     return this.backoff;
+  }
+
+  readOnlyReason(): MemorySnapshot["readOnly"] {
+    return this.readOnly;
   }
 
   private invalidateWork(): void {
@@ -317,6 +337,7 @@ export class Session {
     return this.deps.store.commit({
       sessionId: this.id,
       anchor: this.anchor,
+      seen: this.seen,
       at: this.deps.clock(),
       change,
     });
@@ -451,7 +472,7 @@ export class Session {
     });
     if (!plan) return;
     const { work, batches } = plan;
-    const chunks: Omit<ChunkRecord, "kind" | "anchor" | "at">[] = [];
+    const chunks: ChunkDraft[] = [];
     try {
       const priorTitle = await this.title();
       for (let i = 0; i < batches.length; i += BLOCKING_CONCURRENCY) {

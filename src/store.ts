@@ -1,15 +1,34 @@
+import { randomBytes } from "node:crypto";
+import type { Plugin } from "@opencode/plugin";
 import {
   type ActivationTrigger,
   applyActivation,
   applyBuffer,
   applyDiscard,
   applyPrefixChange,
-  type Chunk,
   EMPTY_STATE,
   type EngineState,
   exemptUnitIds,
   type UnitInput,
 } from "./engine/index.ts";
+import {
+  type ChunkRecord,
+  type DataRecord,
+  type Envelope,
+  type ForkData,
+  type IndexEntry,
+  type OmRecord,
+  parseRecord,
+  RECORD_VERSION,
+  type ReflectionRecord,
+  recordHeader,
+  recordJson,
+} from "./records.ts";
+
+export type { ChunkRecord, IndexEntry, OmRecord } from "./records.ts";
+
+type StorageDomain = Plugin.Context["storage"];
+type StorageValue = Parameters<StorageDomain["set"]>[1];
 
 interface TaskFields {
   readonly task?: string;
@@ -21,82 +40,87 @@ export interface ObservationText extends TaskFields {
   readonly observationTokens: number;
 }
 
-interface RecordBoundary {
-  readonly anchor: string;
-  readonly at: number;
-}
-
-export interface ChunkRecord extends Chunk, ObservationText, RecordBoundary {
-  readonly kind: "chunk";
-  readonly range: string;
-  readonly model?: string;
-  readonly title?: string;
-}
-
-interface Discard {
-  readonly kind: "discard";
-  readonly chunkIds: readonly string[];
-}
-
-interface DiscardRecord extends Discard {
-  readonly at: number;
-}
-
-interface ActivationRecord extends RecordBoundary {
-  readonly kind: "activation";
-  readonly chunkIds: readonly string[];
-  readonly trigger: ActivationTrigger;
-  readonly exempt: readonly string[];
-}
-
-interface ReflectionModel {
+export interface ReflectionCandidate extends ObservationText {
+  readonly id: string;
   readonly model?: string;
   readonly level?: 1 | 2 | 3 | 4;
-}
-
-export interface ReflectionCandidate extends ObservationText, ReflectionModel {
-  readonly id: string;
   readonly basis: {
     readonly reflectionId?: string;
     readonly chunkIds: readonly string[];
   };
 }
 
-interface ReflectionRecord extends ObservationText, ReflectionModel, RecordBoundary {
-  readonly kind: "reflection";
-  readonly id: string;
-  readonly foldedChunkIds: readonly string[];
-  readonly exempt: readonly string[];
-}
-
-export type OmRecord = ChunkRecord | DiscardRecord | ActivationRecord | ReflectionRecord;
-
 export interface SectionInputs extends TaskFields {
   readonly chunks: readonly ChunkRecord[];
   readonly reflection?: ReflectionRecord;
 }
 
-export interface MemorySnapshot {
+interface Projection {
   readonly engine: EngineState<ChunkRecord>;
   readonly hint: TaskFields;
   readonly section?: SectionInputs;
 }
 
-const EMPTY: MemorySnapshot = { engine: { ...EMPTY_STATE, buffered: [] }, hint: {} };
+export interface HistoryIndex {
+  readonly entries: readonly IndexEntry[];
+  readonly pos: ReadonlyMap<string, number>;
+}
 
-function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
+type Aliases = ReadonlyMap<string, string>;
+
+export interface MemorySnapshot extends Projection {
+  readonly index: HistoryIndex;
+  readonly aliases: Aliases;
+  readonly ancestry: readonly { sessionID: string; aliases: Aliases }[];
+  readonly live: readonly DataRecord[];
+  readonly lastAnchor?: string;
+  readonly nextSeq: number;
+  readonly readOnly?: "version" | "writer-conflict";
+}
+
+const EMPTY_PROJECTION: Projection = {
+  engine: { ...EMPTY_STATE, buffered: [] },
+  hint: {},
+  section: undefined,
+};
+const EMPTY: MemorySnapshot = {
+  ...EMPTY_PROJECTION,
+  index: { entries: [], pos: new Map() },
+  aliases: new Map(),
+  ancestry: [],
+  live: [],
+  nextSeq: 0,
+};
+
+function foldData(state: Projection, record: DataRecord): Projection {
   const { engine, hint, section } = state;
   switch (record.kind) {
-    case "chunk":
+    case "unknown":
+      return state;
+    case "chunk": {
+      const covered = new Set([
+        ...engine.observedUnitIds,
+        ...engine.buffered.flatMap(({ unitIds }) => unitIds),
+      ]);
+      if (
+        engine.buffered.some(({ id }) => id === record.id) ||
+        record.unitIds.some((id) => covered.has(id)) ||
+        new Set(record.unitIds).size !== record.unitIds.length
+      ) {
+        return state;
+      }
       return {
         ...state,
         engine: applyBuffer(engine, record),
         hint: { task: record.task || hint.task, suggestion: record.suggestion || hint.suggestion },
       };
+    }
     case "discard":
       return { ...state, engine: applyDiscard(engine, record.chunkIds) };
     case "activation": {
-      const chunks = findChunks(engine.buffered, record.chunkIds);
+      const buffered = new Map(engine.buffered.map((chunk) => [chunk.id, chunk]));
+      const chunks = [...new Set(record.chunkIds)].flatMap((id) => buffered.get(id) ?? []);
+      if (!chunks.length) return state;
       return {
         engine: applyActivation(engine, chunks, new Set(record.exempt)),
         hint,
@@ -130,21 +154,84 @@ function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
   }
 }
 
-export function replay(records: readonly OmRecord[]): MemorySnapshot {
-  return records.reduce(fold, EMPTY);
+function indexFrom(entries: readonly IndexEntry[]): HistoryIndex {
+  return { entries, pos: new Map(entries.map(([id], i) => [id, i])) };
 }
 
-function findChunks(buffered: readonly ChunkRecord[], ids: readonly string[]): ChunkRecord[] {
-  const byId = new Map(buffered.map((chunk) => [chunk.id, chunk]));
-  return ids.map((id) => {
-    const chunk = byId.get(id);
-    if (!chunk) throw new Error("Activation references a chunk that is not buffered");
-    return chunk;
-  });
+function extendIndex(index: HistoryIndex, seen: readonly IndexEntry[]): HistoryIndex {
+  if (!seen.length) return index;
+  const entries = [...index.entries];
+  const pos = new Map(index.pos);
+  for (const entry of seen) {
+    if (pos.has(entry[0])) continue;
+    pos.set(entry[0], entries.length);
+    entries.push(entry);
+  }
+  return { entries, pos };
 }
 
+function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
+  const nextSeq = record.seq + 1;
+  if (record.kind === "rewind") {
+    const cut = state.index.pos.get(record.to);
+    if (cut === undefined) return { ...state, nextSeq };
+    const live = state.live.filter(({ anchor }) => {
+      const position = anchor === undefined ? undefined : state.index.pos.get(anchor);
+      return position === undefined || position < cut;
+    });
+    const index = extendIndex(indexFrom(state.index.entries.slice(0, cut)), record.seen);
+    return {
+      ...state,
+      ...live.reduce(foldData, EMPTY_PROJECTION),
+      index,
+      live,
+      nextSeq,
+      lastAnchor: record.anchor ?? index.entries.at(-1)?.[0],
+    };
+  }
+  if (record.kind === "fork") {
+    const live = record.records.flatMap((value) => {
+      const entry = parseRecord(value);
+      return !entry || entry.kind === "fork" || entry.kind === "rewind" ? [] : [entry];
+    });
+    return {
+      ...state,
+      ...live.reduce(foldData, EMPTY_PROJECTION),
+      index: extendIndex(EMPTY.index, record.seen),
+      lastAnchor: record.anchor,
+      aliases: new Map(record.aliases),
+      ancestry: record.ancestry.map(({ sessionID, aliases }) => ({
+        sessionID,
+        aliases: new Map(aliases),
+      })),
+      live,
+      nextSeq,
+    };
+  }
+  return {
+    ...state,
+    ...foldData(state, record),
+    index: extendIndex(state.index, record.seen),
+    lastAnchor: record.anchor ?? state.lastAnchor,
+    live: [...state.live, record],
+    nextSeq,
+  };
+}
+
+export function replay(values: readonly unknown[]): MemorySnapshot {
+  let state = EMPTY;
+  for (const value of values) {
+    const header = recordHeader.safeParse(value);
+    if (header.success && header.data.v > RECORD_VERSION) return { ...EMPTY, readOnly: "version" };
+    const record = parseRecord(value);
+    if (record && record.seq >= state.nextSeq) state = fold(state, record);
+  }
+  return state;
+}
+
+export type ChunkDraft = Omit<ChunkRecord, keyof Envelope | "kind">;
 export type AnchoredMemoryChange =
-  | { readonly kind: "buffer"; readonly chunk: Omit<ChunkRecord, keyof RecordBoundary | "kind"> }
+  | { readonly kind: "buffer"; readonly chunk: ChunkDraft }
   | {
       readonly kind: "activate";
       readonly chunkIds: readonly string[];
@@ -157,9 +244,19 @@ export type AnchoredMemoryChange =
       readonly visibleUnits: readonly UnitInput[];
     };
 
-type CommitInput = { sessionId: string; at: number } & (
+type CommitInput = {
+  sessionId: string;
+  at: number;
+  seen?: readonly IndexEntry[];
+} & (
   | { anchor: string; change: AnchoredMemoryChange }
-  | { anchor?: never; change: Discard }
+  | {
+      anchor?: string;
+      change:
+        | { readonly kind: "discard"; readonly chunkIds: readonly string[] }
+        | { readonly kind: "rewind"; readonly to: string; readonly source: "history" | "event" }
+        | ({ readonly kind: "fork" } & ForkData);
+    }
 );
 
 export interface MemoryStore {
@@ -179,25 +276,39 @@ export function reflectionIsLive(
 }
 
 function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | undefined {
-  if (input.anchor === undefined) return { ...input.change, at: input.at };
   const { change, anchor, at } = input;
-  const boundary = { anchor, at };
+  const seq = snapshot.nextSeq;
+  const seen = input.seen?.filter(([id]) => !snapshot.index.pos.has(id)) ?? [];
+  const base = { v: RECORD_VERSION, seq, anchor, at, seen } satisfies Envelope;
   switch (change.kind) {
+    case "discard":
+      return { ...change, ...base, anchor: anchor ?? snapshot.lastAnchor };
+    case "rewind":
+      if (snapshot.index.pos.has(change.to)) return { ...change, ...base };
+      return;
+    case "fork":
+      if (seq === 0) return { ...change, ...base, seq };
+      return;
     case "buffer":
-      return { ...change.chunk, kind: "chunk", ...boundary };
-    case "activate": {
-      if (change.chunkIds.length === 0) return;
+      if (snapshot.live.some((r) => r.kind === "chunk" && r.id === change.chunk.id)) return;
+      return { ...change.chunk, kind: "chunk", ...base };
+    case "activate":
+      if (!change.chunkIds.some((id) => snapshot.engine.buffered.some((chunk) => chunk.id === id)))
+        return;
       return {
         kind: "activation",
         chunkIds: change.chunkIds,
         trigger: change.trigger,
         exempt: [...exemptUnitIds(change.visibleUnits)],
-        ...boundary,
+        ...base,
       };
-    }
     case "reflect": {
       const { candidate, visibleUnits } = change;
-      if (!reflectionIsLive(candidate, snapshot.section)) return;
+      if (
+        !reflectionIsLive(candidate, snapshot.section) ||
+        snapshot.live.some((r) => r.kind === "reflection" && r.id === candidate.id)
+      )
+        return;
       const { basis, ...text } = candidate;
       return {
         ...text,
@@ -209,38 +320,127 @@ function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | un
           ...basis.chunkIds,
         ],
         exempt: [...exemptUnitIds(visibleUnits)],
-        ...boundary,
+        ...base,
       };
     }
   }
 }
 
-export function createMemoryStore(): MemoryStore & {
-  records(sessionId: string): readonly OmRecord[];
-} {
-  const logs = new Map<string, { records: OmRecord[]; state: MemorySnapshot }>();
+const prefixFor = (sessionId: string) => `om/v1/${sessionId}/r/`;
+const suffix = /^(\d{10})\.([a-f0-9]{8})$/;
+type Log = { records: OmRecord[]; state: MemorySnapshot };
+
+export function createStore(storage: StorageDomain, writer = randomBytes(4).toString("hex")) {
+  if (!/^[a-f0-9]{8}$/.test(writer)) throw new Error("Invalid OM writer nonce");
+  const logs = new Map<string, Promise<Log>>();
+  const opened = new Map<string, Log>();
+  const tails = new Map<string, Promise<unknown>>();
+
+  async function scan(sessionId: string): Promise<Log> {
+    const prefix = prefixFor(sessionId);
+    const records: OmRecord[] = [];
+    const writers = new Map<number, string>();
+    let state = EMPTY;
+    let after: string | undefined;
+    do {
+      const page = await storage.scan({ prefix, after, limit: 1000 });
+      for (const { key, value } of page.entries) {
+        const match = suffix.exec(key.slice(prefix.length));
+        const header = recordHeader.safeParse(value);
+        if (!match?.[2] || !header.success || Number(match[1]) !== header.data.seq) continue;
+        const { seq, v } = header.data;
+        if (v > RECORD_VERSION) return { records: [], state: { ...EMPTY, readOnly: "version" } };
+        const record = parseRecord(value);
+        if (!record) continue;
+        const previous = writers.get(seq);
+        if (previous && previous !== match[2])
+          return { records: [], state: { ...EMPTY, readOnly: "writer-conflict" } };
+        writers.set(seq, match[2]);
+        records.push(record);
+        state = fold(state, record);
+      }
+      after = page.next;
+    } while (after !== undefined);
+    return { records, state };
+  }
+
+  function readLog(sessionId: string): Promise<Log> {
+    const existing = logs.get(sessionId);
+    if (existing) return existing;
+    const load = scan(sessionId).then(
+      (log) => {
+        opened.set(sessionId, log);
+        return log;
+      },
+      (error: unknown) => {
+        logs.delete(sessionId);
+        throw error;
+      },
+    );
+    logs.set(sessionId, load);
+    return load;
+  }
+
   return {
-    read: async (sessionId) => logs.get(sessionId)?.state ?? EMPTY,
-    async commit(input) {
-      const { sessionId, change } = input;
-      const log = logs.get(sessionId) ?? { records: [], state: EMPTY };
-      if (
-        (change.kind === "buffer" &&
-          log.records.some((r) => r.kind === "chunk" && r.id === change.chunk.id)) ||
-        (change.kind === "reflect" &&
-          log.records.some((r) => r.kind === "reflection" && r.id === change.candidate.id))
-      ) {
-        return log.state;
-      }
-      const record = nextRecord(log.state, input);
-      if (record) {
-        const next = fold(log.state, record);
-        log.records.push(record);
+    read: async (sessionId) => (await readLog(sessionId)).state,
+    commit(input) {
+      const { sessionId } = input;
+      const pending = (tails.get(sessionId) ?? Promise.resolve()).then(async () => {
+        const log = await readLog(sessionId);
+        if (log.state.readOnly) throw new Error(`OM storage is read-only: ${log.state.readOnly}`);
+        const record = nextRecord(log.state, input);
+        if (!record) return log.state;
+        const value = recordJson(record);
+        const parsed = parseRecord(value);
+        if (!parsed) throw new Error("Invalid OM record");
+        const next = fold(log.state, parsed);
+        const key = `${prefixFor(sessionId)}${String(record.seq).padStart(10, "0")}.${writer}`;
+        await storage.set(key, value);
+        log.records.push(parsed);
         log.state = next;
-        logs.set(sessionId, log);
-      }
-      return log.state;
+        return next;
+      });
+      const tail = pending.catch(() => {});
+      tails.set(sessionId, tail);
+      void tail.then(() => {
+        if (tails.get(sessionId) === tail) tails.delete(sessionId);
+      });
+      return pending;
     },
-    records: (sessionId) => logs.get(sessionId)?.records.slice() ?? [],
+    records: (sessionId: string): readonly OmRecord[] =>
+      opened.get(sessionId)?.records.slice() ?? [],
+  } satisfies MemoryStore & { records(sessionId: string): readonly OmRecord[] };
+}
+
+export function memoryStorage(): StorageDomain {
+  const entries = new Map<string, StorageValue>();
+  const copy = (value: StorageValue): StorageValue => JSON.parse(JSON.stringify(value));
+  const compare = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+  return {
+    async get(key) {
+      const value = entries.get(key);
+      return value === undefined ? undefined : copy(value);
+    },
+    async set(key, value) {
+      entries.set(key, copy(value));
+    },
+    async remove(key) {
+      entries.delete(key);
+    },
+    async scan({ prefix, after, limit }) {
+      const max = Number.isNaN(limit) ? 100 : Math.min(Math.max(Math.floor(limit ?? 100), 1), 1000);
+      const page = [...entries]
+        .filter(
+          ([key]) => key.startsWith(prefix) && (after === undefined || compare(key, after) > 0),
+        )
+        .sort(([a], [b]) => compare(a, b))
+        .slice(0, max + 1);
+      const selected = page.slice(0, max).map(([key, value]) => ({ key, value: copy(value) }));
+      return page.length > max
+        ? { entries: selected, next: selected.at(-1)?.key }
+        : { entries: selected };
+    },
   };
 }
+
+export const createMemoryStore = () => createStore(memoryStorage());
