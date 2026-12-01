@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 
 const version = "1.41.3";
-// npm ships the compiled bundle without TypeScript source maps.
+// The npm tarball has no TypeScript sources or source maps, so diff against the release commit.
 const commit = "05cad114ab838c3248e21dd8673203c636611cb1";
 const sourcePath = "packages/memory/src/processors/observational-memory";
 const sourceRoot = `https://raw.githubusercontent.com/mastra-ai/mastra/${commit}/${sourcePath}`;
@@ -192,7 +192,7 @@ interface ObservationModelContext {
   "string-utils.ts": [["string-utils.ts"]],
   "thresholds.ts": [
     ["thresholds.ts"],
-    " Local change: the two type imports are replaced by the local declarations\n * below. Everything after them is byte-identical to upstream.",
+    " Replaced the two type imports with local declarations.",
     (source) =>
       blocks(
         `/** Upstream \`@mastra/core/storage\` BufferedObservationChunk, reduced to the field read here. */
@@ -226,7 +226,7 @@ type BufferedObservationChunk = { messageTokens?: number };`,
 };
 
 function header(sources, changes = "") {
-  const provenance = sources.map((source) => ` * ${sourcePath}/${source}`).join("\n");
+  const provenance = sources.map((source) => ` * ${sourcePath}/${source}`).join(",\n");
   return `/**
  * Vendored from @mastra/memory@${version} (Apache-2.0),
 ${provenance}.

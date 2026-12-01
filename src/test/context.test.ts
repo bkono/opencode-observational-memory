@@ -6,7 +6,7 @@ import type { SessionContext } from "@opencode/plugin/promise/session";
 import { expect, test, vi } from "vitest";
 import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
 import { type Attempt, ChainError } from "../models.ts";
-import type { ObserveInput } from "../observer.ts";
+import type { Observed, ObserveInput } from "../observer.ts";
 import type { ReflectInput } from "../reflector.ts";
 import type { ObservationText } from "../store.ts";
 import { replay } from "../store.ts";
@@ -863,6 +863,65 @@ test("B44/B46: failure and failover are visible, and a clean success clears fail
   expect(f.status(SID).lastFailover).toBeUndefined();
 });
 
+function blockingSiblings() {
+  const first = Promise.withResolvers<Observed>();
+  const second = Promise.withResolvers<Observed>();
+  const run = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const trace = vi.fn();
+  const f = fixture({ observer: { available: () => true, run }, trace });
+  f.assistant(bulk(30_100));
+  f.assistant(bulk(30_100));
+  return { f, first, second, run, trace };
+}
+
+const FALLBACK_ATTEMPT: Attempt = {
+  kind: "permanent",
+  model: "fixture/broken",
+  tag: "Generate.UnsupportedModelError",
+  message: "Unsupported model",
+};
+
+const FALLBACK_OBSERVATION: Observed = {
+  observations: "- Successful batch",
+  observationTokens: 10,
+  model: "fixture/fallback",
+  attempts: [FALLBACK_ATTEMPT],
+};
+
+test("B46: parallel block successes update failover in completion order", async () => {
+  const { f, first, second, run } = blockingSiblings();
+  const turn = f.send();
+  await flushWork();
+  expect(run).toHaveBeenCalledTimes(2);
+  second.resolve({ ...FALLBACK_OBSERVATION, model: "fixture/primary", attempts: [] });
+  await flushWork();
+  first.resolve(FALLBACK_OBSERVATION);
+  await turn;
+  expect(f.status(SID).lastFailover).toMatchObject({
+    kind: "block",
+    servedBy: FALLBACK_OBSERVATION.model,
+  });
+  expect(f.store.records(SID).map(({ kind }) => kind)).toEqual(["chunk", "chunk", "activation"]);
+});
+
+test("B46: a failed block sibling does not erase a successful batch's failover", async () => {
+  const { f, first, second, run, trace } = blockingSiblings();
+  const turn = f.send();
+  await flushWork();
+  expect(run).toHaveBeenCalledTimes(2);
+  second.resolve(FALLBACK_OBSERVATION);
+  await flushWork();
+  first.reject(new ChainError([FALLBACK_ATTEMPT]));
+  expect(hasOM((await turn).messages)).toBe(false);
+  const { lastFailover, lastError, backoff } = f.status(SID);
+  expect(lastError?.kind).toBe("block");
+  expect(lastError?.attempts.map(({ tag }) => tag)).toEqual([FALLBACK_ATTEMPT.tag]);
+  expect(backoff.block).toEqual({ ms: MINUTE, until: f.now + MINUTE });
+  expect(lastFailover).toMatchObject({ kind: "block", servedBy: FALLBACK_OBSERVATION.model });
+  expect(trace).toHaveBeenCalledWith(expect.objectContaining({ event: "failover", kind: "block" }));
+  expect(f.store.records(SID)).toEqual([]);
+});
+
 test("B45: unavailable models stop new calls but keep committed memory in the request", async () => {
   const run = vi.fn();
   const f = fixture({
@@ -1148,6 +1207,33 @@ test("B19: the observer's prior-task hint uses a reflection-supplied task", asyn
       title: "New observer title",
     }),
   );
+});
+
+test("B19: the block observer uses a discarded chunk's task over the published task", async () => {
+  const run = vi.fn(async (_: ObserveInput) => ({
+    observations: "- Observed the rest.",
+    observationTokens: 10,
+  }));
+  const f = fixture({ observer: { available: () => true, run } });
+  const first = f.assistant();
+  const latest = f.assistant(bulk(61_000));
+  await f.buffer("published", [first], 10, 100, { task: "Task A" });
+  await f.store.commit({
+    sessionId: SID,
+    anchor: latest,
+    at: f.now,
+    change: { kind: "activate", chunkIds: ["published"], trigger: "block", visibleUnits: [] },
+  });
+  await f.buffer("discarded", [latest], 61_000, 100, { task: "Task B" });
+  const snapshot = await f.store.commit({
+    sessionId: SID,
+    at: f.now,
+    change: { kind: "discard", chunkIds: ["discarded"] },
+  });
+  expect(snapshot.section?.task).toBe("Task A");
+  expect(snapshot.hint.task).toBe("Task B");
+  await f.send();
+  expect(run).toHaveBeenCalledWith(expect.objectContaining({ mode: "block", priorTask: "Task B" }));
 });
 
 test.each([

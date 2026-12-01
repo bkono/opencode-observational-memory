@@ -452,16 +452,18 @@ export class Session {
     if (!plan) return;
     const { work, batches } = plan;
     const chunks: Omit<ChunkRecord, "kind" | "anchor" | "at">[] = [];
-    const served: ModelText[] = [];
     try {
       const priorTitle = await this.title();
       for (let i = 0; i < batches.length; i += BLOCKING_CONCURRENCY) {
         if (!this.isCurrent(this.observation, work)) return;
         const results = await Promise.all(
-          batches.slice(i, i + BLOCKING_CONCURRENCY).map(async ({ request, chunk }) => ({
-            chunk,
-            outcome: await invoke(plan.port, { ...request, priorTitle }, work.abort.signal),
-          })),
+          batches.slice(i, i + BLOCKING_CONCURRENCY).map(async ({ request, chunk }) => {
+            const outcome = await invoke(plan.port, { ...request, priorTitle }, work.abort.signal);
+            if (outcome.ok && this.isCurrent(this.observation, work)) {
+              this.deps.served(this.id, "block", outcome.text);
+            }
+            return { chunk, outcome };
+          }),
         );
         if (!this.isCurrent(this.observation, work)) return;
         for (const { chunk, outcome } of results) {
@@ -473,7 +475,6 @@ export class Session {
             return;
           }
           chunks.push({ ...forRecord(outcome.text), ...chunk });
-          served.push(outcome.text);
         }
       }
       await this.lock.run(async () => {
@@ -484,7 +485,7 @@ export class Session {
         }
         const { engine } = await this.deps.store.read(this.id);
         await this.activate(activatableChunks(engine, transcript.units), "block", transcript.units);
-        for (const text of served) this.modelServed("block", text);
+        this.backoff = recordSuccess(this.backoff, "block");
       });
     } finally {
       await this.lock.run(() => {

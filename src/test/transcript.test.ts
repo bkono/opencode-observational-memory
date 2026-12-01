@@ -250,6 +250,36 @@ test("B7/B20/B21/B22/B23: golden observer transcript over every v2.4.3 part and 
   );
 });
 
+test.each([
+  {
+    source: "goal",
+    description: "Goal: Inspect data:image/png;base64,QUJD",
+    label: "Goal: Inspect",
+    payload: "QUJD",
+  },
+  {
+    source: "shell",
+    description: 'printf "%s" "data:image/png;base64,REVG"',
+    label: 'printf "%s" "',
+    payload: "REVG",
+  },
+])(
+  "B22: redacts inline data in $source descriptions",
+  async ({ source, description, label, payload }) => {
+    const id = "msg_notice";
+    const body = "A host-injected notice.";
+    const actual = await render(
+      [{ role: "user", id, content: [text(body)] }],
+      [{ type: "synthetic", id, time: time(), metadata: { source }, description, text: body }],
+    );
+    expect(actual).not.toMatch(/data:|base64/i);
+    expect(actual).not.toContain(payload);
+    expect(actual).toContain(`Host synthetic: ${label}`);
+    expect(actual).toContain("[inline data]");
+    expect(actual).toContain(body);
+  },
+);
+
 test("B7: tool results, argument previews, and reasoning are bounded independently", async () => {
   const id = "msg_caps";
   const huge = Object.fromEntries(

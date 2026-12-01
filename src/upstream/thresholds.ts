@@ -2,8 +2,7 @@
  * Vendored from @mastra/memory@1.41.3 (Apache-2.0),
  * packages/memory/src/processors/observational-memory/thresholds.ts.
  * Copyright (c) 2025 Kepler Software, Inc. Licensed under the Apache License, Version 2.0
- * (see LICENSE). Local change: the two type imports are replaced by the local declarations
- * below. Everything after them is byte-identical to upstream.
+ * (see LICENSE). Replaced the two type imports with local declarations.
  */
 
 /** Upstream `@mastra/core/storage` BufferedObservationChunk, reduced to the field read here. */

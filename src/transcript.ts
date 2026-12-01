@@ -130,7 +130,7 @@ export function renderTranscript(
       time = clock.format(at);
     }
     out.push(
-      `${title}${time && (alwaysTime || time !== lastTime) ? ` (${time})` : ""}: ${redactDataUris(body)}`,
+      `${redactDataUris(title)}${time && (alwaysTime || time !== lastTime) ? ` (${time})` : ""}: ${redactDataUris(body)}`,
     );
     lastTime = time;
   }

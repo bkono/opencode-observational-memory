@@ -1,6 +1,6 @@
 /**
  * Vendored from @mastra/memory@1.41.3 (Apache-2.0),
- * packages/memory/src/processors/observational-memory/built-in-extractors.ts
+ * packages/memory/src/processors/observational-memory/built-in-extractors.ts,
  * packages/memory/src/processors/observational-memory/observer-runner.ts.
  * Copyright (c) 2025 Kepler Software, Inc. Licensed under the Apache License, Version 2.0
  * (see LICENSE). Narrowed host config types to the fields read here; added .ts extensions.
