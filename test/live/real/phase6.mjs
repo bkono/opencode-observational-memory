@@ -268,7 +268,7 @@ async function tuiLane(input) {
     await call("ui.press", { key: "escape" });
     const narrow = await capture(
       "footer-narrow",
-      (line) => line.includes("OM ") && line.includes("..."),
+      (line) => line.includes("OM ") && line.includes("...") && line.includes("(/om)"),
     );
     assert.equal(narrow.frame.cols, 60);
     assert.equal(

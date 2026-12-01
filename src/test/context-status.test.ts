@@ -36,6 +36,10 @@ test("B60: shaped status uses computeStatus on the projected engine and needs no
         read();
         return store.read(id);
       },
+      inspect(id) {
+        read();
+        return store.inspect(id);
+      },
       refresh(id, onReload) {
         read();
         return store.refresh(id, onReload);
@@ -81,6 +85,29 @@ test("B60: ownership and the child gate are cached until the session moves", asy
   f.placementChanged(SID);
   expect(await f.scope(SID)).toEqual({ kind: "wrong_location", directory });
   expect(parentOf).toHaveBeenCalledTimes(2);
+});
+
+test("B60: a model-chain change re-emits status for every opened session", async () => {
+  let available = ["fixture/primary"];
+  const changed = vi.fn();
+  const f = fixture({
+    changed,
+    models: () => ({
+      chain: ["fixture/primary", "fixture/fallback"],
+      available,
+      reason: undefined,
+    }),
+  });
+  const other = "ses_other";
+  await f.status(SID);
+  await f.status(other);
+  available = ["fixture/fallback"];
+  f.advance(1);
+  f.modelsChanged();
+  expect(changed.mock.calls.map(([id]) => id)).toEqual([SID, other]);
+  for (const id of [SID, other]) {
+    expect(await f.status(id)).toMatchObject({ at: f.now, models: { available } });
+  }
 });
 
 test("B60: a compaction failure survives a shape and clears when compaction prepares successfully", async () => {

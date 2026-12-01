@@ -1438,7 +1438,7 @@ test("B58: a restart drops the buffered reflection and backoff", async () => {
   expect((await afterFailure.status(SID)).backoff).toEqual({});
 });
 
-test("B57: the next hook reloads a moved session before projection and aborts old observation work", async () => {
+test("B60/B57: a status read after a move does not consume the next hook's store-reload signal", async () => {
   const storage = memoryStorage();
   const old = Promise.withResolvers<ObservationText>();
   const started = Promise.withResolvers<AbortSignal>();
@@ -1484,6 +1484,8 @@ test("B57: the next hook reloads a moved session before projection and aborts ol
     change: { kind: "activate", chunkIds: ["external"], trigger: "threshold", visibleUnits: [] },
   });
 
+  f.placementChanged(SID);
+  expect((await f.status(SID)).memoryTokens).toBe(10);
   expect(JSON.stringify((await f.send()).messages)).toContain("Stored at the other location");
   expect(signal.aborted).toBe(true);
   old.resolve({ observations: "Retired after moving", observationTokens: 10 });

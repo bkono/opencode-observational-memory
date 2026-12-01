@@ -907,7 +907,7 @@ export class Session {
 
   private async readStatusSnapshot() {
     if (this.statusSnapshot) return this.statusSnapshot;
-    const snapshot = await this.deps.store.refresh(this.id);
+    const snapshot = await this.deps.store.inspect(this.id);
     this.statusSnapshot ??= snapshot;
     return this.statusSnapshot;
   }
