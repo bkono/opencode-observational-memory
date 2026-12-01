@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin } from "@opencode/plugin";
+import type { ObservationText } from "./store.ts";
 
 type Generate = Plugin.Context["experimental"]["generate"]["text"];
 type ModelRef = NonNullable<NonNullable<Parameters<Generate>[0]>["model"]>;
@@ -73,6 +74,11 @@ export class ChainError extends Error {
 
 export interface ChainResult<T> {
   readonly value: T;
+  readonly model: string;
+  readonly attempts: readonly Attempt[];
+}
+
+export interface ModelText extends ObservationText {
   readonly model: string;
   readonly attempts: readonly Attempt[];
 }
