@@ -178,6 +178,79 @@ test("a large activated prefix leaves cold and warm hook calls below 50 ms", asy
   }
 });
 
+function mediaResult(index: number) {
+  const mime = "image/png";
+  const data = Buffer.alloc(1_536 * 1_024, index + 1).toString("base64");
+  return {
+    type: "content",
+    value: [{ type: "file", mime, uri: `data:${mime};base64,${data}` }],
+  } as const;
+}
+
+async function timeMediaHook(f: ReturnType<typeof fixture>, lane: string) {
+  const event = requestEvent(f.raw);
+  const input = event.messages;
+  const cpuStart = process.threadCpuUsage();
+  const wallStart = performance.now();
+  await expectNoWait(f.context(event));
+  const wallMs = performance.now() - wallStart;
+  const cpuMs = hookCpuMs(cpuStart);
+  expect(f.lastFailure(SID)).toBeUndefined();
+  return { input, messages: event.messages, timing: { lane, wallMs, cpuMs } };
+}
+
+test("32 activated 2 MiB tool attachments leave the hook below 50 ms", async () => {
+  const f = fixture();
+  try {
+    const prefix = Array.from({ length: 32 }, (_, i) => f.tool(mediaResult(i)));
+    const ask = f.user("next");
+    await f.buffer("media", prefix, 8_192);
+    await f.store.commit({
+      sessionId: SID,
+      anchor: ask,
+      at: f.now,
+      change: {
+        kind: "activate",
+        chunkIds: ["media"],
+        trigger: "threshold",
+        visibleUnits: [user(ask)],
+      },
+    });
+    const timings = [];
+    for (const lane of ["cold", "repeat", "repeat", "repeat", "repeat"]) {
+      const { messages, timing } = await timeMediaHook(f, lane);
+      timings.push(timing);
+      expect(hasOM(messages)).toBe(true);
+      expect(messages.slice(1)).toEqual(f.raw.slice(-1));
+    }
+    console.info("Activated media:", JSON.stringify(timings));
+    expect(Math.max(...timings.map(({ wallMs }) => wallMs))).toBeLessThan(50);
+  } finally {
+    f.dispose();
+  }
+});
+
+test.each([1, 8])("%i pending 2 MiB tool attachments leave the hook below 50 ms", async (count) => {
+  const timings = [];
+  for (let trial = 0; trial < 5; trial++) {
+    const f = fixture();
+    try {
+      for (let i = 0; i < count; i++) f.tool(mediaResult(i));
+      f.user("next");
+      for (const lane of ["cold", "repeat"]) {
+        const { input, messages, timing } = await timeMediaHook(f, lane);
+        timings.push(timing);
+        expect(messages).toBe(input);
+        expect(f.store.records(SID)).toEqual([]);
+      }
+    } finally {
+      f.dispose();
+    }
+  }
+  console.info(`Pending media (${count}):`, JSON.stringify(timings));
+  expect(Math.max(...timings.map(({ wallMs }) => wallMs))).toBeLessThan(50);
+});
+
 test("a changed owned tool result under the same id crosses the buffering threshold", async () => {
   const f = fixture({
     observer: {
@@ -382,6 +455,57 @@ test("revising an activated tool result leaves it omitted and the prefix unchang
   );
   expect(omittedUnitIds(engine)).toContain(owner);
   expect(liveBufferedChunks(engine, units).map(({ id }) => id)).toEqual(["later"]);
+});
+
+test("restoring a superseded revision cannot activate its buffered observation", async () => {
+  let observations = 0;
+  const f = fixture({
+    observer: {
+      available: () => observations < 2,
+      run: async () => {
+        const n = ++observations;
+        return { observations: `summary ${n}`, task: `task ${n}`, observationTokens: 50 };
+      },
+    },
+  });
+  try {
+    const id = f.assistant(`original ${bulk(7_000)}`);
+    const original = f.raw[0];
+    if (original?.role !== "assistant") throw new Error("Missing original assistant");
+    await f.send();
+    await flushWork();
+    f.raw[0] = { ...original, content: [text(`replacement ${bulk(7_000)}`)] };
+    await f.send();
+    await flushWork();
+    const buffered = f.store.records(SID);
+    expect(buffered).toMatchObject([
+      { kind: "chunk", unitIds: [id], observations: "summary 1", task: "task 1" },
+      { kind: "chunk", unitIds: [id], observations: "summary 2", task: "task 2" },
+    ]);
+    const replacement = buffered[1];
+    if (replacement?.kind !== "chunk") throw new Error("Missing replacement observation");
+
+    f.assistant(bulk(23_000));
+    const activated = await f.send();
+    expect(hasOM(activated.messages)).toBe(true);
+    const memory = bytes(activated.messages.slice(0, 1));
+    expect(memory[0]).toContain("summary 2");
+    expect(memory[0]).toContain("task 2");
+
+    f.raw[0] = original;
+    f.assistant(bulk(8_000));
+    const restored = await f.send();
+    const { section } = await f.store.read(SID);
+    expect(section?.chunks.map(({ observations }) => observations)).toEqual(["summary 2"]);
+    expect(section?.task).toBe("task 2");
+    expect(bytes(restored.messages.slice(0, 1))).toEqual(memory);
+    expect(restored.messages.some((message) => message.id === id)).toBe(false);
+    expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toMatchObject([
+      { chunkIds: [replacement.id], task: "task 2" },
+    ]);
+  } finally {
+    f.dispose();
+  }
 });
 
 test.each([false, true])(

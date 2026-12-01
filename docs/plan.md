@@ -362,7 +362,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | D12 | No upstream PRs. Work only with released OpenCode plugin APIs. |
 | D14 | Install docs require `compaction.background: false` (lock L5). Lock rows B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. |
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
-| D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). About 11% above o200k on English. Base64 undercounts about 3× (risk, §11). |
+| D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). Measured on 13 real OpenCode and Pi sessions: 30k `tokenx` ≈ 28.8k o200k pooled (crossing median 29.2k); `tokenx` crosses 30k at the same message or up to 8 messages earlier, never later. Evidence: `tokenx-proto/evidence.md`. Base64 undercounts about 3× (risk, §11). |
 
 ## 11. Risks
 

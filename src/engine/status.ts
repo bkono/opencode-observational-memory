@@ -77,12 +77,14 @@ export function computeStatus(
 }
 
 export function liveBufferedChunks(state: EngineState, units: readonly Unit[]): Chunk[] {
-  const present = new Map(
-    units.filter((unit) => unit.observable).map(({ id, revision }) => [id, revision]),
+  const pendingRevisions = new Map(
+    units
+      .filter((unit) => unit.observable && !state.observedUnitIds.has(unit.id))
+      .map(({ id, revision }) => [id, revision]),
   );
   return state.buffered.filter((chunk) =>
     chunk.unitIds.every((id) => {
-      const revision = present.get(id);
+      const revision = pendingRevisions.get(id);
       return revision !== undefined && revision === chunk.unitRevisions[id];
     }),
   );

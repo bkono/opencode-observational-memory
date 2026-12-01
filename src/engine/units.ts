@@ -5,7 +5,10 @@
  */
 export interface UnitInput {
   readonly id: string;
-  /** Content hash. A stored row can change under the same id (for example a pruned tool result), so a buffered chunk stays live only while its units keep the revisions it observed (B11). */
+  /**
+   * Hash of the row as the provider sees it. OpenCode can rewrite a stored row under the same id,
+   * so a buffered chunk stays live only while its units keep the revisions it observed (B11).
+   */
   readonly revision: string;
   readonly role: "user" | "assistant";
   readonly tokens: number;

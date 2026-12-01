@@ -65,6 +65,18 @@ describe("B11: chunk liveness", () => {
     expect(decideStep(units, state, OPEN)).toContainEqual({ kind: "buffer", units });
   });
 
+  it("a buffered chunk overlapping an observed unit is not live", () => {
+    const units = read(assistant("observed"), assistant("pending", 7_000));
+    const state = withState({
+      observed: ["observed"],
+      buffered: [chunk("overlap", ["observed", "pending"], 7_010)],
+    });
+
+    expect(liveBufferedChunks(state, units)).toEqual([]);
+    expect(activatableChunks(state, units)).toEqual([]);
+    expect(ids(computeStatus(units, state).unbuffered)).toEqual(["pending"]);
+  });
+
   it("a stale chunk is skipped, not a stop: later live chunks still activate", () => {
     const units = read(user("u1"), assistant("a1"), assistant("a2"), assistant("a3"));
     const state = withState({

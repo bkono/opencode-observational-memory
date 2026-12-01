@@ -131,7 +131,8 @@ function resultText(value: unknown): string {
   );
 }
 
-// Mastra Code's thresholds are tokenx estimates. Exact BPE is superlinear on long pre-tokens.
+// Ports @mastra/memory's TokenCounter, pinned by src/test/fixtures/mastra-token-counts.json.
+// Mastra Code's thresholds are its tokenx estimates, and exact BPE is superlinear on long pre-tokens.
 function countUnit(head: UnitHead): number {
   const parts =
     head.role === "assistant" && head.tools.length > 0
@@ -223,7 +224,7 @@ export function indexTranscript(
     const injected = fact?.kind === "injected";
     const assistant = fact?.kind === "assistant" ? fact : undefined;
     const observed = counts.observedUnitIds.has(head.id);
-    const revision = unitRevision(head);
+    const revision = observed ? "" : unitRevision(head);
     if (observed) counts.memo.delete(head.id);
     if (role === "assistant") lastAssistant = assistant;
     const gap =

@@ -5,6 +5,8 @@ import { createContext } from "../plugin.ts";
 import { createMemoryStore, type MemoryStore, type ObservationText } from "../store.ts";
 import { type RequestMessage, transcriptTape, unitRevision } from "../units.ts";
 
+type ToolResult = Extract<RequestMessage, { role: "tool" }>["content"][number]["result"];
+
 export const SID = "ses_primary" as SessionContext["sessionID"];
 export const CHILD = "ses_child" as SessionContext["sessionID"];
 export const MINUTE = 60_000;
@@ -76,7 +78,7 @@ export function fixture(options: HarnessOptions = {}) {
       rows.set(id, { kind: "assistant", createdAt: now, provider, failed: false });
       return id;
     },
-    tool(value: number | string, between?: RequestMessage) {
+    tool(value: number | string | ToolResult, between?: RequestMessage) {
       const id = `a${++seq}`;
       const call = `call-${id}`;
       raw.push({
@@ -92,7 +94,10 @@ export function fixture(options: HarnessOptions = {}) {
             type: "tool-result",
             name: "read",
             id: call,
-            result: { type: "text", value: typeof value === "number" ? bulk(value) : value },
+            result:
+              typeof value === "object"
+                ? value
+                : { type: "text", value: typeof value === "number" ? bulk(value) : value },
           },
         ],
       });
