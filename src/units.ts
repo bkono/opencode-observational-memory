@@ -197,7 +197,8 @@ function hashRevision(hash: Hash, value: unknown): void {
     if (value.length <= 4 * REVISION_SAMPLE) {
       update(0);
     } else {
-      // Samples can miss edits between slices, but OpenCode does not rewrite stored attachments.
+      // Hashing whole multi-MiB fields breaks the hook's 50 ms budget; with the length prefix,
+      // only a same-length edit between windows goes unseen.
       const middle = Math.floor((value.length - REVISION_SAMPLE) / 2);
       update(0, REVISION_SAMPLE);
       update(middle, middle + REVISION_SAMPLE);

@@ -36,7 +36,7 @@ export const EMPTY_STATE: EngineState = Object.freeze({
 export interface Status {
   /** B10: tokens of observable units not yet observed, buffered or not. */
   readonly pendingTokens: number;
-  /** B10: pending tokens not covered by a live buffered chunk. */
+  /** B10: pending tokens not covered by a buffered chunk. */
   readonly unbufferedTokens: number;
   readonly unobserved: readonly Unit[];
   readonly unbuffered: readonly Unit[];
@@ -99,7 +99,7 @@ export function staleChunkIds(state: EngineState, units: ReadonlyMap<string, Uni
   return state.buffered.filter((chunk) => isStaleObservation(chunk, units)).map(({ id }) => id);
 }
 
-/** B14/B15: live buffered chunks, in order, up to the first one that covers an unread unit. */
+/** B14/B15: buffered chunks, in order, up to the first one that covers an unread unit. */
 export function activatableChunks(state: EngineState, units: readonly Unit[]): Chunk[] {
   const unread = new Set(units.filter((unit) => !unit.read).map((unit) => unit.id));
   const ready: Chunk[] = [];
