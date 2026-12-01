@@ -50,6 +50,7 @@ export default async function runLatency({ out, job }) {
   const actual = [];
   let host;
   let failure;
+  let diagnostic;
   let useSynthetic = false;
   try {
     writeJson(config, "opencode", {
@@ -103,6 +104,7 @@ export default async function runLatency({ out, job }) {
       }
     }
   } catch (error) {
+    diagnostic = String(error);
     failure =
       error instanceof Error && error.status
         ? `Latency API returned HTTP ${error.status}`
@@ -132,6 +134,7 @@ export default async function runLatency({ out, job }) {
     decisionArm,
     needsRowEvents,
     failure,
+    diagnostic,
   });
   const ok =
     !failure && grade.samples > 0 && grade.rejected === 0 && (!job.smoke || actual[0].rows > 0);

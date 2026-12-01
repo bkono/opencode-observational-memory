@@ -1,5 +1,23 @@
 import { pathToFileURL } from "node:url";
 
+// v2.4.3 history reads messages, parts, blob contents and the instruction epoch.
+// session_v2 selects the sample; project is its foreign key.
+const history = [
+  [
+    "project",
+    `WHERE src.id IN (SELECT s.project_id FROM live.session_v2 s JOIN sampled ON sampled.id = s.id)`,
+  ],
+  ["session_v2", "JOIN sampled ON sampled.id = src.id"],
+  ["session_message", "JOIN sampled ON sampled.id = src.session_id"],
+  ["session_part", "JOIN sampled ON sampled.id = src.session_id"],
+  ["instruction_state", "JOIN sampled ON sampled.id = src.session_id"],
+  [
+    "blob",
+    "WHERE src.hash IN (SELECT r.hash FROM live.blob_ref r JOIN sampled ON sampled.id = r.session_id)",
+  ],
+];
+const quote = (name) => `"${name.replaceAll('"', '""')}"`;
+
 export async function copyLatencyHistory(source, target, limit) {
   const { DatabaseSync } = await import("node:sqlite");
   using db = new DatabaseSync(target, { timeout: 1_000 });
@@ -13,21 +31,14 @@ export async function copyLatencyHistory(source, target, limit) {
     WHERE EXISTS (SELECT 1 FROM live.session_message m WHERE m.session_id = s.id)
     ORDER BY s.time_updated DESC, s.id LIMIT ?
   `).run(limit);
-  // v2.4.3 history reads message rows, their parts and blob contents, and the instruction epoch.
-  db.exec(`
-    INSERT OR IGNORE INTO main.project
-      SELECT p.* FROM live.project p WHERE p.id IN (
-        SELECT s.project_id FROM live.session_v2 s JOIN sampled ON sampled.id = s.id
-      );
-    INSERT INTO main.session_v2 SELECT s.* FROM live.session_v2 s JOIN sampled ON sampled.id = s.id;
-    INSERT INTO main.session_message SELECT m.* FROM live.session_message m JOIN sampled ON sampled.id = m.session_id;
-    INSERT INTO main.session_part SELECT p.* FROM live.session_part p JOIN sampled ON sampled.id = p.session_id;
-    INSERT INTO main.instruction_state SELECT i.* FROM live.instruction_state i JOIN sampled ON sampled.id = i.session_id;
-    INSERT INTO main.blob SELECT b.* FROM live.blob b WHERE b.hash IN (
-      SELECT r.hash FROM live.blob_ref r JOIN sampled ON sampled.id = r.session_id
-    );
-    COMMIT;
-  `);
+  const columns = db.prepare("SELECT name FROM pragma_table_info(?, 'main') ORDER BY cid");
+  for (const [table, selection] of history) {
+    const fields = columns.all(table).map(({ name }) => quote(name));
+    const conflict = table === "project" ? "OR IGNORE " : "";
+    db.exec(`INSERT ${conflict}INTO main.${quote(table)} (${fields.join(", ")})
+      SELECT ${fields.map((field) => `src.${field}`).join(", ")} FROM live.${quote(table)} src ${selection}`);
+  }
+  db.exec("COMMIT");
   return db
     .prepare("SELECT id FROM sampled ORDER BY rowid")
     .all()
