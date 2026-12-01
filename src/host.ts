@@ -41,6 +41,7 @@ export interface ContextHost {
   titleOf(sessionID: SessionID): Promise<string | undefined>;
   rows(sessionID: SessionID): Promise<ReadonlyMap<string, RowFact>>;
   owns(sessionID: SessionID, from?: { directory: string; workspaceID?: string }): Promise<boolean>;
+  directoryOf(sessionID: SessionID): Promise<string>;
   forkOf(sessionID: SessionID): Promise<ForkInfo | undefined>;
   hasTool(name: string): Promise<boolean>;
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
@@ -149,6 +150,7 @@ export function hostFrom(ctx: {
   return {
     parentOf: async (sessionID) => (await ctx.session.get({ sessionID })).parentID ?? undefined,
     titleOf: async (sessionID) => (await ctx.session.get({ sessionID })).title ?? undefined,
+    directoryOf: async (sessionID) => (await ctx.session.get({ sessionID })).location.directory,
     rows: async (sessionID) =>
       new Map((await ctx.session.context({ sessionID })).map((row) => [row.id, rowFact(row)])),
     async owns(sessionID, from) {

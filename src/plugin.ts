@@ -5,7 +5,7 @@ import type {
   SessionGenerate,
 } from "@opencode/plugin/promise/session";
 import type { CompactionFallback } from "./compaction.ts";
-import type { Backoff, BackoffKind } from "./engine/index.ts";
+import { type BackoffKind, THRESHOLDS } from "./engine/index.ts";
 import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
 import { createObserver } from "./observer.ts";
@@ -18,7 +18,9 @@ import {
   recall,
 } from "./recall.ts";
 import { createReflector } from "./reflector.ts";
+import { attachStatusRpc, type StatusPublisher, type StatusSource } from "./rpc.ts";
 import { type FailureStage, Session, type SessionDeps } from "./session.ts";
+import { type OmEvent, type OmStatus, STATUS_VERSION } from "./status.ts";
 
 const CODE_MODE_TOOL = "execute";
 
@@ -40,14 +42,6 @@ interface Failover {
   readonly attempts: readonly AttemptStatus[];
 }
 
-interface StatusBoard {
-  readonly models: ModelsStatus;
-  readonly lastFailover?: Failover;
-  readonly lastError?: ModelError;
-  readonly backoff: Backoff;
-  readonly readOnly?: ReturnType<Session["readOnlyReason"]>;
-}
-
 const FAILURE_CODE = {
   gate: "PARENT_LOOKUP_FAILED",
   context: "CONTEXT_SHAPING_FAILED",
@@ -58,6 +52,17 @@ const FAILURE_CODE = {
   block: "OBSERVER_CALL_FAILED",
   reflect: "REFLECTOR_CALL_FAILED",
 } as const satisfies Record<FailureStage, string>;
+
+const COMPACTION_REASONS = {
+  "native-checkpoint": {
+    code: "COMPACTION_NATIVE_CHECKPOINT",
+    reason: "The preceding checkpoint uses native replay.",
+  },
+  "retained-tail-over-cap": {
+    code: "COMPACTION_RETAINED_TAIL_OVER_CAP",
+    reason: "The retained tail exceeds the model input cap.",
+  },
+} satisfies Record<CompactionFallback, { code: string; reason: string }>;
 
 type Trace = (
   entry: { sessionID: SessionID } & (
@@ -76,25 +81,46 @@ type Trace = (
 interface ContextOptions
   extends Omit<
     SessionDeps,
-    "time" | "clock" | "fail" | "served" | "rewound" | "forked" | "forkSource" | "traced"
+    | "time"
+    | "clock"
+    | "fail"
+    | "served"
+    | "succeeded"
+    | "changed"
+    | "rewound"
+    | "forked"
+    | "forkSource"
+    | "traced"
   > {
   readonly timeZone?: string;
   readonly clock?: () => number;
   readonly trace?: Trace;
   readonly models?: () => ModelsStatus;
+  readonly location?: Plugin.Context["location"];
+  readonly disabled?: boolean;
+  readonly changed?: SessionDeps["changed"];
 }
 
 function summaries(attempts: readonly Attempt[]): AttemptStatus[] {
-  return attempts.map(({ message: _message, ...fields }) => fields);
+  return attempts.map(({ model, kind, tag, reason, status }) => ({
+    model,
+    kind,
+    ...(tag !== undefined && { tag }),
+    ...(reason !== undefined && { reason }),
+    ...(status !== undefined && { status }),
+  }));
 }
 
 export function createContext(options: ContextOptions) {
   const clock = options.clock ?? Date.now;
   const childLookups = new Map<SessionID, Promise<boolean>>();
   const sessions = new Map<SessionID, Session>();
-  const errors = new Map<SessionID, ModelError>();
+  const errors = new Map<SessionID, Map<FailureStage, ModelError>>();
   const failovers = new Map<SessionID, Failover>();
   const tracedChains = new Map<SessionID, string>();
+  const recent = new Map<SessionID, OmEvent[]>();
+  const updated = new Map<SessionID, number>();
+  const scopes = new Map<SessionID, ReturnType<StatusSource["scope"]>>();
   let disposed = false;
   let cleanup: Promise<void> | undefined;
   const emit: Trace = (entry) => {
@@ -104,41 +130,87 @@ export function createContext(options: ContextOptions) {
       process.stderr.write("[opencode-om] trace write failed\n");
     }
   };
+  function changed(sessionID: SessionID) {
+    if (disposed) return;
+    updated.set(sessionID, clock());
+    options.changed?.(sessionID);
+  }
+
+  function note(sessionID: SessionID, kind: string, detail?: string) {
+    const entries = recent.get(sessionID) ?? [];
+    recent.set(sessionID, [
+      ...entries.slice(-11),
+      { kind, at: clock(), ...(detail && { detail }) },
+    ]);
+    changed(sessionID);
+  }
+
+  function latestFailure(sessionID: SessionID) {
+    return [...(errors.get(sessionID)?.values() ?? [])].at(-1);
+  }
+
   const deps: SessionDeps = {
     ...options,
     time: timeFormats(options.timeZone),
     clock,
+    changed(sessionID, event) {
+      if (event) note(sessionID, event);
+      else changed(sessionID);
+    },
     fail(sessionID, kind, { attempts = [], reason } = {}) {
+      if (disposed) return;
       const code = FAILURE_CODE[kind];
       const failure = { kind, code, at: clock(), attempts: summaries(attempts), reason };
-      errors.set(sessionID, failure);
+      const stages = errors.get(sessionID) ?? new Map<FailureStage, ModelError>();
+      stages.delete(kind);
+      stages.set(kind, failure);
+      errors.set(sessionID, stages);
       emit({ event: "model-error", sessionID, ...failure });
+      note(sessionID, "error", reason ?? code);
       process.stderr.write(`[opencode-om] ${kind}: ${code}\n`);
     },
+    succeeded(sessionID, stage) {
+      if (errors.get(sessionID)?.delete(stage)) changed(sessionID);
+    },
     served(sessionID, kind, { model, attempts }) {
+      if (disposed) return;
       if (!attempts.length) {
-        failovers.delete(sessionID);
+        if (failovers.delete(sessionID)) changed(sessionID);
         return;
       }
       const failover = { at: clock(), kind, servedBy: model, attempts: summaries(attempts) };
       failovers.set(sessionID, failover);
       emit({ event: "failover", sessionID, ...failover });
+      note(sessionID, "failover", model);
     },
     rewound(sessionID, to, source) {
       emit({ event: "rewind", sessionID, to, source });
+      note(sessionID, "rewind", source);
     },
     forked(sessionID, counts) {
       emit({ event: "fork", sessionID, ...counts });
+      note(sessionID, "fork");
     },
     forkSource: (sessionID) => sessionFor(sessionID).readForFork(),
-    traced: (sessionID, entry) => emit({ sessionID, ...entry }),
+    traced(sessionID, entry) {
+      emit({ sessionID, ...entry });
+      if (
+        entry.event === "prepare-start" ||
+        entry.event === "prepared" ||
+        entry.event === "published"
+      )
+        note(sessionID, entry.event);
+    },
   };
 
   function childOf(sessionID: SessionID): Promise<boolean> {
     const cached = childLookups.get(sessionID);
     if (cached) return cached;
     const lookup = options.host.parentOf(sessionID).then(
-      (parent) => parent !== undefined,
+      (parent) => {
+        deps.succeeded(sessionID, "gate");
+        return parent !== undefined;
+      },
       (error: unknown) => {
         childLookups.delete(sessionID);
         throw error;
@@ -153,10 +225,92 @@ export function createContext(options: ContextOptions) {
     if (cached) return cached;
     const session = new Session(sessionID, deps);
     sessions.set(sessionID, session);
+    updated.set(sessionID, clock());
     return session;
   }
 
+  function requireID(id: string): SessionID {
+    if (!isSessionID(id)) throw new Error("Invalid OpenCode session ID");
+    return id;
+  }
+
+  const statusSource: StatusSource = {
+    scope(id) {
+      const sessionID = requireID(id);
+      const cached = scopes.get(sessionID);
+      if (cached) return cached;
+      const load = async (): ReturnType<StatusSource["scope"]> => {
+        if (!(await options.host.owns(sessionID, options.location)))
+          return { kind: "wrong_location", directory: await options.host.directoryOf(sessionID) };
+        return { kind: (await childOf(sessionID)) ? "subagent" : "primary" };
+      };
+      const pending = load().catch((error: unknown) => {
+        if (scopes.get(sessionID) === pending) scopes.delete(sessionID);
+        throw error;
+      });
+      scopes.set(sessionID, pending);
+      return pending;
+    },
+    async status(id) {
+      const sessionID = requireID(id);
+      const { readOnly, ...facts } = await sessionFor(sessionID).statusFacts();
+      const { chain = [], available = [], reason } = options.models?.() ?? {};
+      const models = { chain, available, ...(reason && { reason }) };
+      const paused: OmStatus["paused"] = options.disabled
+        ? { kind: "disabled", reason: "OPENCODE_OM_DISABLE is set." }
+        : reason && available.length === 0
+          ? { kind: "no-model", reason }
+          : readOnly
+            ? {
+                kind: "read-only",
+                reason:
+                  readOnly === "version"
+                    ? "A newer OM version wrote this memory."
+                    : "Another OM writer changed this memory.",
+              }
+            : undefined;
+      const failure = latestFailure(sessionID);
+      const fallback = failure?.reason && COMPACTION_REASONS[failure.reason];
+      const lastFallback = failovers.get(sessionID);
+      return {
+        ...facts,
+        v: STATUS_VERSION,
+        sessionID,
+        at: updated.get(sessionID) ?? 0,
+        threshold: THRESHOLDS.messageTokens,
+        blockAfter: THRESHOLDS.observationBlockAfter,
+        reflectionTokens: THRESHOLDS.reflectionTokens,
+        models,
+        ...(paused && { paused }),
+        ...(failure && {
+          lastFailure: {
+            stage: failure.kind,
+            code: fallback?.code ?? failure.code,
+            at: failure.at,
+            attempts: failure.attempts,
+            ...(failure.kind === "compaction" && {
+              reason: fallback?.reason ?? "OM could not prepare a safe checkpoint.",
+            }),
+          },
+        }),
+        ...(lastFallback && { lastFallback }),
+        recent: recent.get(sessionID) ?? [],
+      };
+    },
+    observations(id) {
+      return sessionFor(requireID(id)).observations();
+    },
+  };
+
   return {
+    ...statusSource,
+    modelsChanged() {
+      for (const id of sessions.keys()) changed(id);
+    },
+    placementChanged(sessionID: SessionID) {
+      scopes.delete(sessionID);
+      sessions.get(sessionID)?.invalidateStatus();
+    },
     async context(event: SessionContext): Promise<void> {
       if (disposed) return;
       const { sessionID } = event;
@@ -192,6 +346,7 @@ export function createContext(options: ContextOptions) {
           event.messages = output;
         }
         markEmitted();
+        deps.succeeded(sessionID, "context");
       } catch {
         deps.fail(sessionID, stage);
       }
@@ -224,7 +379,10 @@ export function createContext(options: ContextOptions) {
         }
         stage = "context";
         const shaped = await sessionFor(sessionID).shapeGenerate(event.messages, event.model);
-        if (!disposed) event.messages = shaped;
+        if (!disposed) {
+          event.messages = shaped;
+          deps.succeeded(sessionID, "context");
+        }
       } catch {
         deps.fail(sessionID, stage);
       }
@@ -257,6 +415,7 @@ export function createContext(options: ContextOptions) {
         )
           return;
         await sessionFor(sessionID).onRevert(to);
+        deps.succeeded(sessionID, "revert");
       } catch {
         deps.fail(sessionID, "revert");
       }
@@ -266,6 +425,7 @@ export function createContext(options: ContextOptions) {
       try {
         if ((await childOf(sessionID)) || disposed) return;
         await sessionFor(sessionID).fork();
+        deps.succeeded(sessionID, "fork");
       } catch {
         deps.fail(sessionID, "fork");
       }
@@ -294,17 +454,8 @@ export function createContext(options: ContextOptions) {
         return RECALL_UNAVAILABLE;
       }
     },
-    status(sessionID: SessionID): StatusBoard {
-      return {
-        models: options.models?.() ?? { chain: [], available: [], reason: undefined },
-        lastFailover: failovers.get(sessionID),
-        lastError: errors.get(sessionID),
-        backoff: sessions.get(sessionID)?.modelBackoff() ?? {},
-        readOnly: sessions.get(sessionID)?.readOnlyReason(),
-      };
-    },
     lastFailure(sessionID: SessionID) {
-      const failure = errors.get(sessionID);
+      const failure = latestFailure(sessionID);
       if (failure)
         return { stage: failure.kind, code: failure.code, at: failure.at, reason: failure.reason };
     },
@@ -323,6 +474,9 @@ export function createContext(options: ContextOptions) {
       errors.clear();
       failovers.clear();
       tracedChains.clear();
+      recent.clear();
+      updated.clear();
+      scopes.clear();
       return cleanup;
     },
   };
@@ -330,22 +484,62 @@ export function createContext(options: ContextOptions) {
 
 export async function attachContext(
   ctx: Pick<Plugin.Context, "session" | "model"> &
-    Partial<Pick<Plugin.Context, "location" | "tool">>,
-  options: Omit<ContextOptions, "host">,
+    Partial<Pick<Plugin.Context, "location" | "tool" | "rpc" | "event">>,
+  options: Omit<ContextOptions, "host" | "location" | "changed">,
 ) {
-  const om = createContext({ ...options, host: hostFrom(ctx) });
-  if (ctx.tool) await attachRecall(ctx.tool, om.recall);
-  await ctx.session.hook("context", om.context);
-  await ctx.session.hook("compaction", om.compaction);
-  await ctx.session.hook("generate", om.generate);
-  await ctx.session.hook("fork", ({ sessionID }) => om.fork(sessionID));
-  return om;
+  let publisher: StatusPublisher | undefined;
+  const owner = new AbortController();
+  const om = createContext({
+    ...options,
+    location: ctx.location,
+    host: hostFrom(ctx),
+    changed: (id) => publisher?.changed(id),
+  });
+  async function dispose() {
+    owner.abort();
+    await Promise.all([publisher?.dispose(), om.dispose()]);
+  }
+  try {
+    if (ctx.rpc) {
+      publisher = await attachStatusRpc(ctx.rpc, om);
+      if (ctx.event)
+        void watchPlacement(ctx.event, om.placementChanged, owner.signal).catch(() => {
+          if (!owner.signal.aborted)
+            process.stderr.write("[opencode-om] placement events stopped\n");
+        });
+    }
+    if (!options.disabled) {
+      if (ctx.tool) await attachRecall(ctx.tool, om.recall);
+      await ctx.session.hook("context", om.context);
+      await ctx.session.hook("compaction", om.compaction);
+      await ctx.session.hook("generate", om.generate);
+      await ctx.session.hook("fork", ({ sessionID }) => om.fork(sessionID));
+    }
+    return { ...om, dispose };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+async function watchPlacement(
+  event: Plugin.Context["event"],
+  changed: ReturnType<typeof createContext>["placementChanged"],
+  signal: AbortSignal,
+): Promise<void> {
+  for await (const { data } of event.subscribe({
+    types: ["session.moved", "session.deleted"],
+    signal,
+  })) {
+    if (signal.aborted) return;
+    if (isSessionID(data.sessionID)) changed(data.sessionID);
+  }
 }
 
 export async function attachProductionContext(
   ctx: Pick<
     Plugin.Context,
-    "session" | "model" | "experimental" | "event" | "options" | "location" | "tool"
+    "session" | "model" | "experimental" | "event" | "options" | "location" | "tool" | "rpc"
   >,
   options: Pick<ContextOptions, "store" | "timeZone" | "trace">,
 ) {
@@ -355,7 +549,8 @@ export async function attachProductionContext(
     generate: (request, opts) => ctx.experimental.generate.text(request, opts),
   });
   const events = new AbortController();
-  void watchModels(ctx.event, chain, events.signal).catch(() => {
+  let notifyModelsChanged: (() => void) | undefined;
+  void watchModels(ctx.event, chain, events.signal, () => notifyModelsChanged?.()).catch(() => {
     if (!events.signal.aborted)
       process.stderr.write("[opencode-om] model catalog events stopped\n");
   });
@@ -367,6 +562,7 @@ export async function attachProductionContext(
       reflector: createReflector(chain),
       models: () => chain.status(),
     });
+    notifyModelsChanged = om.modelsChanged;
     void watchReverts(ctx.event, om.revert, events.signal).catch(() => {
       if (!events.signal.aborted) process.stderr.write("[opencode-om] revert events stopped\n");
     });

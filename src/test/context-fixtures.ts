@@ -93,6 +93,7 @@ export function fixture(options: HarnessOptions = {}) {
     host: {
       rows: async () => rows,
       owns: async () => true,
+      directoryOf: async () => "/fixture",
       forkOf: async () => undefined,
       hasTool: async () => false,
       parentOf: async (id) => (id === CHILD ? SID : undefined),

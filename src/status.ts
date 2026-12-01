@@ -64,6 +64,7 @@ export const statusSchema = z.object({
       code: z.string(),
       at: z.number(),
       attempts: z.array(attemptStatus).readonly(),
+      reason: z.string().optional(),
     })
     .optional(),
   lastFallback: z
@@ -147,7 +148,7 @@ export function formatReport(status: OmStatus): string {
   if (!paused && workLine) lines.push(`  work: ${workLine}`);
   if (lastFailure) {
     lines.push(
-      `  last error: ${lastFailure.stage} · ${lastFailure.code} · ${formatTime(lastFailure.at)}`,
+      `  last error: ${lastFailure.stage} · ${lastFailure.code} · ${formatTime(lastFailure.at)}${lastFailure.reason ? ` · ${lastFailure.reason}` : ""}`,
       ...attemptLines(lastFailure.attempts),
     );
   }

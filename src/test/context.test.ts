@@ -792,7 +792,7 @@ test("B44: a rejected model call backs off and projects committed memory with a 
   expect(run.mock.calls.length).toBeGreaterThan(attempts);
 });
 
-test("B44/B46: failure and failover are visible, and a clean success clears failover", async () => {
+test("B60/B44/B46: a stage success clears its failure and a clean success clears failover", async () => {
   const attempt: Attempt = {
     model: "fixture/broken",
     kind: "transient",
@@ -825,27 +825,30 @@ test("B44/B46: failure and failover are visible, and a clean success clears fail
   f.user();
   f.assistant(bulk(7_000));
   await send();
-  expect(f.status(SID)).toMatchObject({
-    lastError: {
-      kind: "buffer",
+  expect(await f.status(SID)).toMatchObject({
+    lastFailure: {
+      stage: "buffer",
       attempts: [{ model: attempt.model, tag: attempt.tag, status: 500 }],
     },
-    lastFailover: undefined,
     backoff: { buffer: { ms: MINUTE, until: f.now + MINUTE } },
   });
+  expect((await f.status(SID)).lastFallback).toBeUndefined();
   f.advance(MINUTE - 1);
   await send();
   expect(run).toHaveBeenCalledTimes(1);
   f.advance(1);
   await send();
-  expect(f.status(SID).backoff).toEqual({ buffer: { ms: 2 * MINUTE, until: f.now + 2 * MINUTE } });
+  expect((await f.status(SID)).backoff).toEqual({
+    buffer: { ms: 2 * MINUTE, until: f.now + 2 * MINUTE },
+  });
   f.advance(2 * MINUTE);
   await send();
-  expect(f.status(SID)).toMatchObject({
+  expect(await f.status(SID)).toMatchObject({
     backoff: {},
-    lastFailover: { kind: "buffer", servedBy: success.model, attempts: [{ model: attempt.model }] },
+    lastFallback: { kind: "buffer", servedBy: success.model, attempts: [{ model: attempt.model }] },
   });
-  expect(f.status(SID).backoff).toEqual({});
+  expect((await f.status(SID)).lastFailure).toBeUndefined();
+  expect((await f.status(SID)).backoff).toEqual({});
   expect(f.store.records(SID)).toMatchObject([{ kind: "chunk", model: success.model }]);
   expect(f.store.records(SID)[0]).not.toHaveProperty("attempts");
   expect(trace.mock.calls.map(([entry]) => entry)).toEqual(
@@ -855,11 +858,11 @@ test("B44/B46: failure and failover are visible, and a clean success clears fail
       expect.objectContaining({ event: "failover", kind: "buffer", servedBy: success.model }),
     ]),
   );
-  expect(JSON.stringify([f.status(SID), trace.mock.calls])).not.toContain(attempt.message);
+  expect(JSON.stringify([await f.status(SID), trace.mock.calls])).not.toContain(attempt.message);
   f.assistant(bulk(7_000));
   await send();
   expect(run).toHaveBeenCalledTimes(4);
-  expect(f.status(SID).lastFailover).toBeUndefined();
+  expect((await f.status(SID)).lastFallback).toBeUndefined();
 });
 
 function blockingSiblings() {
@@ -896,7 +899,7 @@ test("B46: parallel block successes update failover in completion order", async 
   await flushWork();
   first.resolve(FALLBACK_OBSERVATION);
   await turn;
-  expect(f.status(SID).lastFailover).toMatchObject({
+  expect((await f.status(SID)).lastFallback).toMatchObject({
     kind: "block",
     servedBy: FALLBACK_OBSERVATION.model,
   });
@@ -912,11 +915,11 @@ test("B46: a failed block sibling does not erase a successful batch's failover",
   await flushWork();
   first.reject(new ChainError([FALLBACK_ATTEMPT]));
   expect(hasOM((await turn).messages)).toBe(false);
-  const { lastFailover, lastError, backoff } = f.status(SID);
-  expect(lastError?.kind).toBe("block");
-  expect(lastError?.attempts.map(({ tag }) => tag)).toEqual([FALLBACK_ATTEMPT.tag]);
+  const { lastFallback, lastFailure, backoff } = await f.status(SID);
+  expect(lastFailure?.stage).toBe("block");
+  expect(lastFailure?.attempts.map(({ tag }) => tag)).toEqual([FALLBACK_ATTEMPT.tag]);
   expect(backoff.block).toEqual({ ms: MINUTE, until: f.now + MINUTE });
-  expect(lastFailover).toMatchObject({ kind: "block", servedBy: FALLBACK_OBSERVATION.model });
+  expect(lastFallback).toMatchObject({ kind: "block", servedBy: FALLBACK_OBSERVATION.model });
   expect(trace).toHaveBeenCalledWith(expect.objectContaining({ event: "failover", kind: "block" }));
   expect(f.store.records(SID)).toEqual([]);
 });
@@ -940,7 +943,8 @@ test("B45: unavailable models stop new calls but keep committed memory in the re
   expect(hasOM((await f.send({ model: OTHER })).messages)).toBe(true);
   await flushWork();
   expect(run).not.toHaveBeenCalled();
-  expect(f.status(SID).models).toMatchObject({ available: [], reason: expect.any(String) });
+  expect((await f.status(SID)).models).toMatchObject({ available: [], reason: expect.any(String) });
+  expect((await f.status(SID)).paused?.kind).toBe("no-model");
 });
 
 test.each(["provider_change", "ttl", "threshold"] as const)(
@@ -1427,11 +1431,11 @@ test("B58: a restart drops the buffered reflection and backoff", async () => {
   await failure.buffer("first", [ask, old], 6_100, 20_100);
   await failure.send({ model: OTHER, messages: f.raw.slice(0, 3) });
   await flushWork();
-  expect(Object.keys(failure.status(SID).backoff)).toContain("reflect");
+  expect(Object.keys((await failure.status(SID)).backoff)).toContain("reflect");
   failure.dispose();
   const afterFailure = fixture({ storage: failureStorage, host: { rows: async () => f.rows } });
   await afterFailure.send({ model: OTHER, messages: f.raw.slice(0, 3) });
-  expect(afterFailure.status(SID).backoff).toEqual({});
+  expect((await afterFailure.status(SID)).backoff).toEqual({});
 });
 
 test("B57: the next hook reloads a moved session before projection and aborts old observation work", async () => {

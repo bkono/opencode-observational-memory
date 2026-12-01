@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { attachStatusRpc, type OM_RPC, type StatusSource } from "../rpc.ts";
 import { PLUGIN_ID } from "../server.ts";
 import { STATUS_VERSION } from "../status.ts";
+import { fixture as contextFixture, SID } from "./context-fixtures.ts";
 
 const status: Awaited<ReturnType<StatusSource["status"]>> = {
   v: STATUS_VERSION,
@@ -125,4 +126,20 @@ it("B62: observations returns memory only for a primary session in this location
   await expect(handlers.observations({ sessionID: "ses_child" }, context)).resolves.toBeNull();
   await expect(handlers.observations({ sessionID: "ses_other" }, context)).resolves.toBeNull();
   await publisher.dispose();
+});
+
+it("B60: a disabled plugin answers the status RPC with paused disabled", async () => {
+  const om = contextFixture({
+    disabled: true,
+    models: () => ({ chain: ["fixture/offline"], available: [], reason: "No model" }),
+  });
+  const { publisher, handlers, context } = await fixture(om);
+  expect(await handlers.status({ sessionID: SID }, context)).toMatchObject({
+    v: 1,
+    sessionID: SID,
+    pendingTokens: null,
+    paused: { kind: "disabled" },
+  });
+  await publisher.dispose();
+  await om.dispose();
 });
