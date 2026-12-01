@@ -639,6 +639,12 @@ export class Session {
         });
         if (!input) return;
         await waitFor(input.pending, signal);
+        if (input.pending) {
+          await this.lock.run(() => {
+            if (!signal.aborted && this.observation === input.pending) this.retire("observation");
+          });
+        }
+        if (signal.aborted) return;
         const port = input.running ? this.deps.observer : undefined;
         const windowTokens = input.running
           ? await this.deps.host.inputWindow(model, this.id)
@@ -646,7 +652,6 @@ export class Session {
         const plan = await this.lock.run(async () => {
           const snapshot = await this.readLatest();
           if (signal.aborted || snapshot.readOnly || input.epoch !== this.epoch) return;
-          if (input.pending && this.observation === input.pending) this.retire("observation");
           const transcript = indexTranscript(
             input.tape,
             input.facts,

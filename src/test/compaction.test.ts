@@ -87,6 +87,41 @@ test.each([false, true])(
   },
 );
 
+test("B55/B17: a slow window lookup does not extend the observer's 60 second wait", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const catalog = Promise.withResolvers<number>();
+  const pending = Promise.withResolvers<ObservationText>();
+  const started = Promise.withResolvers<AbortSignal>();
+  const f = fixture({
+    host: { inputWindow: () => catalog.promise },
+    observer: {
+      available: () => true,
+      async run({ signal, mode }) {
+        if (mode === "block") return observed;
+        started.resolve(signal);
+        return pending.promise;
+      },
+    },
+  });
+  try {
+    f.assistant(bulk(6_500));
+    await f.send();
+    const signal = await started.promise;
+    f.user(bulk(2_100));
+    const compacting = f.compact("check");
+    await flushWork();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(signal.aborted).toBe(true);
+    catalog.resolve(200_000);
+    expect(await compacting).toBeDefined();
+  } finally {
+    catalog.resolve(200_000);
+    pending.resolve(observed);
+    await f.dispose();
+    vi.useRealTimers();
+  }
+});
+
 test("B55/P5-4: observer failure or unavailable observer at the backstop leaves the host result unset", async () => {
   const failing = fixture({
     observer: {
