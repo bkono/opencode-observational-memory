@@ -1,6 +1,8 @@
 import {
   activatableChunks,
   applyActivation,
+  applyBuffer,
+  applyDiscard,
   applyReadRule,
   type Chunk,
   decideStep,
@@ -8,8 +10,10 @@ import {
   type EngineState,
   exemptUnitIds,
   type Gates,
+  observationRevisions,
   planBlocking,
   type StepAction,
+  staleChunkIds,
   type Unit,
   type UnitInput,
 } from "../engine/index.ts";
@@ -102,6 +106,8 @@ export class Simulation {
   step(...appended: UnitInput[]): StepAction[] {
     this.units.push(...appended);
     const units = this.view();
+    const stale = staleChunkIds(this.state, new Map(units.map((unit) => [unit.id, unit])));
+    this.state = applyDiscard(this.state, stale);
     const actions = decideStep(units, this.state, this.gates);
     for (const action of actions) this.perform(action, units);
     return actions;
@@ -119,7 +125,7 @@ export class Simulation {
     return {
       id: `c${this.seq}`,
       unitIds: units.map(({ id }) => id),
-      unitRevisions: Object.fromEntries(units.map(({ id, revision }) => [id, revision])),
+      unitRevisions: observationRevisions(units),
       messageTokens: tokens,
       observationTokens: Math.ceil(tokens / 10),
     };
@@ -129,10 +135,7 @@ export class Simulation {
     this.log.push(action.kind);
     switch (action.kind) {
       case "buffer":
-        this.state = {
-          ...this.state,
-          buffered: [...this.state.buffered, this.observe(action.units)],
-        };
+        this.state = applyBuffer(this.state, this.observe(action.units));
         return;
       case "activate":
         this.state = applyActivation(this.state, action.chunks, exemptUnitIds(units));
@@ -140,8 +143,7 @@ export class Simulation {
       case "block": {
         const plan = planBlocking(units, this.state, this.gates.canObserve);
         this.state = applyActivation(this.state, plan.activate, exemptUnitIds(units));
-        const observed = plan.batches.map((batch) => this.observe(batch));
-        this.state = { ...this.state, buffered: [...this.state.buffered, ...observed] };
+        for (const batch of plan.batches) this.state = applyBuffer(this.state, this.observe(batch));
         this.state = applyActivation(
           this.state,
           activatableChunks(this.state, units),

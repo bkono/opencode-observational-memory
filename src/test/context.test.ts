@@ -4,10 +4,10 @@ import { createRequire } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { expect, test, vi } from "vitest";
-import { BUFFER_WAIT_MS, liveBufferedChunks, omittedUnitIds } from "../engine/index.ts";
+import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
 import type { ObservationText } from "../store.ts";
 import { replay } from "../store.ts";
-import { indexTranscript, type RequestMessage, transcriptTape } from "../units.ts";
+import type { RequestMessage } from "../units.ts";
 import {
   bulk,
   bytes,
@@ -17,6 +17,7 @@ import {
   MINUTE,
   MODEL,
   requestEvent,
+  rng,
   SID,
   text,
 } from "./context-fixtures.ts";
@@ -230,26 +231,29 @@ test("32 activated 2 MiB tool attachments leave the hook below 50 ms", async () 
   }
 });
 
-test.each([1, 8])("%i pending 2 MiB tool attachments leave the hook below 50 ms", async (count) => {
-  const timings = [];
-  for (let trial = 0; trial < 5; trial++) {
-    const f = fixture();
-    try {
-      for (let i = 0; i < count; i++) f.tool(mediaResult(i));
-      f.user("next");
-      for (const lane of ["cold", "repeat"]) {
-        const { input, messages, timing } = await timeMediaHook(f, lane);
-        timings.push(timing);
-        expect(messages).toBe(input);
-        expect(f.store.records(SID)).toEqual([]);
+test.each([1, 8, 32])(
+  "%i pending 2 MiB tool attachments leave the hook below 50 ms",
+  async (count) => {
+    const timings = [];
+    for (let trial = 0; trial < 5; trial++) {
+      const f = fixture();
+      try {
+        for (let i = 0; i < count; i++) f.tool(mediaResult(i));
+        f.user("next");
+        for (const lane of ["cold", "repeat"]) {
+          const { input, messages, timing } = await timeMediaHook(f, lane);
+          timings.push(timing);
+          expect(messages).toBe(input);
+          expect(f.store.records(SID)).toEqual([]);
+        }
+      } finally {
+        f.dispose();
       }
-    } finally {
-      f.dispose();
     }
-  }
-  console.info(`Pending media (${count}):`, JSON.stringify(timings));
-  expect(Math.max(...timings.map(({ wallMs }) => wallMs))).toBeLessThan(50);
-});
+    console.info(`Pending media (${count}):`, JSON.stringify(timings));
+    expect(Math.max(...timings.map(({ wallMs }) => wallMs))).toBeLessThan(50);
+  },
+);
 
 test("a changed owned tool result under the same id crosses the buffering threshold", async () => {
   const f = fixture({
@@ -446,18 +450,63 @@ test("revising an activated tool result leaves it omitted and the prefix unchang
   expect(bytes((await f.send({ model: OTHER })).messages)).toEqual(bytes(first.messages));
   expect(f.store.records(SID)).toEqual(records);
   const { engine } = await f.store.read(SID);
-  const { units } = indexTranscript(
-    transcriptTape(f.raw),
-    f.rows,
-    new Intl.DateTimeFormat("en-US"),
-    new Map(),
-    { observedUnitIds: engine.observedUnitIds, memo: new Map() },
-  );
   expect(omittedUnitIds(engine)).toContain(owner);
-  expect(liveBufferedChunks(engine, units).map(({ id }) => id)).toEqual(["later"]);
+  expect(engine.buffered.map(({ id }) => id)).toEqual(["later"]);
 });
 
-test("restoring a superseded revision cannot activate its buffered observation", async () => {
+test("restoring a superseded revision before activation never publishes overlapping observations", async () => {
+  let observations = 0;
+  const f = fixture({
+    observer: {
+      available: () => true,
+      run: async () => {
+        const n = ++observations;
+        return { observations: `summary ${n}`, task: `task ${n}`, observationTokens: 50 };
+      },
+    },
+  });
+  try {
+    const a = f.assistant(`original ${bulk(7_000)}`);
+    const original = f.raw[0];
+    if (original?.role !== "assistant") throw new Error("Missing original assistant");
+    const revised = { ...original, content: [text(`replacement ${bulk(7_000)}`)] };
+    const land = async () => {
+      await f.send();
+      await flushWork();
+    };
+
+    await land();
+    f.raw[0] = revised;
+    const b = f.assistant(bulk(7_000));
+    await land();
+    f.raw[0] = original;
+    await land();
+    f.raw[0] = revised;
+    f.assistant(bulk(35_000));
+    const tail = f.raw.at(-1);
+    if (tail?.role !== "assistant") throw new Error("Missing tail assistant");
+    f.raw[f.raw.length - 1] = {
+      ...tail,
+      content: [...tail.content, { type: "tool-call", name: "read", id: "open", input: {} }],
+    };
+    await land();
+
+    const projected = await f.send();
+    const { engine, section } = await f.store.read(SID);
+    expect(section?.chunks.flatMap(({ unitIds }) => unitIds)).toEqual([a, b]);
+    expect(engine.observedUnitIds).toEqual(new Set([a, b]));
+    expect(section?.chunks.map(({ observations, task }) => [observations, task])).toEqual([
+      ["summary 4", "task 4"],
+    ]);
+    expect(section?.task).toBe("task 4");
+    expect(JSON.stringify(projected.messages[0])).toContain("task 4");
+    expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(1);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("restoring a superseded revision after activation preserves the replacement summary and task", async () => {
   let observations = 0;
   const f = fixture({
     observer: {
@@ -477,7 +526,7 @@ test("restoring a superseded revision cannot activate its buffered observation",
     f.raw[0] = { ...original, content: [text(`replacement ${bulk(7_000)}`)] };
     await f.send();
     await flushWork();
-    const buffered = f.store.records(SID);
+    const buffered = f.store.records(SID).filter(({ kind }) => kind === "chunk");
     expect(buffered).toMatchObject([
       { kind: "chunk", unitIds: [id], observations: "summary 1", task: "task 1" },
       { kind: "chunk", unitIds: [id], observations: "summary 2", task: "task 2" },
@@ -506,6 +555,102 @@ test("restoring a superseded revision cannot activate its buffered observation",
   } finally {
     f.dispose();
   }
+});
+
+test("a buffered unit that disappears cannot revive when the entire request is restored", async () => {
+  const f = fixture();
+  try {
+    const id = f.assistant(bulk(7_000));
+    await f.buffer("missing", [id], 7_000);
+    const original = f.raw.pop();
+    if (!original) throw new Error("Missing original assistant");
+    await f.send();
+    f.raw.push(original);
+    f.assistant(bulk(24_000));
+    expect(hasOM((await f.send()).messages)).toBe(false);
+    expect((await f.store.read(SID)).engine.buffered).toEqual([]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("revision and buffering interleavings keep coverage unique and replayable", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  const witnessed = new Set<string>();
+  try {
+    for (let seed = 1; seed <= 12; seed++) {
+      const random = rng(seed);
+      const landings: Array<() => void> = [];
+      const originals = new Map<number, RequestMessage>();
+      const f = fixture({
+        observer: {
+          available: () => true,
+          run: ({ mode, signal }) => {
+            const result = { observations: "observed", observationTokens: 50 };
+            if (mode === "block") return Promise.resolve(result);
+            const work = Promise.withResolvers<ObservationText>();
+            landings.push(() => {
+              if (!signal.aborted) witnessed.add("landing");
+              work.resolve(result);
+            });
+            return work.promise;
+          },
+        },
+      });
+      try {
+        f.assistant(bulk(7_000));
+        for (let step = 0; step < 40; step++) {
+          const action = random();
+          if (action < 0.25) {
+            f.assistant(bulk(6_100 + Math.floor(random() * 1_000)));
+          } else if (action < 0.65) {
+            const index = Math.floor(random() * f.raw.length);
+            const original = originals.get(index);
+            const current = f.raw[index];
+            if (original) {
+              f.raw[index] = original;
+              originals.delete(index);
+              witnessed.add("restore");
+            } else if (current?.role === "assistant") {
+              originals.set(index, current);
+              f.raw[index] = { ...current, content: [...current.content, text(`edit ${step}`)] };
+              witnessed.add("revise");
+            }
+          } else if (action < 0.85) {
+            for (const land of landings.splice(0)) land();
+            await flushWork();
+          } else {
+            f.user("continue");
+          }
+          const shaping = f.send(action >= 0.85 ? { model: OTHER } : undefined);
+          await flushWork();
+          await vi.advanceTimersByTimeAsync(BUFFER_WAIT_MS);
+          await shaping;
+          await flushWork();
+          const records = f.store.records(SID);
+          const snapshot = await f.store.read(SID);
+          const buffered = snapshot.engine.buffered.flatMap(({ unitIds }) => unitIds);
+          const published = snapshot.section?.chunks.flatMap(({ unitIds }) => unitIds) ?? [];
+          const stepLabel = `seed ${seed}, step ${step}`;
+          expect(f.lastFailure(SID), stepLabel).toBeUndefined();
+          expect(new Set([...buffered, ...published]).size, stepLabel).toBe(
+            buffered.length + published.length,
+          );
+          expect(replay(JSON.parse(JSON.stringify(records))), stepLabel).toEqual(snapshot);
+          for (const { kind } of records) witnessed.add(kind);
+        }
+      } finally {
+        f.dispose();
+        for (const land of landings) land();
+        await flushWork();
+      }
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(witnessed).toEqual(
+    new Set(["revise", "restore", "landing", "chunk", "discard", "activation"]),
+  );
 });
 
 test.each([false, true])(
@@ -547,6 +692,7 @@ test.each([false, true])(
       suggestion: "stale suggestion",
     });
     f.raw[ownerIndex] = { id: owner, role: "assistant", content: [text(bulk(7_001))] };
+    await f.send({ messages: f.raw.slice(0, -1) });
     await f.buffer("replacement", [owner], 7_001, 100, {});
 
     const shaped = await f.send({ model: OTHER });

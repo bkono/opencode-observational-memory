@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { estimateTokenCount } from "tokenx";
 import { applyReadRule, type Unit } from "./engine/index.ts";
@@ -185,18 +185,49 @@ function countUnit(head: UnitHead): number {
   return Math.round(payload + 3.8 * (1 + extra) - 12 * jsonAdjustments);
 }
 
+const REVISION_SAMPLE = 64 * 1_024;
+
+function hashRevision(hash: Hash, value: unknown): void {
+  if (typeof value === "string" || value instanceof Uint8Array) {
+    hash.update(`${typeof value === "string" ? "s" : "b"}${value.length}:`);
+    const update = (start: number, end?: number) => {
+      if (typeof value === "string") hash.update(value.slice(start, end), "utf16le");
+      else hash.update(value.subarray(start, end));
+    };
+    if (value.length <= 4 * REVISION_SAMPLE) {
+      update(0);
+    } else {
+      // Samples can miss edits between slices, but OpenCode does not rewrite stored attachments.
+      const middle = Math.floor((value.length - REVISION_SAMPLE) / 2);
+      update(0, REVISION_SAMPLE);
+      update(middle, middle + REVISION_SAMPLE);
+      update(-REVISION_SAMPLE);
+    }
+  } else if (Array.isArray(value)) {
+    hash.update("[");
+    for (const item of value) hashRevision(hash, item);
+    hash.update("]");
+  } else if (value !== null && typeof value === "object") {
+    hash.update("{");
+    for (const [key, item] of Object.entries(value)) {
+      if (item === undefined) continue;
+      hashRevision(hash, key);
+      hashRevision(hash, item);
+    }
+    hash.update("}");
+  } else {
+    hash.update(`${JSON.stringify(value) ?? "null"};`);
+  }
+}
+
 export function unitRevision(head: UnitHead): string {
+  const hash = createHash("sha256");
   const { role, content, providerMetadata } = head.message;
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        { role, content, providerMetadata },
-        ...(head.role === "assistant"
-          ? head.tools.map(({ role, content }) => ({ role, content }))
-          : []),
-      ]),
-    )
-    .digest("hex");
+  hashRevision(hash, { role, content, providerMetadata });
+  if (head.role === "assistant") {
+    for (const { role, content } of head.tools) hashRevision(hash, { role, content });
+  }
+  return hash.digest("hex");
 }
 
 function memoizedTokens(head: UnitHead, revision: string, memo: UnitTokenMemo): number {
@@ -224,7 +255,7 @@ export function indexTranscript(
     const injected = fact?.kind === "injected";
     const assistant = fact?.kind === "assistant" ? fact : undefined;
     const observed = counts.observedUnitIds.has(head.id);
-    const revision = observed ? "" : unitRevision(head);
+    const revision = observed ? undefined : unitRevision(head);
     if (observed) counts.memo.delete(head.id);
     if (role === "assistant") lastAssistant = assistant;
     const gap =
@@ -234,9 +265,9 @@ export function indexTranscript(
     previousEnd = assistant?.completedAt ?? createdAt;
     inputs.push({
       id: head.id,
-      revision,
+      ...(revision === undefined ? {} : { revision }),
       role,
-      tokens: observed ? 0 : memoizedTokens(head, revision, counts.memo),
+      tokens: revision === undefined ? 0 : memoizedTokens(head, revision, counts.memo),
       observable: true,
       toolCallIds: head.role === "assistant" ? [...head.toolCallIds] : [],
       toolResultIds: head.role === "assistant" ? [...head.toolResultIds] : [],

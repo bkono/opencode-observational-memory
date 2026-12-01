@@ -1,6 +1,6 @@
 import { calculateProjectedMessageRemoval } from "../upstream/thresholds.ts";
 import { THRESHOLDS, type Thresholds } from "./config.ts";
-import type { Unit } from "./units.ts";
+import type { Unit, UnitInput } from "./units.ts";
 
 /** One observer result covering a run of units. */
 export interface Chunk {
@@ -18,7 +18,7 @@ export interface Chunk {
 export interface EngineState<Buffered extends Chunk = Chunk> {
   /** Units covered by any activated chunk, folded into a reflection or not. */
   readonly observedUnitIds: ReadonlySet<string>;
-  /** Buffered chunks not yet activated, in creation order. */
+  /** Buffered chunks not yet activated or discarded, in creation order. */
   readonly buffered: readonly Buffered[];
   /** Size of active memory (reflection plus active chunks), in observation tokens. */
   readonly observationTokens: number;
@@ -60,7 +60,7 @@ export function computeStatus(
   t: Thresholds = THRESHOLDS,
 ): Status {
   const unobserved = units.filter((unit) => unit.observable && !state.observedUnitIds.has(unit.id));
-  const covered = new Set(liveBufferedChunks(state, units).flatMap((chunk) => chunk.unitIds));
+  const covered = new Set(state.buffered.flatMap((chunk) => chunk.unitIds));
   const unbuffered = unobserved.filter((unit) => !covered.has(unit.id));
   const pendingTokens = conversationTokens(unobserved);
   return {
@@ -76,29 +76,60 @@ export function computeStatus(
   };
 }
 
-export function liveBufferedChunks(state: EngineState, units: readonly Unit[]): Chunk[] {
-  const pendingRevisions = new Map(
-    units
-      .filter((unit) => unit.observable && !state.observedUnitIds.has(unit.id))
-      .map(({ id, revision }) => [id, revision]),
-  );
-  return state.buffered.filter((chunk) =>
-    chunk.unitIds.every((id) => {
-      const revision = pendingRevisions.get(id);
-      return revision !== undefined && revision === chunk.unitRevisions[id];
+export function isStaleObservation(
+  observation: Pick<Chunk, "unitRevisions">,
+  units: ReadonlyMap<string, UnitInput>,
+): boolean {
+  return Object.entries(observation.unitRevisions).some(([id, revision]) => {
+    const unit = units.get(id);
+    return !unit?.observable || unit.revision !== revision;
+  });
+}
+
+export function observationRevisions(units: readonly UnitInput[]): Chunk["unitRevisions"] {
+  return Object.fromEntries(
+    units.map(({ id, revision }) => {
+      if (revision === undefined) throw new Error("Cannot observe a unit without a revision");
+      return [id, revision];
     }),
   );
+}
+
+export function staleChunkIds(state: EngineState, units: ReadonlyMap<string, UnitInput>): string[] {
+  return state.buffered.filter((chunk) => isStaleObservation(chunk, units)).map(({ id }) => id);
 }
 
 /** B14/B15: live buffered chunks, in order, up to the first one that covers an unread unit. */
 export function activatableChunks(state: EngineState, units: readonly Unit[]): Chunk[] {
   const unread = new Set(units.filter((unit) => !unit.read).map((unit) => unit.id));
   const ready: Chunk[] = [];
-  for (const chunk of liveBufferedChunks(state, units)) {
+  for (const chunk of state.buffered) {
     if (chunk.unitIds.some((id) => unread.has(id))) break;
     ready.push(chunk);
   }
   return ready;
+}
+
+export function applyBuffer<Buffered extends Chunk>(
+  state: EngineState<Buffered>,
+  chunk: Buffered,
+): EngineState<Buffered> {
+  const covered = new Set(state.buffered.flatMap(({ unitIds }) => unitIds));
+  for (const id of chunk.unitIds) {
+    if (covered.has(id) || state.observedUnitIds.has(id)) {
+      throw new Error("A buffered chunk must cover unobserved, unbuffered units");
+    }
+    covered.add(id);
+  }
+  return { ...state, buffered: [...state.buffered, chunk] };
+}
+
+export function applyDiscard<Buffered extends Chunk>(
+  state: EngineState<Buffered>,
+  chunkIds: readonly string[],
+): EngineState<Buffered> {
+  const discarded = new Set(chunkIds);
+  return { ...state, buffered: state.buffered.filter(({ id }) => !discarded.has(id)) };
 }
 
 /**

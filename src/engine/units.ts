@@ -6,10 +6,11 @@
 export interface UnitInput {
   readonly id: string;
   /**
-   * Hash of the row as the provider sees it. OpenCode can rewrite a stored row under the same id,
-   * so a buffered chunk stays live only while its units keep the revisions it observed (B11).
+   * Hash of the row as the provider sees it; absent once the unit is observed. OpenCode can rewrite
+   * a stored row under the same id, so a buffered chunk is discarded once a unit's revision
+   * changes (B11).
    */
-  readonly revision: string;
+  readonly revision?: string;
   readonly role: "user" | "assistant";
   readonly tokens: number;
   /** Whether the observer may ever see this unit. Unobservable units stay raw. */

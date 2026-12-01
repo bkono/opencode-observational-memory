@@ -1,6 +1,8 @@
 import {
   type ActivationTrigger,
   applyActivation,
+  applyBuffer,
+  applyDiscard,
   applyPrefixChange,
   type Chunk,
   EMPTY_STATE,
@@ -29,6 +31,15 @@ export interface ChunkRecord extends Chunk, ObservationText, RecordBoundary {
   readonly range: string;
 }
 
+interface Discard {
+  readonly kind: "discard";
+  readonly chunkIds: readonly string[];
+}
+
+interface DiscardRecord extends Discard {
+  readonly at: number;
+}
+
 interface ActivationRecord extends RecordBoundary, TaskFields {
   readonly kind: "activation";
   readonly chunkIds: readonly string[];
@@ -51,7 +62,7 @@ interface ReflectionRecord extends ObservationText, RecordBoundary {
   readonly exempt: readonly string[];
 }
 
-export type OmRecord = ChunkRecord | ActivationRecord | ReflectionRecord;
+export type OmRecord = ChunkRecord | DiscardRecord | ActivationRecord | ReflectionRecord;
 
 export interface SectionInputs extends TaskFields {
   readonly chunks: readonly ChunkRecord[];
@@ -69,10 +80,9 @@ function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
   const { engine, section } = state;
   switch (record.kind) {
     case "chunk":
-      return {
-        ...state,
-        engine: { ...engine, buffered: [...engine.buffered, record] },
-      };
+      return { ...state, engine: applyBuffer(engine, record) };
+    case "discard":
+      return { ...state, engine: applyDiscard(engine, record.chunkIds) };
     case "activation": {
       const chunks = findChunks(engine.buffered, record.chunkIds);
       return {
@@ -119,7 +129,7 @@ function findChunks(buffered: readonly ChunkRecord[], ids: readonly string[]): C
   });
 }
 
-type MemoryChange =
+export type AnchoredMemoryChange =
   | { readonly kind: "buffer"; readonly chunk: Omit<ChunkRecord, keyof RecordBoundary | "kind"> }
   | {
       readonly kind: "activate";
@@ -133,11 +143,14 @@ type MemoryChange =
       readonly visibleUnits: readonly UnitInput[];
     };
 
+type CommitInput = { sessionId: string; at: number } & (
+  | { anchor: string; change: AnchoredMemoryChange }
+  | { anchor?: never; change: Discard }
+);
+
 export interface MemoryStore {
   read(sessionId: string): Promise<MemorySnapshot>;
-  commit(
-    input: RecordBoundary & { sessionId: string; change: MemoryChange },
-  ): Promise<MemorySnapshot>;
+  commit(input: CommitInput): Promise<MemorySnapshot>;
 }
 
 export function reflectionIsLive(
@@ -151,11 +164,10 @@ export function reflectionIsLive(
   );
 }
 
-function nextRecord(
-  snapshot: MemorySnapshot,
-  change: MemoryChange,
-  boundary: RecordBoundary,
-): OmRecord | undefined {
+function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | undefined {
+  if (input.anchor === undefined) return { ...input.change, at: input.at };
+  const { change, anchor, at } = input;
+  const boundary = { anchor, at };
   switch (change.kind) {
     case "buffer":
       return { ...change.chunk, kind: "chunk", ...boundary };
@@ -200,7 +212,8 @@ export function createMemoryStore(): MemoryStore & {
   const logs = new Map<string, { records: OmRecord[]; state: MemorySnapshot }>();
   return {
     read: async (sessionId) => logs.get(sessionId)?.state ?? EMPTY,
-    async commit({ sessionId, anchor, at, change }) {
+    async commit(input) {
+      const { sessionId, change } = input;
       const log = logs.get(sessionId) ?? { records: [], state: EMPTY };
       if (
         (change.kind === "buffer" &&
@@ -210,7 +223,7 @@ export function createMemoryStore(): MemoryStore & {
       ) {
         return log.state;
       }
-      const record = nextRecord(log.state, change, { anchor, at });
+      const record = nextRecord(log.state, input);
       if (record) {
         const next = fold(log.state, record);
         log.records.push(record);

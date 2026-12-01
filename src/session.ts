@@ -13,18 +13,21 @@ import {
   decideRunStart,
   decideStep,
   isBackedOff,
-  liveBufferedChunks,
+  isStaleObservation,
+  observationRevisions,
   planBlocking,
   recordFailure,
   recordSuccess,
   runAnchorId,
   type StepAction,
+  staleChunkIds,
   THRESHOLDS,
   type Unit,
 } from "./engine/index.ts";
 import type { ContextHost, ModelRef, SessionID } from "./host.ts";
 import { activeObservations, createProjection, type timeFormats } from "./projection.ts";
 import {
+  type AnchoredMemoryChange,
   type ChunkRecord,
   type MemoryStore,
   type ObservationText,
@@ -141,7 +144,7 @@ function observationChunk(units: readonly Unit[]) {
   return {
     id: randomUUID(),
     unitIds,
-    unitRevisions: Object.fromEntries(units.map(({ id, revision }) => [id, revision])),
+    unitRevisions: observationRevisions(units),
     range: `${first}:${last}`,
     messageTokens: conversationTokens(units),
   };
@@ -202,16 +205,14 @@ export class Session {
       if (shrank) this.invalidateWork();
       this.visibleIds = visibleIds;
       this.facts = await refreshRowFacts(tape, this.facts, () => this.deps.host.rows(this.id));
-      const { engine } = await this.deps.store.read(this.id);
+      let { engine } = await this.deps.store.read(this.id);
       const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
         observedUnitIds: engine.observedUnitIds,
         memo: this.tokens,
       });
       if (
         this.observation.kind === "buffer" &&
-        Object.entries(this.observation.unitRevisions).some(
-          ([id, revision]) => transcript.unitsById.get(id)?.revision !== revision,
-        )
+        isStaleObservation(this.observation, transcript.unitsById)
       ) {
         this.retire("observation");
       }
@@ -219,6 +220,14 @@ export class Session {
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
       const now = this.deps.clock();
+      const chunkIds = staleChunkIds(engine, transcript.unitsById);
+      if (chunkIds.length > 0) {
+        ({ engine } = await this.deps.store.commit({
+          sessionId: this.id,
+          at: now,
+          change: { kind: "discard", chunkIds },
+        }));
+      }
       const actions = !this.anchor
         ? []
         : runStart
@@ -306,7 +315,7 @@ export class Session {
     }
   }
 
-  private commit(change: Parameters<MemoryStore["commit"]>[0]["change"]) {
+  private commit(change: AnchoredMemoryChange) {
     if (!this.anchor) throw new Error("No visible unit for a memory record");
     return this.deps.store.commit({
       sessionId: this.id,
@@ -395,14 +404,10 @@ export class Session {
     const port = this.deps.observer;
     if (!port || this.observation.kind !== "idle" || this.disposed) return;
     const snapshot = await this.deps.store.read(this.id);
-    const live = new Set(liveBufferedChunks(snapshot.engine, transcript.units).map(({ id }) => id));
     const request: ObserveInput = {
       mode: "buffer",
       transcript: observationText(transcript, units),
-      prior: observationPrior(
-        snapshot.section,
-        snapshot.engine.buffered.filter(({ id }) => live.has(id)),
-      ),
+      prior: observationPrior(snapshot.section, snapshot.engine.buffered),
     };
     const chunk = observationChunk(units);
     this.detach({ kind: "buffer", unitRevisions: chunk.unitRevisions }, port, request, (text) =>

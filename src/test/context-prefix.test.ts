@@ -1,16 +1,9 @@
 import { expect, test } from "vitest";
 import type { ObservationText } from "../store.ts";
-import { bytes, fixture, flushWork, MINUTE, SID, text } from "./context-fixtures.ts";
+import { bytes, fixture, flushWork, MINUTE, rng, SID, text } from "./context-fixtures.ts";
 
 function extendsPrefix(previous: readonly string[], next: readonly string[]): boolean {
   return next.length >= previous.length && previous.every((item, i) => next[i] === item);
-}
-
-function rng(seed: number) {
-  return () => {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return seed / 0x1_0000_0000;
-  };
 }
 
 test("append-only requests move exactly on publication or a day rollover with memory", async () => {
@@ -61,8 +54,12 @@ test("append-only requests move exactly on publication or a day rollover with me
       if (previous) {
         expect(extendsPrefix(previous.raw, raw)).toBe(true);
         const appended = records.slice(previous.records);
-        const publication = appended.some(({ kind }) => kind !== "chunk");
-        const hasMemory = records.some(({ kind }) => kind !== "chunk");
+        const publication = appended.some(
+          ({ kind }) => kind === "activation" || kind === "reflection",
+        );
+        const hasMemory = records.some(
+          ({ kind }) => kind === "activation" || kind === "reflection",
+        );
         const rollover = hasMemory && previous.day !== day;
         expect(
           extendsPrefix(previous.projected, projected),
