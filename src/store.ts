@@ -108,8 +108,8 @@ function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
         section: {
           chunks,
           reflection: record,
-          task: record.task,
-          suggestion: record.suggestion,
+          task: record.task || section?.task,
+          suggestion: record.suggestion || section?.suggestion,
         },
       };
     }

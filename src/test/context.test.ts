@@ -988,6 +988,68 @@ test("JSON replay of the private journal preserves the human and goal omissions"
   expect(replayed.engine.exemptUnitIds).toEqual(new Set([ask, goal]));
 });
 
+test.each([
+  {
+    name: "keeps task fields when omitted",
+    fields: {},
+    recorded: { task: undefined, suggestion: undefined },
+    expected: { task: "Current objective", suggestion: "Continue the current work" },
+  },
+  {
+    name: "keeps task fields when empty",
+    fields: { task: "", suggestion: "" },
+    recorded: { task: undefined, suggestion: undefined },
+    expected: { task: "Current objective", suggestion: "Continue the current work" },
+  },
+  {
+    name: "replaces task fields when provided",
+    fields: { task: "Next objective", suggestion: "Start the next work" },
+    recorded: { task: "Next objective", suggestion: "Start the next work" },
+    expected: { task: "Next objective", suggestion: "Start the next work" },
+  },
+])("reflection $name on publication and JSON replay", async ({ fields, recorded, expected }) => {
+  const f = fixture();
+  const earlier = f.assistant();
+  const anchor = f.assistant();
+  await f.buffer("earlier", [earlier], 7_000, 100, {
+    task: "Current objective",
+    suggestion: "Continue the current work",
+  });
+  await f.buffer("later", [anchor], 7_000, 100, {});
+  await f.store.commit({
+    sessionId: SID,
+    anchor,
+    at: f.now,
+    change: {
+      kind: "activate",
+      chunkIds: ["earlier", "later"],
+      trigger: "threshold",
+      visibleUnits: [],
+    },
+  });
+  const live = await f.store.commit({
+    sessionId: SID,
+    anchor,
+    at: f.now,
+    change: {
+      kind: "reflect",
+      visibleUnits: [],
+      candidate: {
+        id: "reflected",
+        basis: { chunkIds: ["earlier"] },
+        observations: "Consolidated history",
+        observationTokens: 50,
+        ...fields,
+      },
+    },
+  });
+  const records = f.store.records(SID);
+  expect(records.at(-1)).toMatchObject({ kind: "reflection", ...recorded });
+  const replayed = replay(JSON.parse(JSON.stringify(records)));
+  expect.soft(live.section, "live section").toMatchObject(expected);
+  expect.soft(replayed.section, "replayed section").toMatchObject(expected);
+});
+
 test("the package does not export a phase-2 journal API", () => {
   const { resolve } = createRequire(import.meta.url);
   expect(() => resolve("@solvedbydev/opencode-observational-memory/store")).toThrow(
