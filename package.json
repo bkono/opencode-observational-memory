@@ -20,10 +20,12 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "upstream:diff": "node scripts/upstream-diff.mjs"
   },
   "dependencies": {
-    "tokenx": "1.6.0"
+    "tokenx": "1.6.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
