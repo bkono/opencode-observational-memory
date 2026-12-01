@@ -160,14 +160,41 @@ function indexFrom(entries: readonly IndexEntry[]): HistoryIndex {
 
 function extendIndex(index: HistoryIndex, seen: readonly IndexEntry[]): HistoryIndex {
   if (!seen.length) return index;
-  const entries = [...index.entries];
-  const pos = new Map(index.pos);
+  const before = new Map<string, IndexEntry[]>();
+  const added = new Set<string>();
+  let trailing: IndexEntry[] = [];
   for (const entry of seen) {
-    if (pos.has(entry[0])) continue;
-    pos.set(entry[0], entries.length);
-    entries.push(entry);
+    const [id] = entry;
+    if (index.pos.has(id)) {
+      if (!trailing.length) continue;
+      const previous = before.get(id);
+      before.set(id, previous ? [...previous, ...trailing] : trailing);
+      trailing = [];
+    } else if (!added.has(id)) {
+      added.add(id);
+      trailing.push(entry);
+    }
   }
-  return { entries, pos };
+  if (!added.size) return index;
+  if (!before.size) return indexFrom([...index.entries, ...trailing]);
+  const entries = index.entries.flatMap((entry) => [...(before.get(entry[0]) ?? []), entry]);
+  return indexFrom([...entries, ...trailing]);
+}
+
+function seenDelta(index: HistoryIndex, visible: readonly IndexEntry[], end: number): IndexEntry[] {
+  const delta: IndexEntry[] = [];
+  let needsRightNeighbor = false;
+  for (const entry of visible) {
+    const pos = index.pos.get(entry[0]);
+    if (pos === undefined) {
+      delta.push(entry);
+      needsRightNeighbor = true;
+    } else if (pos < end && needsRightNeighbor) {
+      delta.push(entry);
+      needsRightNeighbor = false;
+    }
+  }
+  return delta;
 }
 
 function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
@@ -261,7 +288,8 @@ type CommitInput = {
 
 export interface MemoryStore {
   read(sessionId: string): Promise<MemorySnapshot>;
-  commit(input: CommitInput): Promise<MemorySnapshot>;
+  refresh(sessionId: string, onReload?: () => void): Promise<MemorySnapshot>;
+  commit(input: CommitInput, onReload?: () => void): Promise<MemorySnapshot>;
 }
 
 export function reflectionIsLive(
@@ -277,8 +305,9 @@ export function reflectionIsLive(
 
 function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | undefined {
   const { change, anchor, at } = input;
-  const seq = snapshot.nextSeq;
-  const seen = input.seen?.filter(([id]) => !snapshot.index.pos.has(id)) ?? [];
+  const { nextSeq: seq, index } = snapshot;
+  const end = change.kind === "rewind" ? index.pos.get(change.to) : index.entries.length;
+  const seen = input.seen && end !== undefined ? seenDelta(index, input.seen, end) : [];
   const base = { v: RECORD_VERSION, seq, anchor, at, seen } satisfies Envelope;
   switch (change.kind) {
     case "discard":
@@ -328,9 +357,12 @@ function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | un
 
 const prefixFor = (sessionId: string) => `om/v1/${sessionId}/r/`;
 const suffix = /^(\d{10})\.([a-f0-9]{8})$/;
-type Log = { records: OmRecord[]; state: MemorySnapshot };
+type Log = { records: OmRecord[]; state: MemorySnapshot; lastKey?: string };
 
-export function createStore(storage: StorageDomain, writer = randomBytes(4).toString("hex")) {
+export function createStore(
+  storage: StorageDomain,
+  writer = randomBytes(4).toString("hex"),
+): MemoryStore & { records(sessionId: string): readonly OmRecord[] } {
   if (!/^[a-f0-9]{8}$/.test(writer)) throw new Error("Invalid OM writer nonce");
   const logs = new Map<string, Promise<Log>>();
   const opened = new Map<string, Log>();
@@ -342,9 +374,11 @@ export function createStore(storage: StorageDomain, writer = randomBytes(4).toSt
     const writers = new Map<number, string>();
     let state = EMPTY;
     let after: string | undefined;
+    let lastKey: string | undefined;
     do {
       const page = await storage.scan({ prefix, after, limit: 1000 });
       for (const { key, value } of page.entries) {
+        lastKey = key;
         const match = suffix.exec(key.slice(prefix.length));
         const header = recordHeader.safeParse(value);
         if (!match?.[2] || !header.success || Number(match[1]) !== header.data.seq) continue;
@@ -361,12 +395,10 @@ export function createStore(storage: StorageDomain, writer = randomBytes(4).toSt
       }
       after = page.next;
     } while (after !== undefined);
-    return { records, state };
+    return { records, state, lastKey };
   }
 
-  function readLog(sessionId: string): Promise<Log> {
-    const existing = logs.get(sessionId);
-    if (existing) return existing;
+  function loadLog(sessionId: string): Promise<Log> {
     const load = scan(sessionId).then(
       (log) => {
         opened.set(sessionId, log);
@@ -381,13 +413,49 @@ export function createStore(storage: StorageDomain, writer = randomBytes(4).toSt
     return load;
   }
 
+  function readLog(sessionId: string): Promise<Log> {
+    return logs.get(sessionId) ?? loadLog(sessionId);
+  }
+
+  async function latestLog(sessionId: string, onReload?: () => void): Promise<Log> {
+    const cached = logs.get(sessionId);
+    if (!cached) return loadLog(sessionId);
+    const log = await cached;
+    if (log.state.readOnly) return log;
+    const { entries } = await storage.scan({
+      prefix: prefixFor(sessionId),
+      after: log.lastKey,
+      limit: 1,
+    });
+    if (!entries.length) return log;
+    onReload?.();
+    return loadLog(sessionId);
+  }
+
+  function serialize<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+    const pending = (tails.get(sessionId) ?? Promise.resolve()).then(work);
+    const tail = pending.catch(() => {});
+    tails.set(sessionId, tail);
+    void tail.then(() => {
+      if (tails.get(sessionId) === tail) tails.delete(sessionId);
+    });
+    return pending;
+  }
+
   return {
     read: async (sessionId) => (await readLog(sessionId)).state,
-    commit(input) {
+    refresh: (sessionId, onReload) =>
+      serialize(sessionId, async () => (await latestLog(sessionId, onReload)).state),
+    commit(input, onReload) {
       const { sessionId } = input;
-      const pending = (tails.get(sessionId) ?? Promise.resolve()).then(async () => {
-        const log = await readLog(sessionId);
+      return serialize(sessionId, async () => {
+        let reloaded = false;
+        const log = await latestLog(sessionId, () => {
+          reloaded = true;
+          onReload?.();
+        });
         if (log.state.readOnly) throw new Error(`OM storage is read-only: ${log.state.readOnly}`);
+        if (reloaded && onReload) throw new Error("OM storage changed after work was prepared");
         const record = nextRecord(log.state, input);
         if (!record) return log.state;
         const value = recordJson(record);
@@ -398,18 +466,13 @@ export function createStore(storage: StorageDomain, writer = randomBytes(4).toSt
         await storage.set(key, value);
         log.records.push(parsed);
         log.state = next;
+        if (log.lastKey === undefined || log.lastKey < key) log.lastKey = key;
         return next;
       });
-      const tail = pending.catch(() => {});
-      tails.set(sessionId, tail);
-      void tail.then(() => {
-        if (tails.get(sessionId) === tail) tails.delete(sessionId);
-      });
-      return pending;
     },
     records: (sessionId: string): readonly OmRecord[] =>
       opened.get(sessionId)?.records.slice() ?? [],
-  } satisfies MemoryStore & { records(sessionId: string): readonly OmRecord[] };
+  };
 }
 
 export function memoryStorage(): StorageDomain {

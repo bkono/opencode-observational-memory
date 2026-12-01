@@ -7,8 +7,12 @@ import type { IndexedTranscript, RowFactIndex } from "./units.ts";
 
 export const RECALL_TOOL = "om_recall";
 export const HISTORY_READ_TOOL = "opencode_session_read";
+const CODE_HISTORY_READ_TOOL = "opencode.session.read";
+const HISTORY_SEARCH_TOOL = "opencode_session_search";
+const CODE_HISTORY_SEARCH_TOOL = "opencode.session.search";
 export const RECALL_UNAVAILABLE = "Raw history is unavailable on this request.";
 const RECALL = { totalTokens: 20_000, toolResultTokens: 8_000, reasoningChars: 4_000, hits: 5 };
+const MATCH_CAPS = { toolResultTokens: RECALL.toolResultTokens, reasoningChars: 2_000 };
 const inputSchema = z.strictObject({ range: z.string().optional(), query: z.string().optional() });
 
 export type RecallAccess = "direct" | "code";
@@ -77,11 +81,11 @@ function rangeTargets(src: RecallSource, first: string, last: string): Target[] 
 
 function rangePointer(src: RecallSource, first: string, last: string): string {
   const targets = rangeTargets(src, first, last);
-  const tool = src.access === "direct" ? HISTORY_READ_TOOL : "opencode.session.read";
+  const tool = src.access === "direct" ? HISTORY_READ_TOOL : CODE_HISTORY_READ_TOOL;
   const prefix = `Range ${first}:${last} is outside the current transcript.`;
   if (!src.access) {
     const sessions = [...new Set(targets.map(({ sessionID }) => sessionID))].join(", ");
-    return `${prefix} In ${sessions}, enable experimental.sqlite_fts: true to use opencode.session.read.`;
+    return `${prefix} In ${sessions}, enable experimental.sqlite_fts: true to use ${CODE_HISTORY_READ_TOOL}.`;
   }
   return [
     prefix,
@@ -94,9 +98,14 @@ function rangePointer(src: RecallSource, first: string, last: string): string {
 
 function searchPointer(src: RecallSource, query: string): string {
   if (!src.access) return "Enable experimental.sqlite_fts: true to search older history.";
-  const tool = src.access === "direct" ? "opencode_session_search" : "opencode.session.search";
-  const sessionID = src.snapshot.ancestry.at(-1)?.sessionID ?? src.sessionID;
-  return `Search older history with \`${tool}({ sessionID: ${quote(sessionID)}, query: ${quote(query)} })\`.`;
+  const tool = src.access === "direct" ? HISTORY_SEARCH_TOOL : CODE_HISTORY_SEARCH_TOOL;
+  const fallbacks = new Set(src.snapshot.ancestry.map(({ sessionID }) => sessionID));
+  fallbacks.delete(src.sessionID);
+  const call = (id: string) => `\`${tool}({ sessionID: ${quote(id)}, query: ${quote(query)} })\``;
+  const first = `Search older history with ${call(src.sessionID)}.`;
+  return fallbacks.size
+    ? `${first} If there is no match, try ${[...fallbacks].map(call).join(", ")} in that order.`
+    : first;
 }
 
 type IndexedUnit = IndexedTranscript["units"][number];
@@ -126,11 +135,12 @@ export function recall(src: RecallSource, input: unknown): string {
     });
   } else if (query) {
     const needle = query.toLowerCase();
+    const match = transcript && unitRenderer(transcript, src.facts, src.zone, MATCH_CAPS);
     const selected = new Set<number>();
     let hits = 0;
     for (let i = units.length - 1; i >= 0 && hits < RECALL.hits; i--) {
       const unit = units[i];
-      if (!unit || !render?.(unit.id).toLowerCase().includes(needle)) continue;
+      if (!unit || !match?.(unit.id).toLowerCase().includes(needle)) continue;
       hits++;
       for (
         let neighbour = Math.max(i - 1, 0);

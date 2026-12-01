@@ -98,17 +98,33 @@ type ModelOutcome<Output> =
 
 const IDLE: Idle = { kind: "idle" };
 
-function latestUnits(tape: ReturnType<typeof transcriptTape>, facts: RowFactIndex): Anchor {
+function latestUnits(
+  tape: ReturnType<typeof transcriptTape>,
+  facts: { visible: RowFactIndex; ordered: RowFactIndex },
+  { aliases, index }: Pick<MemorySnapshot, "aliases" | "index">,
+): Anchor {
   const seen: IndexEntry[] = [];
   let anchor: string | undefined;
   for (const { id, visibleId } of tape.heads.values()) {
     anchor = id;
-    const fact = facts.get(visibleId);
+    const fact = facts.visible.get(visibleId);
     if (!fact) continue;
     const { type, created } = historyRow(visibleId, fact);
     seen.push([id, type, created]);
   }
-  return { anchor, seen };
+  if (!seen.some(([id]) => !index.pos.has(id))) return { anchor, seen: [] };
+  const remaining = new Map(seen.map((entry) => [entry[0], entry]));
+  const ordered: IndexEntry[] = [];
+  for (const visibleId of facts.ordered.keys()) {
+    const id = aliases.get(visibleId) ?? visibleId;
+    const position = index.pos.get(id);
+    const entry =
+      remaining.get(id) ?? (position === undefined ? undefined : index.entries[position]);
+    if (!entry) continue;
+    ordered.push(entry);
+    remaining.delete(id);
+  }
+  return { anchor, seen: remaining.size ? seen : ordered };
 }
 
 const isCopied = ({ id }: Pick<Row, "id">) => /^msg_[a-z0-9]{26}_\d+$/i.test(id);
@@ -214,6 +230,7 @@ export class Session {
   private readonly lock = new Lock();
   private readonly project: ReturnType<typeof createProjection>;
   private facts: RowFactIndex = new Map();
+  private orderedRows: RowFactIndex = new Map();
   private readonly markers = new Map<string, string | undefined>();
   private readonly tokens = new Map<string, number>();
   private visibleIds = new Set<string>();
@@ -247,9 +264,7 @@ export class Session {
     return this.turns.run(() =>
       this.lock.run(async () => {
         if (this.disposed) return;
-        await this.bootstrapFork(await this.deps.store.read(this.id), () =>
-          this.deps.host.rows(this.id),
-        );
+        await this.bootstrapFork(await this.readLatest(), () => this.deps.host.rows(this.id));
       }),
     );
   }
@@ -257,10 +272,7 @@ export class Session {
   readForFork(): Promise<ForkSource> {
     return this.lock.run(async () => {
       const facts = await this.deps.host.rows(this.id);
-      const snapshot = await this.bootstrapFork(
-        await this.deps.store.read(this.id),
-        async () => facts,
-      );
+      const snapshot = await this.bootstrapFork(await this.readLatest(), async () => facts);
       const rows = historyRows(facts);
       return { rows, snapshot: { ...snapshot, aliases: this.bindForkRows(snapshot, rows) } };
     });
@@ -282,7 +294,7 @@ export class Session {
       forkRows,
       parent.rows.find(({ id }) => id === boundary.messageID),
     );
-    const saved = await this.deps.store.commit({
+    const saved = await this.save({
       sessionId: this.id,
       at: this.deps.clock(),
       ...seed,
@@ -314,11 +326,12 @@ export class Session {
       let rows: Promise<RowFactIndex> | undefined;
       const loadRows = () =>
         (rows ??= this.deps.host.rows(this.id).then((facts) => {
+          this.orderedRows = facts;
           const first = facts.values().next().value;
           this.compacted = first?.kind === "injected" && first.type === "compaction";
           return facts;
         }));
-      let snapshot = await this.bootstrapFork(await this.deps.store.read(this.id), loadRows);
+      let snapshot = await this.bootstrapFork(await this.readLatest(), loadRows);
       this.readOnly = snapshot.readOnly;
       if (snapshot.readOnly || this.disposed) return;
 
@@ -349,7 +362,11 @@ export class Session {
         to = firstDeleted(snapshot, history, aliases);
       }
       this.facts = await refreshRowFacts(tape, this.facts, loadRows);
-      const boundary = latestUnits(tape, this.facts);
+      const boundary = latestUnits(
+        tape,
+        { visible: this.facts, ordered: this.orderedRows },
+        { aliases, index: snapshot.index },
+      );
       if (to !== undefined && !this.disposed) snapshot = await this.rewind(to, "history", boundary);
       this.checkedAnchor = snapshot.lastAnchor;
       this.visibleIds = visibleIds;
@@ -365,7 +382,7 @@ export class Session {
       const now = this.deps.clock();
       const chunkIds = staleChunkIds(engine, new Set(tape.heads.keys()));
       if (chunkIds.length > 0) {
-        ({ engine } = await this.deps.store.commit({
+        ({ engine } = await this.save({
           sessionId: this.id,
           ...boundary,
           at: now,
@@ -432,7 +449,7 @@ export class Session {
     return this.turns.run(() =>
       this.lock.run(async () => {
         if (this.disposed) return;
-        const snapshot = await this.deps.store.read(this.id);
+        const snapshot = await this.readLatest();
         if (!snapshot.nextSeq || snapshot.readOnly) return;
         const eventId = (this.aliases ?? snapshot.aliases).get(messageID) ?? messageID;
         if (!snapshot.index.pos.has(eventId) && !this.visibleIds.has(messageID)) return;
@@ -451,6 +468,19 @@ export class Session {
         } else if (this.visibleIds.has(messageID)) {
           this.resetHistoryWork();
         }
+      }),
+    );
+  }
+
+  reconcileCompaction() {
+    return this.turns.run(() =>
+      this.lock.run(async () => {
+        if (this.disposed) return;
+        const snapshot = await this.readLatest();
+        if (!snapshot.lastAnchor || snapshot.readOnly || this.disposed) return;
+        const rows = historyRows(await this.deps.host.rows(this.id));
+        const to = firstDeleted(snapshot, rows, this.bindForkRows(snapshot, rows));
+        if (to !== undefined && !this.disposed) await this.rewind(to, "history", { seen: [] });
       }),
     );
   }
@@ -492,10 +522,24 @@ export class Session {
     this.lastTranscript = undefined;
   }
 
+  private readonly onStoreReload = () => {
+    this.resetHistoryWork();
+    this.aliases = undefined;
+    this.facts = new Map();
+    this.orderedRows = new Map();
+  };
+
+  private readLatest() {
+    return this.deps.store.refresh(this.id, this.onStoreReload);
+  }
+
+  private save(input: Parameters<MemoryStore["commit"]>[0]) {
+    return this.deps.store.commit(input, this.onStoreReload);
+  }
+
   private async rewind(to: string, source: RewindSource, boundary: Anchor) {
     this.resetHistoryWork();
-    const { store } = this.deps;
-    const snapshot = await store.commit({
+    const snapshot = await this.save({
       sessionId: this.id,
       at: this.deps.clock(),
       ...boundary,
@@ -538,7 +582,7 @@ export class Session {
     const { anchor, seen } = this.boundary;
     if (!anchor) throw new Error("No visible unit for a memory record");
     if (this.disposed) throw new Error("OM session is disposed");
-    return this.deps.store.commit({
+    return this.save({
       sessionId: this.id,
       anchor,
       seen,

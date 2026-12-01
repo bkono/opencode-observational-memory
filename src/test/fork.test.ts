@@ -1,8 +1,9 @@
 import { expect, test } from "vitest";
 import { type ContextHost, isSessionID, type RowFact, type SessionID } from "../host.ts";
 import type { ForkBoundary } from "../records.ts";
+import { createStore, memoryStorage } from "../store.ts";
 import type { RequestMessage } from "../units.ts";
-import { fixture, SID } from "./context-fixtures.ts";
+import { bulk, fixture, MODEL, SID } from "./context-fixtures.ts";
 
 function sid(id: string): SessionID {
   if (isSessionID(id)) return id;
@@ -161,6 +162,73 @@ test("B52: a fork before a checkpoint binds rows outside the source window", asy
   expect(block((await f.request(FORK)).messages)).toBe(second);
 });
 
+test("B52: a model switch backfills a hidden assistant before an indexed row and preserves the fork", async () => {
+  const storage = memoryStorage();
+  const f = forkFixture({ storage });
+  f.advance(10);
+  const a = f.assistant();
+  f.raw[0] = {
+    id: a,
+    role: "assistant",
+    content: [{ type: "reasoning", text: "", providerMetadata: { original: { proof: "native" } } }],
+  };
+  f.advance(-5);
+  const b = f.assistant();
+  const draft = (id: string) => ({
+    id,
+    unitIds: [],
+    observations: `- Memory ${id}.`,
+    observationTokens: 10,
+    messageTokens: 6_000,
+    range: `${b}:${b}`,
+  });
+  await f.store.commit({
+    sessionId: SID,
+    at: f.now,
+    anchor: b,
+    seen: [[b, "assistant", f.now]],
+    change: { kind: "buffer", chunk: draft("B") },
+  });
+  await f.store.commit({
+    sessionId: SID,
+    at: f.now,
+    anchor: b,
+    change: { kind: "activate", chunkIds: ["B"], trigger: "threshold", visibleUnits: [] },
+  });
+  await f.store.commit({
+    sessionId: SID,
+    at: f.now,
+    anchor: b,
+    change: { kind: "buffer", chunk: draft("ready") },
+  });
+  expect(block((await f.send({ messages: f.raw.slice(1) })).messages)).toContain("Memory B");
+  f.advance(10);
+  const c = f.user(bulk(6_000));
+  const other = { ...MODEL, providerID: "other" } as typeof MODEL;
+  const sourceBlock = block((await f.send({ model: other })).messages);
+  expect(sourceBlock).toContain("Memory B");
+  expect(sourceBlock).toContain("Memory ready");
+
+  const { mapped } = f.copy(FORK, SID, { type: "through", messageID: c }, [a, b, c]);
+  await f.fork(FORK);
+  expect(block((await f.request(FORK)).messages)).toBe(sourceBlock);
+  const fork = await f.store.read(FORK);
+  expect([...fork.aliases]).toEqual([...mapped].map(([root, child]) => [child, root]));
+  const activation = f.store.records(SID).at(-1);
+  expect(activation?.seen.map(([id]) => id)).toEqual([a, b, c]);
+
+  const cold = createStore(storage);
+  expect((await cold.read(SID)).index.entries.map(([id]) => id)).toEqual([a, b, c]);
+  await cold.commit({
+    sessionId: SID,
+    at: f.now,
+    change: { kind: "rewind", to: b, source: "history" },
+  });
+  const rewound = await createStore(storage).read(SID);
+  expect(rewound.index.entries.map(([id]) => id)).toEqual([a]);
+  expect(rewound.section).toBeUndefined();
+});
+
 test("B52: an in-flight assistant is not copied and records anchored on it are dropped", async () => {
   const { f, ask, answer, next, last, first } = await twoBlocks();
   f.copy(FORK, SID, { type: "through", messageID: last }, [ask, answer, next]);
@@ -174,13 +242,13 @@ test("B52: a failed fork hook is repaired on the first context call", async () =
   const { f, ask, answer, next, last, second } = await twoBlocks(
     forkFixture({
       store: (store) => ({
-        read: store.read,
-        commit(input) {
+        ...store,
+        commit(input, onReload) {
           if (input.change.kind === "fork" && rejected) {
             rejected = false;
             return Promise.reject(new Error("Fixture storage unavailable"));
           }
-          return store.commit(input);
+          return store.commit(input, onReload);
         },
       }),
     }),

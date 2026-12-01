@@ -46,22 +46,23 @@ test("B57: replay folds 2,500 records across storage pages in key order", async 
   for (let i = 2499; i >= 0; i--) {
     await storage.set(key(i), { ...envelope(i), kind: "future-kind" });
   }
-  const scans: (string | undefined)[] = [];
+  const scans: Parameters<typeof storage.scan>[0][] = [];
   const store = createStore({
     ...storage,
     scan: (opts) => {
-      scans.push(opts.after);
+      scans.push(opts);
       return storage.scan(opts);
     },
   });
   const [snapshot, same] = await Promise.all([store.read(SID), store.read(SID)]);
-  expect(scans).toEqual([undefined, key(999), key(1999)]);
+  expect(scans.map(({ after }) => after)).toEqual([undefined, key(999), key(1999)]);
   expect(same).toBe(snapshot);
   expect(snapshot.index.entries.map(([id]) => id)).toEqual(
     Array.from({ length: 2500 }, (_, i) => `u${i}`),
   );
   expect(snapshot.lastAnchor).toBe("u2499");
   await store.commit(buffer("next"));
+  expect(scans.slice(3)).toEqual([{ prefix: PREFIX, after: key(2499), limit: 1 }]);
   expect((await storage.scan({ prefix: PREFIX, after: key(2499) })).entries[0]?.key).toMatch(
     /\/0000002500\.[0-9a-f]{8}$/,
   );
@@ -132,6 +133,24 @@ test("B57: two writers at one sequence fail open read-only", async () => {
   });
   await expect(store.commit(buffer("next"))).rejects.toThrow();
   expect((await storage.scan({ prefix: PREFIX })).entries).toHaveLength(2);
+});
+
+test("B57: moving A to B and back advances the still-live writer without a conflict", async () => {
+  const storage = memoryStorage();
+  const a = createStore(storage, WRITER);
+  const b = createStore(storage, "89abcdef");
+  await a.commit(buffer("u1", START));
+  await b.commit(buffer("u2", START + 1));
+  const returned = await a.commit(buffer("u3", START + 2));
+  const cold = await createStore(storage).read(SID);
+  expect(cold.readOnly).toBeUndefined();
+  expect(returned.engine.buffered.map(({ id }) => id)).toEqual(["u1", "u2", "u3"]);
+  expect(returned).toEqual(cold);
+  expect((await storage.scan({ prefix: PREFIX })).entries.map(({ key }) => key)).toEqual([
+    key(0),
+    key(1, "89abcdef"),
+    key(2),
+  ]);
 });
 
 test("B57: replay(scan) equals the cached snapshot after every commit", async () => {

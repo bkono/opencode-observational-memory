@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vitest";
 import type { ObservationText } from "../store.ts";
 import type { RequestMessage } from "../units.ts";
-import { bulk, fixture, flushWork, SID } from "./context-fixtures.ts";
+import { bulk, fixture, flushWork, requestEvent, SID } from "./context-fixtures.ts";
 
 function memory(messages: readonly RequestMessage[]) {
   const part = messages[0]?.content[0];
@@ -101,6 +101,23 @@ test("B51: a compaction window is not a revert", async () => {
   for (const id of f.rows.keys()) if (id !== checkpoint) f.rows.delete(id);
   expect(memory((await f.send()).messages)).toContain("Memory beta");
   expect(rewinds(f)).toEqual([]);
+});
+
+test("B51: manual compaction reconciles a committed revert before it hides the deleted rows", async () => {
+  const { f, boundary, first } = await twoBlocks();
+  cut(f, boundary);
+  const compaction = { ...requestEvent(f.raw), result: { summary: "Host checkpoint" } };
+  await f.compaction(compaction);
+  expect(compaction.result).toEqual({ summary: "Host checkpoint" });
+
+  f.advance(10);
+  const checkpoint = f.user("Host checkpoint", "injected");
+  f.rows.set(checkpoint, { kind: "injected", type: "compaction", goal: false, createdAt: f.now });
+  f.raw.splice(0, f.raw.length - 1);
+  for (const id of f.rows.keys()) if (id !== checkpoint) f.rows.delete(id);
+  f.user("First prompt after compacting");
+  expect(memory((await f.send()).messages)).toBe(first);
+  expect(rewinds(f)).toMatchObject([{ to: boundary, source: "history" }]);
 });
 
 test("B51: an assistant row hidden by the request model is not a deletion", async () => {
@@ -225,13 +242,13 @@ test("B51: cleanup drains admitted writes and refuses subsequent work", async ()
   let delay = false;
   const f = fixture({
     store: (store) => ({
-      read: store.read,
-      async commit(input) {
+      ...store,
+      async commit(input, onReload) {
         if (delay) {
           written.resolve();
           await release.promise;
         }
-        return store.commit(input);
+        return store.commit(input, onReload);
       },
     }),
   });

@@ -25,7 +25,21 @@ import { phase4, seeds } from "./phase4.mjs";
 const PRIMARY = { providerID: "openai", id: "gpt-6.1-sol" };
 const TERRA = "openai/gpt-6.1-terra#medium";
 const BROKEN = "omfail/broken";
-const ALL_LANES = ["L1", "L2", "L3", "L4", "L5", "L5b", "L6", "L7", "L7b", "L8", "L8b", "L9"];
+const ALL_LANES = [
+  "L1",
+  "L2",
+  "L3",
+  "L4",
+  "L5",
+  "L5b",
+  "L5c",
+  "L6",
+  "L7",
+  "L7b",
+  "L8",
+  "L8b",
+  "L9",
+];
 const { values } = parseArgs({
   options: {
     lanes: { type: "string", default: ALL_LANES.join(",") },
@@ -437,11 +451,20 @@ async function run(lane) {
     const maxNonBlockingHookMs = Math.max(...hooks.map(({ hookMs }) => hookMs));
     assert.ok(maxNonBlockingHookMs < 50, `Non-block hook exceeded 50ms: ${maxNonBlockingHookMs}`);
     assert.ok(!entries.some(({ event }) => event === "model-error"));
+    const cursorScans = hooks.reduce((total, { cursorScans }) => total + cursorScans, 0);
+    assert.ok(cursorScans > 0, "No hook performed a freshness scan");
+    const scanTimes = hooks
+      .filter(({ cursorScans }) => cursorScans > 0)
+      .map(({ cursorScanMs }) => cursorScanMs)
+      .sort((a, b) => a - b);
     return {
       lane,
       ...result,
       hooks: hooks.length,
       maxNonBlockingHookMs,
+      cursorScans,
+      p95CursorScanHookMs: scanTimes[Math.ceil(scanTimes.length * 0.95) - 1],
+      maxCursorScanHookMs: scanTimes.at(-1),
       coldModelErrors: entries.filter(
         ({ event, tag }) => event === "generate" && tag === "Generate.ModelNotFoundError",
       ).length,

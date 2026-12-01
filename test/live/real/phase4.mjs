@@ -12,7 +12,7 @@ export function seeds(lane) {
       { user: "P4-1", groups: [BUFFERED], buffer: true },
     ];
   }
-  if (["L5", "L5b", "L6", "L7", "L7b"].includes(lane)) {
+  if (["L5", "L5b", "L5c", "L6", "L7", "L7b"].includes(lane)) {
     return [
       { user: "P4-1", groups: [ALPHA] },
       { user: "P4-2", groups: [BETA] },
@@ -111,13 +111,22 @@ export async function phase4(lane, { api, create, own, send, sessionID, traces, 
     };
   }
 
-  if (lane === "L5" || lane === "L5b") {
+  if (lane === "L5" || lane === "L5b" || lane === "L5c") {
     await prompt(1);
     const before = prefix();
     const { id: p2 } = await prompt(2);
     const second = prefix();
     assert.notEqual(second, before);
     assert.equal((await stage(sessionID, p2)).messageID, p2);
+    if (lane === "L5c") {
+      await compact();
+      await until(({ event }) => event === "revert-withheld", "withheld revert event", 20_000);
+      assert.deepEqual(
+        entriesFor(traces, sessionID, "rewind").map(({ to, source }) => ({ to, source })),
+        [{ to: p2, source: "history" }],
+        "Compaction must reconcile before the next context hook",
+      );
+    }
     await prompt(3);
     const rewind = await assertRewind(sessionID, before);
     assert.equal(rewind.to, p2, "Rewind uses the first deleted indexed unit");

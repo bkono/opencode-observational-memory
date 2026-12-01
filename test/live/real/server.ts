@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -72,7 +73,21 @@ export default {
     const lane = process.env.OPENCODE_OM_LIVE_LANE;
     const emit = (entry: unknown) => appendFileSync(file, `${JSON.stringify(entry)}\n`);
     emit({ event: "setup", lane, pid: process.pid });
-    const store = createStore(ctx.storage);
+    const hookScans = new AsyncLocalStorage<{ active: boolean; count: number; ms: number }>();
+    const store = createStore({
+      ...ctx.storage,
+      async scan(options) {
+        const hook = hookScans.getStore();
+        if (!hook?.active || options.limit !== 1) return ctx.storage.scan(options);
+        const started = performance.now();
+        const page = await ctx.storage.scan(options);
+        if (hook.active) {
+          hook.count++;
+          hook.ms += performance.now() - started;
+        }
+        return page;
+      },
+    });
     const seedSteps = new Map<string, Set<number>>();
     const hookCount = new Map<string, number>();
     const tokenMemo = new Map<string, number>();
@@ -103,7 +118,7 @@ export default {
       }),
     );
 
-    if (lane === "L7" || lane === "L7b" || lane === "L8b") {
+    if (lane === "L5c" || lane === "L7" || lane === "L7b" || lane === "L8b") {
       await ctx.session.hook("compaction", (event) => {
         const keepID = event.messages.findLast(({ role, id }) => role === "user" && id)?.id;
         if (!keepID) throw new Error("Compaction fixture has no user row to retain");
@@ -137,10 +152,17 @@ export default {
 
     const subscribe: Plugin.Context["event"]["subscribe"] = (options) => {
       const source = ctx.event.subscribe(options);
-      if (lane !== "L5b" || !options?.types?.some((type) => type === "session.revert.committed"))
+      if (
+        (lane !== "L5b" && lane !== "L5c") ||
+        !options?.types?.some((type) => type === "session.revert.committed")
+      )
         return source;
       return (async function* () {
         for await (const event of source) {
+          if (lane === "L5c") {
+            emit({ event: "revert-withheld" });
+            continue;
+          }
           await delay(5_000, undefined, { signal: options.signal });
           emit({
             event: "revert-delivered",
@@ -242,8 +264,13 @@ export default {
           const { engine } = await store.read(sessionID);
           const rawSha = sha(raw);
           const requestSha = sha({ system: event.system, options: event.options });
+          const scans = { active: true, count: 0, ms: 0 };
           const started = performance.now();
-          await handler(event);
+          try {
+            await hookScans.run(scans, () => handler(event));
+          } finally {
+            scans.active = false;
+          }
           const hookMs = performance.now() - started;
           const { units } = indexTranscript(transcriptTape(raw), new Map(), timestamp, new Map(), {
             observedUnitIds: engine.observedUnitIds,
@@ -261,6 +288,8 @@ export default {
             sessionID,
             call,
             hookMs,
+            cursorScans: scans.count,
+            cursorScanMs: scans.ms,
             prefix,
             pendingTokens: computeStatus(units, engine).pendingTokens,
             activeTokens: engine.observationTokens,
@@ -325,10 +354,10 @@ export default {
         timeZone: "UTC",
         trace: emit,
         store: {
-          read: store.read,
-          async commit(input) {
+          ...store,
+          async commit(input, onReload) {
             const before = store.records(input.sessionId).length;
-            const snapshot = await store.commit(input);
+            const snapshot = await store.commit(input, onReload);
             const call = hookCount.get(input.sessionId);
             for (const record of store.records(input.sessionId).slice(before)) {
               emit({ event: "record", sessionID: input.sessionId, call, record });

@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin";
-import type { SessionContext } from "@opencode/plugin/promise/session";
+import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session";
 import type { Backoff, BackoffKind } from "./engine/index.ts";
 import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
@@ -14,6 +14,8 @@ import {
 } from "./recall.ts";
 import { createReflector } from "./reflector.ts";
 import { type FailureStage, Session, type SessionDeps } from "./session.ts";
+
+const CODE_MODE_TOOL = "execute";
 
 type AttemptStatus = Omit<Attempt, "message">;
 type ModelsStatus = ReturnType<ModelChain["status"]>;
@@ -163,7 +165,7 @@ export function createContext(options: ContextOptions) {
         const input = event.messages;
         const access = Object.hasOwn(event.tools, HISTORY_READ_TOOL)
           ? "direct"
-          : Object.hasOwn(event.tools, "execute")
+          : Object.hasOwn(event.tools, CODE_MODE_TOOL)
             ? "code"
             : undefined;
         const { messages: output, markEmitted } = await session.shape(input, event.model, access);
@@ -183,6 +185,15 @@ export function createContext(options: ContextOptions) {
         markEmitted();
       } catch {
         deps.fail(sessionID, stage);
+      }
+    },
+    async compaction({ sessionID }: SessionCompaction): Promise<void> {
+      if (disposed) return;
+      try {
+        if ((await childOf(sessionID)) || disposed) return;
+        await sessionFor(sessionID).reconcileCompaction();
+      } catch {
+        deps.fail(sessionID, "revert");
       }
     },
     async revert(
@@ -277,6 +288,7 @@ export async function attachContext(
   const om = createContext({ ...options, host: hostFrom(ctx) });
   if (ctx.tool) await attachRecall(ctx.tool, om.recall);
   await ctx.session.hook("context", om.context);
+  await ctx.session.hook("compaction", om.compaction);
   await ctx.session.hook("fork", ({ sessionID }) => om.fork(sessionID));
   return om;
 }

@@ -49,6 +49,18 @@ test("B48: a query returns the 5 newest hits with ±1 neighbour, case-insensitiv
   expect(output).toContain("Found NeEdLe at 16");
 });
 
+test("B48: a query cannot match reasoning after character 2000, but renders it on a hit", () => {
+  const src = source([
+    {
+      id: "reasoning",
+      role: "assistant",
+      content: [{ type: "reasoning", text: `early-hit ${"x".repeat(2_700)} late-needle` }],
+    },
+  ]);
+  expect(unitIds(recall(src, { query: "late-needle" }))).toEqual([]);
+  expect(recall(src, { query: "early-hit" })).toContain("late-needle");
+});
+
 test("B49: recall caps 20k total, 8k per tool result, 4k reasoning", () => {
   const f = fixture();
   const one = f.tool(`VISIBLE_TOOL ${bulk(10_000)} HIDDEN_TOOL`);
@@ -151,6 +163,33 @@ test("B50: fork recall maps canonical ids to fork ids, and unbound ids to the ow
   expect(pointer).toContain('sessionID: "ses_ancestor"');
   expect(pointer).toContain('messageID: "parent1"');
   expect(pointer).toContain("parent2");
+});
+
+test("B50: a compacted fork searches the child before falling back to its nearest ancestors", () => {
+  const base = source([user("checkpoint", "Compacted checkpoint")], {
+    compacted: true,
+    access: "code",
+  });
+  const query = "receipt only from the child before compaction";
+  const stored = new Map<string, string>([[SID, query]]);
+  const result = recall(
+    {
+      ...base,
+      snapshot: {
+        ...base.snapshot,
+        ancestry: ["ses_parent", "ses_root"].map((sessionID) => ({
+          sessionID,
+          aliases: new Map(),
+        })),
+      },
+    },
+    { query },
+  );
+  const targets = [...result.matchAll(/opencode\.session\.search\(\{ sessionID: "([^"]+)"/g)].map(
+    ([, id]) => id,
+  );
+  expect(targets).toEqual([SID, "ses_parent", "ses_root"]);
+  expect(stored.get(targets[0] ?? "")).toBe(query);
 });
 
 test("B53: subagent requests lack om_recall, and a child's call is rejected", async () => {

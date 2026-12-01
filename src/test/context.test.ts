@@ -8,7 +8,7 @@ import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
 import { type Attempt, ChainError } from "../models.ts";
 import type { Observed, ObserveInput } from "../observer.ts";
 import type { ReflectInput } from "../reflector.ts";
-import { memoryStorage, type ObservationText, replay } from "../store.ts";
+import { createStore, memoryStorage, type ObservationText, replay } from "../store.ts";
 import type { RequestMessage } from "../units.ts";
 import {
   bulk,
@@ -737,10 +737,10 @@ test("a store rejection after a successful block fails open instead of starting 
     observer: { available: () => fail, run },
     store: (store) => ({
       ...store,
-      commit: (input) =>
+      commit: (input, onReload) =>
         fail && input.change.kind === "buffer"
           ? Promise.reject(new Error("private store details"))
-          : store.commit(input),
+          : store.commit(input, onReload),
     }),
   });
   const ask = f.user(bulk(5_000));
@@ -1070,12 +1070,12 @@ test("an activation does not reach the request until the store commit returns", 
   const f = fixture({
     store: (store) => ({
       ...store,
-      async commit(input) {
+      async commit(input, onReload) {
         if (input.change.kind === "activate") {
           entered.resolve();
           await release.promise;
         }
-        return store.commit(input);
+        return store.commit(input, onReload);
       },
     }),
   });
@@ -1432,6 +1432,60 @@ test("B58: a restart drops the buffered reflection and backoff", async () => {
   const afterFailure = fixture({ storage: failureStorage, host: { rows: async () => f.rows } });
   await afterFailure.send({ model: OTHER, messages: f.raw.slice(0, 3) });
   expect(afterFailure.status(SID).backoff).toEqual({});
+});
+
+test("B57: the next hook reloads a moved session before projection and aborts old observation work", async () => {
+  const storage = memoryStorage();
+  const old = Promise.withResolvers<ObservationText>();
+  const started = Promise.withResolvers<AbortSignal>();
+  let available = true;
+  const f = fixture({
+    storage,
+    observer: {
+      available: () => available,
+      run({ signal }) {
+        started.resolve(signal);
+        return old.promise;
+      },
+    },
+  });
+  f.assistant(bulk(9_000));
+  const anchor = f.user("continue");
+  expect(hasOM((await f.send()).messages)).toBe(false);
+  const signal = await started.promise;
+  available = false;
+
+  const other = createStore(storage);
+  await other.commit({
+    sessionId: SID,
+    at: f.now,
+    anchor,
+    seen: [[anchor, "user", f.now]],
+    change: {
+      kind: "buffer",
+      chunk: {
+        id: "external",
+        unitIds: [],
+        range: `${anchor}:${anchor}`,
+        observations: "- Stored at the other location.",
+        observationTokens: 10,
+        messageTokens: 1,
+      },
+    },
+  });
+  await other.commit({
+    sessionId: SID,
+    at: f.now,
+    anchor,
+    change: { kind: "activate", chunkIds: ["external"], trigger: "threshold", visibleUnits: [] },
+  });
+
+  expect(JSON.stringify((await f.send()).messages)).toContain("Stored at the other location");
+  expect(signal.aborted).toBe(true);
+  old.resolve({ observations: "Retired after moving", observationTokens: 10 });
+  await flushWork();
+  expect((await createStore(storage).read(SID)).engine.buffered).toEqual([]);
+  await f.dispose();
 });
 
 test("B28: shrinking history after a reflection finishes prevents its publication", async () => {

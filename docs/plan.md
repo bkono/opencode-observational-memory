@@ -30,6 +30,7 @@ Phase 4 adds durable anchored memory, history-first rewind, fork remapping, and 
 |---|---|
 | L4 | The same session projected the same block SHA across two server processes. Both reads had one buffered chunk. |
 | L5 and L5b | The first block returned after revert. L5 wrote one event rewind. L5b wrote one history rewind before the delayed event, which then made no change. |
+| L5c | The review-fix lane withholds the revert event and calls `/compact` before the next prompt. It expects the compaction hook to write one history rewind and the next prompt to use the first block. The lane failed on `2dc7f2b` in `phase4/run-B0kndB` and passed with the fix in `phase4/run-sNXFnb`. |
 | L6 | The `before` fork matched the first source block and the full fork matched the second. The source block was unchanged. |
 | L7 and L7b | B52 passed with full parity on both compacted forks. Each bound two units, retained one hidden indexed unit, and copied four records. L7b restored the earlier block with one rewind to the canonical checkpoint id. |
 | L8 and L8b | Both replies returned receipt `5389` without rerunning the fixture. L8 recalled the omitted result in 5,916 bytes. L8b returned a 378-byte pointer and read the older history through Code Mode. |
@@ -128,6 +129,10 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F43 | The Promise adapter awaits function cleanup. It normalizes tool results before `execute.after`, so that hook can receive an array of text parts even when the Promise tool returned a string. | R `plugin/src/promise/adapter.ts:724-728`, `core/src/tool.ts:200-224`, `core/src/tool/runtime.ts` |
 | F44 | The public message list defaults to newest first. The live grader requests `order=asc` before selecting the last assistant response. | R `protocol/src/groups/message.ts:20-43`, `core/src/session/store.ts:110-132` |
 | F45 | On v2.4.3 the normal prompt-after-revert lane used the event. Holding that event for five seconds caused the hook to rewind from history instead. Both restored the earlier block and wrote one rewind. A compacted fork copied memory behind the checkpoint without host row sequences or database access from the plugin. | L `phase4/run-6t1gal/L5/`, `L5b/`, `L7/`, `L7b/` |
+| F46 | Manual `/compact` commits a staged revert, then runs the `compaction` hook without a `context` hook. The next `context` hook sees the new checkpoint and may no longer distinguish deleted rows from hidden rows. | R `core/src/session/session.ts:270-286`, `core/src/session/runner/llm.ts:132-155`, `core/src/session/model-request.ts:457-463`, `core/src/session/history.ts:202-212`; L `phase4/run-B0kndB/L5c/` |
+| F47 | A session move updates location on the same session id. The destination location uses a separate plugin instance with the same plugin storage namespace. Moving back can reuse the original instance and its cached log. | R `core/src/session/projector.ts:908-920`, `core/src/plugin.ts:315-320`, `core/src/plugin/host.ts:683-700` |
+| F48 | A reasoning-only assistant row can disappear from model input when its native metadata is unavailable, then reappear before rows OM has indexed. Fork copies still follow stored row sequence. | R `core/src/session/runner/to-llm-message.ts:184-225`, `core/src/session/projector.ts:199-233` |
+| F49 | Native history search with `sessionID` filters to that exact session. Searching a fork's ancestor cannot find messages added only to the fork. | R `core/src/session/search.ts:214,559-566` |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -230,10 +235,10 @@ Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v
 | `rewind` | The first deleted canonical unit and whether history or the event detected it. |
 | `fork` | Source, boundary, aliases, ancestry, and a flat list of inherited records. |
 
-- The common envelope holds the version, sequence, write time, canonical anchor, and newly indexed fingerprints. The index stores unit ids, row kinds, and creation times. It stores no message content.
+- The common envelope holds the version, sequence, write time, canonical anchor, and `seen` delta. The index stores unit ids, row kinds, and creation times. It stores no message content. When the host reveals a unit before an indexed unit, OM includes the indexed right neighbor in the delta to preserve history order on replay. The v1 record shape is unchanged.
 - A rewind removes records anchored at or after its boundary, then truncates the index. Seen entries from removed records still contribute to the prefix before the boundary.
 - Active memory is the latest live reflection plus activated chunks not folded into it. A request applies an activation only after its `set` succeeds.
-- Each location serializes writes per session. On replay, a sequence shared by two writer nonces, or a newer record version, disables writes and projection for that session. An unknown v1 kind keeps its envelope and has no effect on projection.
+- Each location serializes writes per session. Before shaping or committing on a warm log, OM scans for one key after its cached last key. A newer key retires in-flight work and triggers a full replay. If a session prepared a write before that replay, OM drops the stale write. On replay, a sequence shared by two writer nonces, or a newer record version, disables writes and projection for that session. An unknown v1 kind keeps its envelope and has no effect on projection.
 - Buffered chunks persist. The reflection candidate, backoff, failover, last error, epoch, run-start marker, and transcript cache do not. There is no `meta` key and no garbage collection in v1.
 
 ### 6.3 Projection (deterministic)
@@ -253,7 +258,7 @@ The block content, the section cache key (activated ids, reflection id, task, su
 ### 6.4 Lifecycle per `context` call
 
 1. Gate: if `parentID` (cached per session), return unchanged.
-2. Build units from `event.messages` and validate anchors. Discard any buffered chunk missing a covered unit (B11). Bump the epoch if history shrank.
+2. Check storage for newer records before shaping. Build units from `event.messages` and validate anchors. Discard any buffered chunk missing a covered unit (B11). Bump the epoch if history shrank.
 3. Status: pending, unbuffered, observation tokens, in band, must block.
 4. Run start (no assistant message after the latest user message): activate on provider change, idle ≥ cache TTL, or pending ≥ threshold.
 5. Mid-run: band activation with a ready chunk; start background buffering when the interval is crossed; at the backstop, bounded wait, activate, then blocking observe.
@@ -276,6 +281,7 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 - Observation groups carry unit-id ranges.
 - `om_recall({range} | {query})` reads the last raw hook transcript through the observer's renderer. It includes units omitted from the model request, and applies the B49 limits with `tokenx`.
 - A range can contain comma-separated segments. If an endpoint is outside the transcript, recall returns its id and a `session.read` pointer. The pointer uses the owning session's visible ids and pages through older history (F41). If `experimental.sqlite_fts` is missing, recall names the setting.
+- Query matching uses the first 2,000 characters of each reasoning part. A rendered hit can include up to 4,000 characters per part. For older history, the search pointer starts with the current session and falls back to ancestors from nearest to farthest (F49).
 - With D5, compaction is rare (provider switch without an anchor, overflow, manual `/compact`), so the second path is the exception.
 
 ### 6.7 Compaction (D5)
@@ -310,7 +316,7 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 ### 6.8 Fork and revert
 
-- **Revert.** The context hook reconciles against ordered stored rows before projecting. A checkpoint hides earlier history without deleting it. If no OM write indexed a checkpoint, its creation time places the window. A confirmed rewind invalidates both model work slots, clears the run-start marker, and replays the retained records. A location-checked event can detect the change earlier. A late event does not retire new work.
+- **Revert.** The context hook reconciles against ordered stored rows before projecting. The compaction hook also reconciles under the session lock before the new checkpoint hides deletions (F46). Phase 4 leaves the hook's `result` unchanged. A checkpoint hides earlier history without deleting it. If no OM write indexed a checkpoint, its creation time places the window. A confirmed rewind invalidates both model work slots, clears the run-start marker, and replays the retained records. A location-checked event can detect the change earlier. A late event does not retire new work.
 - **Fork.** The fork hook aligns visible copies with the source index by row type and creation time. It binds only pairs that all valid ordered alignments agree on. It keeps reachable records behind a copied checkpoint, preserves superseded reflections for rewind, and never nests fork records. A later rewind can bind previously hidden copies. The first context hook retries a failed fork write.
 - A fork with no aligned rows can still inherit memory when its known boundary is a checkpoint. Creation time places an unindexed boundary. Fingerprint collisions use the L8 partial fallback.
 
@@ -422,3 +428,4 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - 2026-11-30 live probes on Bryan's Mac (F14). No files changed.
 - The v2.4.3 source was read from a scratch worktree of `anomalyco/opencode` at tag `v2.4.3` (`4e517ca498`); recreate it from the tag.
 - Phase 4. Run `node test/live/real/run.mjs` to reproduce the all-lane run. It starts v2.4.3 with an isolated configuration and the existing data directory. It archives its test sessions and writes a root summary, one summary per lane, and traces.
+- Phase 4 review fixes. The live traces count `limit: 1` storage scans completed inside each timed `context` hook and record their summed elapsed time. The lane summaries report the p95 and maximum per-hook scan time among hooks that ran a scan. These timings describe the fixture, not a before-and-after latency comparison.
