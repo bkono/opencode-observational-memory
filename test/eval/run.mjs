@@ -104,8 +104,7 @@ async function run() {
   sampleLoad();
   const sampler = setInterval(sampleLoad, 15_000).unref();
   try {
-    preflight =
-      mode === "lat" || mode === "lt" ? { ok: true, skipped: true } : await runPreflight(out);
+    preflight = await runPreflight(out, { versionOnly: mode === "lat" });
     outcomes = await runWaves(
       preflight,
       waves,

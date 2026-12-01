@@ -59,17 +59,21 @@ export async function warmModels(api, models = MODELS) {
   return { warmed };
 }
 
-export async function runPreflight(out) {
-  const dir = join(out, "preflight");
-  const config = join(dir, "config");
-  mkdirSync(config, { recursive: true, mode: 0o700 });
-  writeJson(config, "opencode", { model: modelName(OPENAI), snapshots: false, warming: false });
-  const result = { ok: false };
+export async function runPreflight(out, { versionOnly = false } = {}) {
+  const result = { ok: false, scope: versionOnly ? "version-only" : "full" };
   let host;
   try {
     result.version = execFileSync("opencode", ["--version"], { encoding: "utf8" }).trim();
     if (result.version !== "opencode v2.4.3")
       throw new Error(`Expected opencode v2.4.3, got ${result.version}`);
+    if (versionOnly) {
+      result.ok = true;
+      return result;
+    }
+    const dir = join(out, "preflight");
+    const config = join(dir, "config");
+    mkdirSync(config, { recursive: true, mode: 0o700 });
+    writeJson(config, "opencode", { model: modelName(OPENAI), snapshots: false, warming: false });
     host = await startServer({ dir, config, project: dir, env: { OPENCODE_DB: databasePath() } });
     const locate = new URLSearchParams({ "location[directory]": config });
     const catalog = new Set();

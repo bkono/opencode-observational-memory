@@ -149,7 +149,7 @@ export function writeReport(out, summary) {
     "",
     `Commit: \`${summary.head}\``,
     `Mode: ${summary.mode}`,
-    `Preflight: ${summary.preflight.skipped ? "not run (targeted rerun)" : summary.preflight.ok ? "passed" : `failed (${summary.preflight.failure.provider ?? summary.preflight.failure.status})`}`,
+    `Preflight: ${summary.preflight.ok ? (summary.preflight.scope === "version-only" ? "passed (version only)" : "passed") : `failed (${summary.preflight.failure.provider ?? summary.preflight.failure.status})`}`,
     `Host at start: ${host(start)}`,
     `Host at end: ${host(end)}`,
     ...(summary.wallMs === undefined

@@ -26,15 +26,17 @@ test("selects only the requested targeted rerun", () => {
   ]);
 });
 
-test("writes a failed preflight report from the base catalog and stops before Haiku", () => {
-  const dir = mkdtempSync(join(tmpdir(), "om-eval-preflight-"));
-  const bin = join(dir, "bin");
-  const out = join(dir, "out");
-  try {
-    mkdirSync(bin);
-    writeFileSync(
-      join(bin, "opencode"),
-      `#!${process.execPath}
+test.each(["--preflight-only", "--lt-only"])(
+  "%s checks version, catalog, and warm calls before launching lanes",
+  (mode) => {
+    const dir = mkdtempSync(join(tmpdir(), "om-eval-preflight-"));
+    const bin = join(dir, "bin");
+    const out = join(dir, "out");
+    try {
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "opencode"),
+        `#!${process.execPath}
 if (process.argv[2] === "--version") {
   console.log("opencode v2.4.3");
   process.exit(0);
@@ -62,28 +64,72 @@ const server = createServer(async (request, response) => {
 server.listen(0, "127.0.0.1", () => console.log("server listening on http://127.0.0.1:" + server.address().port));
 process.once("SIGTERM", () => server.close());
 `,
+        { mode: 0o700 },
+      );
+      const result = spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL("run.mjs", import.meta.url)), mode, "--out", out],
+        {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+          timeout: 4_000,
+        },
+      );
+      expect(result.status).toBe(1);
+      const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf8"));
+      expect(summary).toMatchObject({
+        outcomes: [],
+        preflight: {
+          ok: false,
+          version: "opencode v2.4.3",
+          catalog: { missing: [] },
+          warmed: [{ model: "openai/gpt-6.1-sol" }, { model: "openai/gpt-6.1-terra" }],
+          failure: { provider: "claude-agent", model: "claude-agent/opus", status: "signed-out" },
+        },
+      });
+      expect(readFileSync(join(out, "preflight", "server.log"), "utf8")).not.toContain(
+        "warm haiku",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each([
+  ["opencode v2.4.3", true],
+  ["opencode v2.4.4", false],
+])("--lat-only checks %s without starting a warmup server", (version, ok) => {
+  const dir = mkdtempSync(join(tmpdir(), "om-eval-lat-version-"));
+  try {
+    const out = join(dir, "out");
+    const calls = join(dir, "args");
+    writeFileSync(
+      join(dir, "opencode"),
+      `#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(calls)}, process.argv[2] + "\\n");
+if (process.argv[2] === "--version") console.log(${JSON.stringify(version)});
+else process.exitCode = 1;
+`,
       { mode: 0o700 },
     );
     const result = spawnSync(
       process.execPath,
-      [fileURLToPath(new URL("run.mjs", import.meta.url)), "--preflight-only", "--out", out],
+      [fileURLToPath(new URL("run.mjs", import.meta.url)), "--lat-only", "--out", out],
       {
         encoding: "utf8",
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
         timeout: 4_000,
       },
     );
     expect(result.status).toBe(1);
     const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf8"));
-    expect(summary).toMatchObject({
-      outcomes: [],
-      preflight: {
-        ok: false,
-        warmed: [{ model: "openai/gpt-6.1-sol" }, { model: "openai/gpt-6.1-terra" }],
-        failure: { provider: "claude-agent", model: "claude-agent/opus", status: "signed-out" },
-      },
-    });
-    expect(readFileSync(join(out, "preflight", "server.log"), "utf8")).not.toContain("warm haiku");
+    expect(summary.preflight).toMatchObject({ ok, version, scope: "version-only" });
+    expect(summary.preflight).not.toHaveProperty("warmed");
+    expect(summary.outcomes.map(({ lane }) => lane)).toEqual(ok ? ["LAT"] : []);
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(
+      ok ? ["--version", "serve"] : ["--version"],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
