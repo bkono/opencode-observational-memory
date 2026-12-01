@@ -26,6 +26,7 @@ export type RowFact =
 
 export interface ContextHost {
   parentOf(sessionID: SessionID): Promise<string | undefined>;
+  titleOf(sessionID: SessionID): Promise<string | undefined>;
   rows(sessionID: SessionID): Promise<ReadonlyMap<string, RowFact>>;
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
 }
@@ -88,6 +89,7 @@ export function hostFrom(ctx: {
 }): ContextHost {
   return {
     parentOf: async (sessionID) => (await ctx.session.get({ sessionID })).parentID ?? undefined,
+    titleOf: async (sessionID) => (await ctx.session.get({ sessionID })).title ?? undefined,
     rows: async (sessionID) =>
       new Map((await ctx.session.context({ sessionID })).map((row) => [row.id, rowFact(row)])),
     cacheTtlMs: async (ref) => {

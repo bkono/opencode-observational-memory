@@ -29,6 +29,8 @@ interface RecordBoundary {
 export interface ChunkRecord extends Chunk, ObservationText, RecordBoundary {
   readonly kind: "chunk";
   readonly range: string;
+  readonly model?: string;
+  readonly title?: string;
 }
 
 interface Discard {
@@ -47,7 +49,12 @@ interface ActivationRecord extends RecordBoundary {
   readonly exempt: readonly string[];
 }
 
-export interface ReflectionCandidate extends ObservationText {
+interface ReflectionModel {
+  readonly model?: string;
+  readonly level?: 1 | 2 | 3 | 4;
+}
+
+export interface ReflectionCandidate extends ObservationText, ReflectionModel {
   readonly id: string;
   readonly basis: {
     readonly reflectionId?: string;
@@ -55,7 +62,7 @@ export interface ReflectionCandidate extends ObservationText {
   };
 }
 
-interface ReflectionRecord extends ObservationText, RecordBoundary {
+interface ReflectionRecord extends ObservationText, ReflectionModel, RecordBoundary {
   readonly kind: "reflection";
   readonly id: string;
   readonly foldedChunkIds: readonly string[];

@@ -22,7 +22,7 @@ export interface ReflectInput {
 const LEVELS = [1, 2, 3, 4] as const;
 const EXTRACTORS = composeReflectionExtractors({});
 
-type Reflected = ModelText & { readonly level: (typeof LEVELS)[number] };
+export type Reflected = ModelText & { readonly level: (typeof LEVELS)[number] };
 
 export function createReflector(chain: ModelChain) {
   return {

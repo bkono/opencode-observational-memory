@@ -5,6 +5,9 @@ import { setImmediate } from "node:timers/promises";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { expect, test, vi } from "vitest";
 import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
+import { type Attempt, ChainError } from "../models.ts";
+import type { ObserveInput } from "../observer.ts";
+import type { ReflectInput } from "../reflector.ts";
 import type { ObservationText } from "../store.ts";
 import { replay } from "../store.ts";
 import type { RequestMessage } from "../units.ts";
@@ -300,7 +303,7 @@ test("overlapping growing requests preserve arrival order and keep the observer 
   }
 });
 
-test("a detached observation can commit while the backstop turn waits for it", async () => {
+test("B17: a detached observation can commit while the backstop turn waits for it", async () => {
   const pending = Promise.withResolvers<ObservationText>();
   const run = vi.fn(() => pending.promise);
   const f = fixture({ observer: { available: () => true, run } });
@@ -519,7 +522,7 @@ test.each([false, true])(
   },
 );
 
-test("the backstop retires its timed-out buffer before blocking and drops late outcomes", async () => {
+test("B17: the backstop retires its timed-out buffer before blocking and drops late outcomes", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const late = Promise.withResolvers<ObservationText>();
   const seen: { mode: string; signal: AbortSignal }[] = [];
@@ -761,7 +764,7 @@ test("a store rejection after a successful block fails open instead of starting 
   expect(run.mock.calls.length).toBeGreaterThan(attempts);
 });
 
-test("a rejected model call backs off and projects committed memory with a sanitized diagnostic", async () => {
+test("B44: a rejected model call backs off and projects committed memory with a sanitized diagnostic", async () => {
   const run = vi.fn(async (): Promise<ObservationText> => {
     throw new Error("model rejected: excerpt from the private transcript");
   });
@@ -788,6 +791,98 @@ test("a rejected model call backs off and projects committed memory with a sanit
   f.advance(MINUTE);
   await f.send();
   expect(run.mock.calls.length).toBeGreaterThan(attempts);
+});
+
+test("B44/B46: failure and failover are visible, and a clean success clears failover", async () => {
+  const attempt: Attempt = {
+    model: "fixture/broken",
+    kind: "transient",
+    tag: "Generate.ProviderRequestError",
+    reason: "provider",
+    status: 500,
+    message: "Provider echoed private content",
+  };
+  const success = { observations: "- Work recorded", observationTokens: 10, model: "fixture/next" };
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce(new ChainError([attempt]))
+    .mockRejectedValueOnce(new ChainError([attempt]))
+    .mockResolvedValueOnce({ ...success, attempts: [attempt] })
+    .mockResolvedValueOnce({ ...success, attempts: [] });
+  const trace = vi.fn();
+  const f = fixture({
+    observer: { available: () => true, run },
+    models: () => ({
+      chain: [attempt.model, success.model],
+      available: [attempt.model, success.model],
+      reason: undefined,
+    }),
+    trace,
+  });
+  const send = async () => {
+    await f.send();
+    await flushWork();
+  };
+  f.user();
+  f.assistant(bulk(7_000));
+  await send();
+  expect(f.status(SID)).toMatchObject({
+    lastError: {
+      kind: "buffer",
+      attempts: [{ model: attempt.model, tag: attempt.tag, status: 500 }],
+    },
+    lastFailover: undefined,
+    backoff: { buffer: { ms: MINUTE, until: f.now + MINUTE } },
+  });
+  f.advance(MINUTE - 1);
+  await send();
+  expect(run).toHaveBeenCalledTimes(1);
+  f.advance(1);
+  await send();
+  expect(f.status(SID).backoff).toEqual({ buffer: { ms: 2 * MINUTE, until: f.now + 2 * MINUTE } });
+  f.advance(2 * MINUTE);
+  await send();
+  expect(f.status(SID)).toMatchObject({
+    backoff: {},
+    lastFailover: { kind: "buffer", servedBy: success.model, attempts: [{ model: attempt.model }] },
+  });
+  expect(f.status(SID).backoff).toEqual({});
+  expect(f.store.records(SID)).toMatchObject([{ kind: "chunk", model: success.model }]);
+  expect(f.store.records(SID)[0]).not.toHaveProperty("attempts");
+  expect(trace.mock.calls.map(([entry]) => entry)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ event: "chain", available: [attempt.model, success.model] }),
+      expect.objectContaining({ event: "model-error", kind: "buffer" }),
+      expect.objectContaining({ event: "failover", kind: "buffer", servedBy: success.model }),
+    ]),
+  );
+  expect(JSON.stringify([f.status(SID), trace.mock.calls])).not.toContain(attempt.message);
+  f.assistant(bulk(7_000));
+  await send();
+  expect(run).toHaveBeenCalledTimes(4);
+  expect(f.status(SID).lastFailover).toBeUndefined();
+});
+
+test("B45: unavailable models stop new calls but keep committed memory in the request", async () => {
+  const run = vi.fn();
+  const f = fixture({
+    observer: { available: () => false, run },
+    models: () => ({
+      chain: ["fixture/offline"],
+      available: [],
+      reason: "No OM candidate is available",
+    }),
+  });
+  const old = f.assistant(bulk(7_000));
+  f.user("continue");
+  await f.buffer("old", [old], 7_000, 100, {});
+  const first = await f.send({ model: OTHER });
+  expect(hasOM(first.messages)).toBe(true);
+  f.assistant(bulk(7_000));
+  expect(hasOM((await f.send({ model: OTHER })).messages)).toBe(true);
+  await flushWork();
+  expect(run).not.toHaveBeenCalled();
+  expect(f.status(SID).models).toMatchObject({ available: [], reason: expect.any(String) });
 });
 
 test.each(["provider_change", "ttl", "threshold"] as const)(
@@ -999,6 +1094,62 @@ test("B19: an activation of task-less buffered chunks keeps the earlier block ch
   expect(replay(JSON.parse(JSON.stringify(f.store.records(SID)))).section).toMatchObject(hint);
 });
 
+test("B19: the observer's prior-task hint uses a reflection-supplied task", async () => {
+  const run = vi.fn(async (_: ObserveInput) => ({
+    observations: "- Finished the latest block.",
+    observationTokens: 10,
+    title: "New observer title",
+  }));
+  const f = fixture({ observer: { available: () => true, run } });
+  const first = f.assistant();
+  const next = f.user("continue");
+  await f.buffer("old", [first], 10, 100, { task: "Start from A" });
+  await f.store.commit({
+    sessionId: SID,
+    anchor: next,
+    at: f.now,
+    change: { kind: "activate", chunkIds: ["old"], trigger: "block", visibleUnits: [] },
+  });
+  await f.store.commit({
+    sessionId: SID,
+    anchor: next,
+    at: f.now,
+    change: {
+      kind: "reflect",
+      visibleUnits: [],
+      candidate: {
+        id: "reflection",
+        basis: { chunkIds: ["old"] },
+        observations: "- Reflected A into B.",
+        observationTokens: 10,
+        task: "Continue from B",
+        suggestion: "Check B's result.",
+      },
+    },
+  });
+  f.assistant(bulk(61_000));
+  await f.send();
+  expect(run).toHaveBeenCalled();
+  expect(run.mock.calls.every(([input]) => input.mode === "block")).toBe(true);
+  expect(run).toHaveBeenCalledWith(
+    expect.objectContaining({
+      mode: "block",
+      active: "- Reflected A into B.",
+      buffered: [],
+      priorTask: "Continue from B",
+      priorSuggestion: "Check B's result.",
+      priorTitle: "Fixture session title",
+    }),
+  );
+  expect(f.store.records(SID)).toContainEqual(
+    expect.objectContaining({
+      kind: "chunk",
+      model: "fixture/observer",
+      title: "New observer title",
+    }),
+  );
+});
+
 test.each([
   {
     name: "without a task keeps A",
@@ -1073,7 +1224,50 @@ test("the package does not export a phase-2 journal API", () => {
   );
 });
 
-test("a buffered reflection changes no request bytes and writes no record until publication", async () => {
+test.each([
+  { mode: "buffer", secondTokens: 19_000, targetTokens: 15_750 },
+  { mode: "sync", secondTokens: 24_000, targetTokens: 40_000 },
+])(
+  "B26: $mode reflection selects the intended chunk slice and target",
+  async ({ mode, secondTokens, targetTokens }) => {
+    const run = vi.fn(async (_: ReflectInput) => ({
+      observations: "- Reflected work.",
+      observationTokens: 10,
+    }));
+    const f = fixture({ reflector: { available: () => true, run } });
+    const first = f.assistant();
+    const second = f.assistant();
+    const anchor = f.user();
+    await f.buffer("first", [first], 11, 21_000, { task: "Continue the review" });
+    await f.buffer("second", [second], 11, secondTokens, {});
+    await f.store.commit({
+      sessionId: SID,
+      anchor,
+      at: f.now,
+      change: {
+        kind: "activate",
+        chunkIds: ["first", "second"],
+        trigger: "block",
+        visibleUnits: [],
+      },
+    });
+    await f.send();
+    await flushWork();
+    expect(run).toHaveBeenCalledTimes(1);
+    const input = run.mock.calls[0]?.[0];
+    expect(input).toMatchObject({ mode, targetTokens });
+    expect(input?.observations).toContain(`range="${first}:${first}"`);
+    if (mode === "sync") {
+      expect(input?.observations).toContain(`range="${second}:${second}"`);
+      expect(input?.priorTask).toBe("Continue the review");
+    } else {
+      expect(input?.observations).not.toContain(`range="${second}:${second}"`);
+      expect(input?.priorTask).toBeUndefined();
+    }
+  },
+);
+
+test("B25: a buffered reflection changes no request bytes and writes no record until publication", async () => {
   const pending = Promise.withResolvers<ObservationText>();
   const reflect = vi.fn(() => pending.promise);
   const f = fixture({ reflector: { available: () => true, run: reflect } });
@@ -1099,11 +1293,13 @@ test("a buffered reflection changes no request bytes and writes no record until 
     kind: "reflection",
     foldedChunkIds: ["first"],
     exempt: [newest],
+    model: "fixture/reflector",
+    level: 1,
   });
   expect(bytes(projected.messages)[0]).toContain("Consolidated history");
 });
 
-test("shrinking history after a reflection finishes prevents its publication", async () => {
+test("B28: shrinking history after a reflection finishes prevents its publication", async () => {
   const pending = Promise.withResolvers<ObservationText>();
   const reflect = vi.fn(() => pending.promise);
   const f = fixture({ reflector: { available: () => true, run: reflect } });

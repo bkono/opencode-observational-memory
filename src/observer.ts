@@ -21,7 +21,7 @@ export interface ObserveInput {
   readonly priorTitle?: string;
 }
 
-type Observed = ModelText & { readonly title?: string };
+export type Observed = ModelText & { readonly title?: string };
 
 const PRIOR_TOKENS = 1_000;
 const EXTRACTORS = composeObservationExtractors({ threadTitle: true });
