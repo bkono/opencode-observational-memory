@@ -61,7 +61,7 @@ The v2.4.3 run `phase6/run-3kN6bH/summary.json` passed all 21 live lanes at a ca
 | L16 | `L16/rpc.json` records null pending tokens before the first hook. Buffering, Terra fallback, and active memory appear in that order. The last of 10 events equals the final status with 235 active tokens. A child gets `null`, and a different directory gets `wrong_location`. |
 | L17 | `L17/` holds drive captures of the footer before and after live updates, the report, and active observations. The footer starts at `OM –/30.0k`, changes to 36 pending tokens with 13 memory tokens, and truncates the fallback warning at 60 columns. |
 
-Phases 0 to 7 are done. Next: install OM as a separate plugin entry (D11).
+Phases 0 to 7 are done. OM is installed on the Mac as a separate plugin entry (D11, I-1 to I-3). agfly-1 is not installed.
 
 Phase 7 finished all waves on `8109c2d` (§8). The two LT reruns published a reflection each and their saved snapshots reproduced all 14 grades offline. Recall missed on both providers and remains a v1 risk (P7-7). Defer the row-fact redesign until real usage shows sessions with large attachments (P7-8).
 
@@ -528,6 +528,14 @@ RULE P10 compares the answer with the fixture constant in the lane's `project/sr
 | P7-7 | Record recall misses as a v1 risk. OpenAI passed 0/6 and Claude 1/4 follow-ups. Models reread when the source was available. Claude LT proved recall works with 1 recall and 0 rereads. The recall instruction matches Pi except for the host ID term (`src/projection.ts:19`, Pi `context.ts:20`). | Push recall in the prompt. That would diverge from Pi and Mastra and could encourage over-trust. | A later prompt A/B. |
 | P7-8 | Defer event-sourced row facts. The synthetic 64 MiB arm measured 141.05 ms p95. The two-stratum slope was 1.86 × 10⁻⁶ ms/byte, about 2 ms/MiB. All 1,000 real samples had zero attachment bytes. | Build it now. The Phase 2 arena rejected events as the primary source. | Build it when real usage shows sessions with large attachments. |
 
+### Decisions while Bryan was away (install, 2026-12-01)
+
+| # | Ruling | Rejected alternative | Undo cost |
+|---|---|---|---|
+| I-1 | Install the Mac (D11) from a dedicated clean checkout at `~/.local/share/opencode-observational-memory`, at `e80692b`, with `pnpm install --prod --frozen-lockfile`. Production dependencies are `tokenx@1.6.0` and `zod@4.6.7`. To update, run `git pull --ff-only` and the same install, then restart OpenCode. | Point the plugin at the dev clone, which would load uncommitted edits. Publish to npm, which is outward-facing and was not authorized. | Delete the checkout. |
+| I-2 | Back up `~/.config/opencode/opencode.json` to `opencode.json.bak-om-20261201-034304`. Append `{"package": "<install path>"}` to `plugins` and add `compaction: {background: false}` (D14, L5). The diff against the backup contains only these two changes. | Integrate with `sbd-install`, which D11 rules out. | Restore the backup, or remove both entries. |
+| I-3 | Verify with `opencode serve` on a random port, using the real config and a scratch `OPENCODE_DB`. On v2.4.3, `solvedbydev.observational-memory` reported `active` next to the other configured plugins. `status` for a new session returned `v: 1`, the default chain, and `line` `OM –/30.0k · mem 0/40.0k`. The scratch DB was deleted afterwards. | Use the real data dir as in P7-1. A second server on the same database pauses the live server's active goals at boot (F62). Plugin load and status need no credentials. | None. |
+
 ## 11. Risks
 
 - **OM can change primary-model rule use.** The D9 A/B observed summary footers on up to 24 of 30 non-summary answers. Phase 7 saw 2/24 on versus 0/24 off (one-sided Fisher p = 0.24468). This run did not establish over-application against OM-off. The earlier risk remains non-gating under P7-4.
@@ -540,7 +548,7 @@ RULE P10 compares the answer with the fixture constant in the lane's `project/sr
 - **Row-fact reads add hook latency in sessions with large attachments (P7-8).** For a new ID, OM calls `ctx.session.context`. OpenCode v2.4.3 decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). At 64 MiB, p95 was 141.05 ms in the original run and 115.12 ms in the column-allowlist rerun, with five samples each. The rerun's two-stratum slope was 1.62 × 10⁻⁶ ms/byte. Neither run saw attachment bytes in 1,000 real samples across 200 sessions. Defer event-sourced row facts until real usage shows sessions with large attachments.
 - Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
-- iOS can use the OM RPC, but this phase does not ship an iOS renderer. Client behavior is unverified.
+- iOS can use the OM RPC, but this phase does not ship an iOS renderer. Client behavior is unverified. `status` for a session ID that does not exist returns `rpc.internal`, not `null`, because the scope lookup throws (seen during I-3). The TUI only sends existing IDs. A client that keeps a deleted session ID gets an error, not a blank footer.
 - Bus events reach every location's plugin instance (S4, F32); handlers check ownership first (§6.2).
 - Storage does not offer compare-and-set. A replay detects overlapping writer nonces, but an instance with a loaded cache does not poll for other writers. Plugin cleanup drains admitted writes before it returns.
 - The v1 log and flattened fork payloads grow with retained history. Creation-time placement assumes the stored times order an unindexed checkpoint relative to indexed units. Dense timestamp collisions can force partial inheritance, even though the tested compacted fork had full parity.
