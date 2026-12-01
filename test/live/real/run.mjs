@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { homedir } from "node:os";
+import { cpus, homedir, loadavg } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
@@ -25,6 +25,7 @@ import { phase4, seeds } from "./phase4.mjs";
 const PRIMARY = { providerID: "openai", id: "gpt-6.1-sol" };
 const TERRA = "openai/gpt-6.1-terra#medium";
 const BROKEN = "omfail/broken";
+const MAX_CONCURRENT_LANES = 4;
 const ALL_LANES = [
   "L1",
   "L2",
@@ -48,6 +49,8 @@ const { values } = parseArgs({
 });
 const lanes = [...new Set(values.lanes.split(","))];
 assert.ok(lanes.length && lanes.every((lane) => ALL_LANES.includes(lane)));
+const hostLoad = () => ({ oneMinute: loadavg()[0], cpuCount: cpus().length });
+const hostAtStart = hostLoad();
 const version = execFileSync("opencode", ["--version"], { encoding: "utf8" }).trim();
 assert.equal(version, "opencode v2.4.3");
 const base = path.join(homedir(), ".local/state/opencode-om");
@@ -462,6 +465,9 @@ async function run(lane) {
       ...result,
       hooks: hooks.length,
       maxNonBlockingHookMs,
+      maxFirstHookMs: Math.max(
+        ...hooks.filter(({ call }) => call === 1).map(({ hookMs }) => hookMs),
+      ),
       cursorScans,
       p95CursorScanHookMs: scanTimes[Math.ceil(scanTimes.length * 0.95) - 1],
       maxCursorScanHookMs: scanTimes.at(-1),
@@ -479,17 +485,27 @@ async function run(lane) {
   }
 }
 
-const outcomes = (await Promise.allSettled(lanes.map(run))).map((outcome, i) =>
-  outcome.status === "fulfilled"
-    ? { ok: true, ...outcome.value }
-    : { ok: false, lane: lanes[i], error: String(outcome.reason) },
+const outcomes = new Array(lanes.length);
+const pending = lanes.entries();
+await Promise.all(
+  Array.from({ length: Math.min(MAX_CONCURRENT_LANES, lanes.length) }, async () => {
+    for (const [i, lane] of pending) {
+      try {
+        outcomes[i] = { ok: true, ...(await run(lane)) };
+      } catch (error) {
+        outcomes[i] = { ok: false, lane, error: String(error) };
+      }
+    }
+  }),
 );
+const hostAtEnd = hostLoad();
 for (const outcome of outcomes) {
   writeJson(path.join(out, outcome.lane, "summary.json"), { version, ...outcome });
 }
 const summary = {
   version,
   head: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+  load: { start: hostAtStart, end: hostAtEnd },
   outcomes,
 };
 writeJson(path.join(out, "summary.json"), summary);

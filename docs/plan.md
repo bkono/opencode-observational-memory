@@ -133,6 +133,7 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F47 | A session move updates location on the same session id. The destination location uses a separate plugin instance with the same plugin storage namespace. Moving back can reuse the original instance and its cached log. | R `core/src/session/projector.ts:908-920`, `core/src/plugin.ts:315-320`, `core/src/plugin/host.ts:683-700` |
 | F48 | A reasoning-only assistant row can disappear from model input when its native metadata is unavailable, then reappear before rows OM has indexed. Fork copies still follow stored row sequence. | R `core/src/session/runner/to-llm-message.ts:184-225`, `core/src/session/projector.ts:199-233` |
 | F49 | Native history search with `sessionID` filters to that exact session. Searching a fork's ancestor cannot find messages added only to the fork. | R `core/src/session/search.ts:214,559-566` |
+| F50 | Under 13 parallel live lanes, first-hook spikes came from awaited OpenCode calls, not OM work. At a one-minute load average of 8 to 16 on 10 CPUs, `ctx.session.get` or `ctx.session.context` took 17 to 46 ms. OM CPU time stayed at or below 15 ms, and OM lock waits stayed below 0.02 ms. | L `~/.local/state/opencode-om/phase4-probe-9f21d2d/summary.json` |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -407,6 +408,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | D14 | Install docs require `compaction.background: false` (lock L5). Lock rows B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. |
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
 | D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). Measured on 13 real OpenCode and Pi sessions: 30k `tokenx` ≈ 28.8k o200k pooled (crossing median 29.2k); `tokenx` crosses 30k at the same message or up to 8 messages earlier, never later. See [token count evidence](evidence/tokenx-drift.md). Base64 undercounts about 3× (risk, §11). |
+| D16 | Bryan kept the 50 ms non-blocking hook limit and capped the real live runner at four concurrent lanes (F50). The runner records the one-minute host load average and CPU count at the start and end of each run. |
 
 ## 11. Risks
 
