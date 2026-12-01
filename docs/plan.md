@@ -222,7 +222,7 @@ Every hook body is wrapped fail-open: on an internal error OM returns the event 
 
 ### 6.2 State (D3)
 
-Bryan approved record format v1 with amendments A1 through A7, the `om/v1/<sessionID>/r/<seq>.<writer>` key layout, and source ids as the canonical ids on forks. Revert uses the first deleted indexed unit because the event's `to` may be a non-unit row (`session/session.ts:304-313`, `session/revert.ts:83-90`).
+Bryan approved record format v1 with amendments A1 through A8, the `om/v1/<sessionID>/r/<seq>.<writer>` key layout, and source ids as the canonical ids on forks. Revert uses the first deleted indexed unit because the event's `to` may be a non-unit row (`session/session.ts:304-313`, `session/revert.ts:83-90`).
 
 Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v1/<sessionID>/r/<ten-digit seq>.<eight-hex writer>`. Replay scans up to 1,000 keys per page and caches the result per session.
 
@@ -235,8 +235,10 @@ Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v
 | `rewind` | The first deleted canonical unit and whether history or the event detected it. |
 | `fork` | Source, boundary, aliases, ancestry, and a flat list of inherited records. |
 
-- The common envelope holds the version, sequence, write time, canonical anchor, and `seen` delta. The index stores unit ids, row kinds, and creation times. It stores no message content. When the host reveals a unit before an indexed unit, OM includes the indexed right neighbor in the delta to preserve history order on replay. The v1 record shape is unchanged.
-- A rewind removes records anchored at or after its boundary, then truncates the index. Seen entries from removed records still contribute to the prefix before the boundary.
+- The common envelope holds the version, sequence, write time, canonical anchor, and `seen`. Each fingerprint holds a canonical unit id, row kind, and creation time, but no message content.
+- **A8.** `seen` is an ordered run of fingerprints. An already-indexed entry acts as a position marker. Replay inserts each new entry immediately before the next known entry in the run, or appends it in run order if no known entry follows. An unknown marker counts as a new entry. An index of `[B]` followed by a record with `seen: [A, B, C]` becomes `[A, B, C]`.
+- A8 keeps the v1 JSON shape. Bryan rejected adding an explicit "insert after" position to each entry. No reader of the previous meaning shipped, so no compatibility policy is needed.
+- **A4.** A rewind removes records anchored at or after its boundary, then truncates the index at `pos(to)`. Seen entries from removed records still contribute to the prefix before the boundary. The writer excludes markers at or after `pos(to)` from the rewind's own `seen` run, so replay cannot reinsert them after truncation.
 - Active memory is the latest live reflection plus activated chunks not folded into it. A request applies an activation only after its `set` succeeds.
 - Each location serializes writes per session. Before shaping or committing on a warm log, OM scans for one key after its cached last key. A newer key retires in-flight work and triggers a full replay. If a session prepared a write before that replay, OM drops the stale write. On replay, a sequence shared by two writer nonces, or a newer record version, disables writes and projection for that session. An unknown v1 kind keeps its envelope and has no effect on projection.
 - Buffered chunks persist. The reflection candidate, backoff, failover, last error, epoch, run-start marker, and transcript cache do not. There is no `meta` key and no garbage collection in v1.

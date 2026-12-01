@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { createProjection, timeFormats } from "../projection.ts";
-import { createStore, memoryStorage, replay } from "../store.ts";
+import { createStore, type IndexEntry, memoryStorage, replay } from "../store.ts";
 import { rng, START } from "./context-fixtures.ts";
 
 const SID = "ses_records";
@@ -40,6 +40,7 @@ const activate = (id: string) => ({
     trigger: "threshold" as const,
   },
 });
+const fingerprint = (id: string): IndexEntry => [id, "user", START];
 
 test("B57: replay folds 2,500 records across storage pages in key order", async () => {
   const storage = memoryStorage();
@@ -185,6 +186,51 @@ test("B57: replay(scan) equals the cached snapshot after every commit", async ()
       expect(replay(entries.map(({ value }) => value))).toEqual(await store.read(SID));
     }
   }
+});
+
+test("A8: replaying the same ordered runs gives the same index order", async () => {
+  const storage = memoryStorage();
+  const store = createStore(storage, WRITER);
+  await store.commit({ ...buffer("D"), seen: ["B", "D"].map(fingerprint) });
+  const warm = await store.commit({
+    ...buffer("E"),
+    seen: ["A", "B", "C", "D", "E"].map(fingerprint),
+  });
+  const { entries } = await storage.scan({ prefix: PREFIX });
+  const records = entries.map(({ value }) => value);
+  const expected = ["A", "B", "C", "D", "E"].map(fingerprint);
+  const replayed = replay(records);
+  expect(warm.index.entries).toEqual(expected);
+  expect(replayed.index.entries).toEqual(expected);
+  expect(replay(records).index).toEqual(replayed.index);
+});
+
+test("A8: rewind does not reinsert markers at or after its boundary", async () => {
+  const storage = memoryStorage();
+  const store = createStore(storage, WRITER);
+  await store.commit({ ...buffer("D"), seen: ["B", "C", "D"].map(fingerprint) });
+  const rewound = await store.commit({
+    sessionId: SID,
+    at: START + 1,
+    seen: ["A", "C", "D"].map(fingerprint),
+    change: { kind: "rewind", to: "C", source: "history" },
+  });
+  const { entries } = await storage.scan({ prefix: PREFIX });
+  expect(rewound.index.entries).toEqual(["B", "A"].map(fingerprint));
+  expect(replay(entries.map(({ value }) => value)).index).toEqual(rewound.index);
+});
+
+test("A8: an unknown marker appends as a new entry in run order", () => {
+  const result = replay([
+    { ...envelope(0, "B"), ...chunk("B"), kind: "chunk" },
+    {
+      ...envelope(1, "C"),
+      ...chunk("C"),
+      kind: "chunk",
+      seen: ["A", "X", "C"].map(fingerprint),
+    },
+  ]);
+  expect(result.index.entries).toEqual(["B", "A", "X", "C"].map(fingerprint));
 });
 
 test("B57: rewind keeps index positions from removed records before its canonical boundary", async () => {
