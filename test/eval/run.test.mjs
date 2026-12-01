@@ -1,36 +1,146 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
+import { planWaves, runWaves } from "./lib/plan.mjs";
+import { writeReport } from "./report.mjs";
 
-test("reports blocked lanes and writes private artifacts without running OpenCode", () => {
-  const dir = mkdtempSync(join(tmpdir(), "om-eval-report-"));
+test("requires an explicit run mode before considering real provider calls", () => {
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("run.mjs", import.meta.url))], {
+    encoding: "utf8",
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("--preflight-only, --smoke, or --full");
+});
+
+test("writes a failed preflight report from the base catalog and stops before Haiku", () => {
+  const dir = mkdtempSync(join(tmpdir(), "om-eval-preflight-"));
+  const bin = join(dir, "bin");
+  const out = join(dir, "out");
   try {
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, "opencode"),
+      `#!${process.execPath}
+if (process.argv[2] === "--version") {
+  console.log("opencode v2.4.3");
+  process.exit(0);
+}
+const { createServer } = require("node:http");
+const server = createServer(async (request, response) => {
+  const url = new URL(request.url, "http://localhost");
+  response.setHeader("content-type", "application/json");
+  if (url.pathname === "/api/model" && url.searchParams.get("location[directory]") === process.env.OPENCODE_CONFIG_DIR) {
+    response.end(JSON.stringify({ data: [
+      { providerID: "openai", id: "gpt-6.1-sol", enabled: true },
+      { providerID: "openai", id: "gpt-6.1-terra", enabled: true },
+      { providerID: "claude-agent", id: "opus", enabled: true },
+      { providerID: "claude-agent", id: "haiku", enabled: true }
+    ] }));
+  } else if (url.pathname === "/api/experimental/generate/text") {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const { model } = JSON.parse(body);
+    console.log("warm", model.id);
+    if (model.id === "opus") response.writeHead(502).end('{"message":"Claude Code is not logged in"}');
+    else response.end('{"data":{"text":"OK"}}');
+  } else response.writeHead(404).end('{"message":"Wrong route or catalog location"}');
+});
+server.listen(0, "127.0.0.1", () => console.log("server listening on http://127.0.0.1:" + server.address().port));
+process.once("SIGTERM", () => server.close());
+`,
+      { mode: 0o700 },
+    );
     const result = spawnSync(
       process.execPath,
-      [
-        fileURLToPath(new URL("run.mjs", import.meta.url)),
-        "--lanes",
-        "LT,G,H,RULE,LAT,G",
-        "--out",
-        dir,
-      ],
-      { encoding: "utf8" },
+      [fileURLToPath(new URL("run.mjs", import.meta.url)), "--preflight-only", "--out", out],
+      {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+        timeout: 4_000,
+      },
     );
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("needs phase 5/6 merged");
-    const json = JSON.parse(readFileSync(join(dir, "summary.json"), "utf8"));
-    expect(json.head).toMatch(/^[a-f0-9]{40}$/);
-    expect(json.outcomes.map(({ lane, status }) => [lane, status])).toEqual(
-      ["LAT", "LT", "G", "H", "RULE"].map((lane) => [lane, "blocked"]),
+    const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf8"));
+    expect(summary).toMatchObject({
+      outcomes: [],
+      preflight: {
+        ok: false,
+        warmed: [{ model: "openai/gpt-6.1-sol" }, { model: "openai/gpt-6.1-terra" }],
+        failure: { provider: "claude-agent", model: "claude-agent/opus", status: "signed-out" },
+      },
+    });
+    expect(readFileSync(join(out, "preflight", "server.log"), "utf8")).not.toContain("warm haiku");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schedules only the requested smoke jobs and never launches one after failed preflight", async () => {
+  const waves = planWaves("smoke");
+  const expected = [["LAT"], ["G"], ["openai-off-1", "openai-on-1"]];
+  expect(waves.map((wave) => wave.map(({ id }) => id))).toEqual(expected);
+  expect(waves[0][0].smoke).toBe(true);
+  const sent = [];
+  const launch = ({ id }) => {
+    sent.push(id);
+    return { status: "passed" };
+  };
+  await expect(runWaves({ ok: false }, waves, launch)).resolves.toEqual([]);
+  expect(sent).toEqual([]);
+  expect((await runWaves({ ok: true }, waves, launch)).map(({ lane }) => lane)).toEqual(
+    expected.flat(),
+  );
+  expect(sent).toEqual(expected.flat());
+});
+
+test("keeps the full trial counts distinct from the smoke", () => {
+  const jobs = planWaves("full").flat();
+  const count = (kind, provider, om) =>
+    jobs.filter(
+      (job) =>
+        job.kind === kind &&
+        job.model.providerID === provider &&
+        (om === undefined || job.om === om),
     );
-    const report = readFileSync(join(dir, "report.md"), "utf8");
-    for (const { lane, status } of json.outcomes) expect(report).toContain(`${lane}: ${status}`);
-    for (const file of ["summary.json", "report.md"]) {
+  expect(count("H", "openai", "on")).toHaveLength(6);
+  expect(count("H", "openai", "off")).toHaveLength(3);
+  expect(count("H", "claude-agent", "on")).toHaveLength(4);
+  expect(count("H", "claude-agent", "off")).toHaveLength(2);
+  expect(count("RULE", "openai").map(({ trials }) => trials)).toEqual([8, 8, 8]);
+  expect(count("RULE", "claude-agent").map(({ trials }) => trials)).toEqual([6]);
+});
+
+test("writes private reports with preflight and graded lane numbers", () => {
+  const dir = mkdtempSync(join(tmpdir(), "om-eval-report-"));
+  try {
+    const load = { oneMinute: 1, cpuCount: 8 };
+    const summary = {
+      head: "test",
+      mode: "smoke",
+      preflight: { ok: true },
+      load: { start: load, end: load },
+      outcomes: [
+        {
+          lane: "openai-on-1",
+          status: "passed",
+          score: 100,
+          total: 100,
+          duplicateReads: 0,
+          calls: 42,
+          activations: 2,
+        },
+      ],
+    };
+    writeReport(dir, summary);
+    expect(JSON.parse(readFileSync(join(dir, "summary.json"), "utf8"))).toEqual(summary);
+    expect(readFileSync(join(dir, "report.md"), "utf8")).toContain(
+      "100/100. 0 duplicate reads, 42 calls, 2 activations.",
+    );
+    for (const file of ["summary.json", "report.md"])
       expect(statSync(join(dir, file)).mode & 0o777).toBe(0o600);
-    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
