@@ -10,8 +10,13 @@ function memory(messages: readonly RequestMessage[]) {
     : undefined;
 }
 
-async function publish(f: ReturnType<typeof fixture>, id: string, unitIds: string[]) {
-  await f.buffer(id, unitIds, 100);
+async function publish(
+  f: ReturnType<typeof fixture>,
+  id: string,
+  unitIds: string[],
+  observationTokens = 100,
+) {
+  await f.buffer(id, unitIds, 100, observationTokens);
   const anchor = f.raw.at(-1)?.id ?? "fixture";
   return f.store.commit({
     sessionId: SID,
@@ -98,6 +103,36 @@ test("B51: an early event rewinds once; the next hook writes no second rewind", 
   f.user("New direction");
   expect(memory((await f.send()).messages)).toBe(first);
   expect(rewinds(f)).toHaveLength(1);
+});
+
+test("B51: a rewind still discards the buffered reflection", async () => {
+  let available = true;
+  const run = vi.fn(async () => ({
+    observations: "Consolidated on the old branch",
+    observationTokens: 5_000,
+  }));
+  const f = fixture({ reflector: { available: () => available, run } });
+  await publish(f, "retained", [f.user(), f.assistant()], 20_100);
+  f.advance(10);
+  const boundary = f.user("Old direction");
+  await publish(f, "old", [boundary, f.assistant()]);
+  await f.send();
+  await flushWork();
+  expect(run).toHaveBeenCalledTimes(1);
+
+  available = false;
+  cut(f, boundary);
+  f.advance(10);
+  f.user("New direction");
+  expect(memory((await f.send()).messages)).toContain("Memory retained");
+  expect(rewinds(f)).toMatchObject([{ to: boundary, source: "history" }]);
+
+  await publish(f, "replacement", [f.assistant()], 20_000);
+  f.user("Continue");
+  const projected = memory((await f.send()).messages);
+  expect(projected).toContain("Memory replacement");
+  expect(projected).not.toContain("Consolidated on the old branch");
+  expect(f.store.records(SID)).not.toContainEqual(expect.objectContaining({ kind: "reflection" }));
 });
 
 test("B51: a compaction window is not a revert", async () => {

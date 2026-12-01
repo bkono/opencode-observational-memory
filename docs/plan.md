@@ -465,6 +465,12 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | P6-6 | Clear a stage's last failure on that stage's next success. | Follow Pi and clear only after a buffer success. | Small. |
 | P6-7 | Verify rendering live in drive mode, including a resize, in L17. | Add a second test runner for TUI render unit tests. | Small. |
 
+### Decisions while Bryan was away (phase 7)
+
+| # | Ruling | Rejected alternative | Undo cost |
+|---|---|---|---|
+| P7-6 | Keep buffered reflection across compaction and shrink. A transcript change retires observation work. A history rewind also drops held and in-flight reflection, as Pi does on `/tree` (B28, B51). Reflection still requires a live memory basis. | Drop both work slots on every shrink or compaction prepare. The long-task lanes in `phase7/run-DGk7e6/` repeated reflector calls even though the active memory basis survived. | Revert the invalidation split. No persisted data changes. |
+
 ## 11. Risks
 
 - **OM changes primary-model behavior on openai in either placement** (D9 A/B): it over-applies remembered standing rules (summary footer on non-summary answers: up to 24/30) and, in some seeds, shifts how often the model re-verifies remembered facts. Phase 7 checks the rule over-application against the no-OM baseline.
