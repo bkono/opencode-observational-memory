@@ -48,7 +48,7 @@ export const statusSchema = z.object({
   reflectionTokens: z.number(),
   paused: z
     .object({
-      kind: z.enum(["disabled", "no-model", "read-only"]),
+      kind: z.enum(["disabled", "unsupported-host", "no-model", "read-only"]),
       reason: z.string(),
     })
     .optional(),

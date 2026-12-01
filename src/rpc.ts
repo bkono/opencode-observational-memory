@@ -1,4 +1,4 @@
-import type { RpcHandlers, RpcRegistration } from "@opencode/plugin/promise/rpc";
+import type { RpcDomain, RpcHandlers, RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { Rpc } from "@opencode/plugin/rpc";
 import { z } from "zod";
 import { formatFooter, type OmStatus, statusSchema } from "./status.ts";
@@ -46,29 +46,43 @@ export interface StatusPublisher {
 
 const CHANGE_DELAY_MS = 250;
 
+const STATUS_ONLY_RPC = {
+  id: OM_RPC.id,
+  methods: { status: OM_RPC.methods.status },
+  events: {},
+} as const satisfies Rpc.PortableDefinition;
+
+async function snapshot(source: StatusSource, sessionID: string): Promise<OmStatus> {
+  const facts = await source.status(sessionID);
+  return { ...facts, line: formatFooter(facts) };
+}
+
+function statusHandler(source: StatusSource): RpcHandlers<typeof STATUS_ONLY_RPC>["status"] {
+  return async ({ sessionID }, ctx) => {
+    const scope = await source.scope(sessionID);
+    switch (scope.kind) {
+      case "primary":
+        return snapshot(source, sessionID);
+      case "subagent":
+        return null;
+      case "wrong_location":
+        return ctx.error("wrong_location", "Session belongs to another location", {
+          directory: scope.directory,
+        });
+    }
+  };
+}
+
+export function attachStatusOnlyRpc(rpc: Pick<RpcDomain, "register">, source: StatusSource) {
+  return rpc.register(STATUS_ONLY_RPC, { status: statusHandler(source) });
+}
+
 export async function attachStatusRpc(
   rpc: StatusRpc,
   source: StatusSource,
 ): Promise<StatusPublisher> {
-  async function snapshot(sessionID: string): Promise<OmStatus> {
-    const facts = await source.status(sessionID);
-    return { ...facts, line: formatFooter(facts) };
-  }
-
   const registration = await rpc.register(OM_RPC, {
-    async status({ sessionID }, ctx) {
-      const scope = await source.scope(sessionID);
-      switch (scope.kind) {
-        case "primary":
-          return snapshot(sessionID);
-        case "subagent":
-          return null;
-        case "wrong_location":
-          return ctx.error("wrong_location", "Session belongs to another location", {
-            directory: scope.directory,
-          });
-      }
-    },
+    status: statusHandler(source),
     async observations({ sessionID }) {
       return (await source.scope(sessionID)).kind === "primary"
         ? source.observations(sessionID)
@@ -86,7 +100,7 @@ export async function attachStatusRpc(
       const current = () => pending.get(sessionID) === timer;
       const publish = async () => {
         if ((await source.scope(sessionID)).kind !== "primary" || !current()) return;
-        const status = await snapshot(sessionID);
+        const status = await snapshot(source, sessionID);
         if (current()) await registration.events.emit("changed", { sessionID, status });
       };
       const timer = setTimeout(() => {

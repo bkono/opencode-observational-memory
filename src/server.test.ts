@@ -45,7 +45,7 @@ function fakeHost(
     event: { subscribe: vi.fn(async function* () {}) },
     session: {
       hook,
-      get: async () => ({ location }),
+      get: vi.fn(async () => ({ location })),
       context: async (_input: { sessionID: string }) => history,
       remove: vi.fn(async () => {}),
     },
@@ -73,8 +73,8 @@ const status = (handler: Status) =>
     { sessionID: SID },
     {
       signal: AbortSignal.timeout(1_000),
-      error() {
-        throw new Error("Unexpected status RPC error");
+      error(...[type, message, data]) {
+        throw Object.assign(new Error(message), { type, data });
       },
     },
   );
@@ -165,7 +165,7 @@ describe("plugin entry", () => {
     }
   });
 
-  it("B65: a supported host uses the configured model before the default chain", async () => {
+  it("B65/B67: a supported host uses the configured model before the default chain", async () => {
     vi.stubEnv("OPENCODE_OM_DISABLE", undefined);
     const host = fakeHost("2.4.10", [], { model: "fixture/observer" });
     const cleanup = await host.setup();
@@ -180,4 +180,36 @@ describe("plugin entry", () => {
       await cleanup?.();
     }
   });
+
+  it.each(["2.4.2", "2.4.3-rc.1", "unknown"])(
+    "B67: OpenCode %s registers only the paused status RPC",
+    async (version) => {
+      vi.stubEnv("OPENCODE_OM_DISABLE", undefined);
+      const host = fakeHost(version);
+      const cleanup = await host.setup();
+      try {
+        expect(host.register).toHaveBeenCalledTimes(1);
+        const [definition, handlers] = host.register.mock.calls[0] ?? [];
+        expect(Object.keys(definition?.methods ?? {})).toEqual(["status"]);
+        expect(Object.keys(definition?.events ?? {})).toEqual([]);
+        expect(Object.keys(handlers ?? {})).toEqual(["status"]);
+        expect(host.ctx.model.list).not.toHaveBeenCalled();
+        expect(host.ctx.event.subscribe).not.toHaveBeenCalled();
+        expect(host.hook).not.toHaveBeenCalled();
+        expect(host.ctx.tool.transform).not.toHaveBeenCalled();
+        if (!handlers) throw new Error("No status RPC registered");
+        await expect(status(handlers.status)).resolves.toMatchObject({
+          paused: { kind: "unsupported-host", reason: expect.stringContaining("2.4.3") },
+        });
+        host.ctx.session.get.mockResolvedValue({ location: { directory: "/moved" } });
+        await expect(status(handlers.status)).rejects.toMatchObject({
+          type: "wrong_location",
+          data: { directory: "/moved" },
+        });
+      } finally {
+        await cleanup?.();
+      }
+      expect(host.dispose).toHaveBeenCalledTimes(1);
+    },
+  );
 });
