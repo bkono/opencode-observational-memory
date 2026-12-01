@@ -306,7 +306,7 @@ Preparation and publication are separate. The hook can run early (background pre
 - the history it covers is reverted;
 - or it is superseded by a newer preparation for the same session.
 
-Until then its chunks stay out of activation. A cancelled compaction therefore commits nothing (B56). Gated on two phase-5 tests: prepare, then an ordinary request, then reuse (publishes exactly once); and prepare, then cancel (publishes nothing).
+The phase 5 rulings below supersede the prepared-chunk design. A cancelled compaction writes no activation, but its observations stay buffered under B15 (B56, L9). The gates still cover prepare, ordinary request, then reuse (one publication), and prepare, then cancel (no publication).
 
 Fires in practice on a provider switch with no same-provider anchor (F8), on overflow, on manual `/compact`, and in background precompute near the ceiling. After it, the kept tail is text in the checkpoint (F10); OM treats the checkpoint message as an id-bearing unit.
 
@@ -409,6 +409,21 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
 | D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). Measured on 13 real OpenCode and Pi sessions: 30k `tokenx` ≈ 28.8k o200k pooled (crossing median 29.2k); `tokenx` crosses 30k at the same message or up to 8 messages earlier, never later. See [token count evidence](evidence/tokenx-drift.md). Base64 undercounts about 3× (risk, §11). |
 | D16 | Bryan kept the 50 ms non-blocking hook limit and capped the real live runner at four concurrent lanes (F50). The runner records the one-minute host load average and CPU count at the start and end of each run. |
+
+### Decisions while Bryan was away (phase 5)
+
+| # | Ruling | Rejected alternative | Undo cost |
+|---|---|---|---|
+| P5-1 | Add one persisted kind, `preparation`, and an optional `activation.preparation` field. Store blocking observations as ordinary `chunk` records. | Three kinds for prepared chunks, publication, and discard. Old readers could not see compaction memory, and cancellation would discard paid observations. | Old logs keep dead `preparation` records. Readers skip them (A5). |
+| P5-2 | Write `metadata.keepID` and `metadata.omPreparation` into the OpenCode checkpoint. Leave `tokens` unset. | Report observer tokens at the session model's price. | Revert only. Forks copy the metadata. |
+| P5-3 | L9 changes B56. A cancelled compaction writes no activation, and its observations stay buffered under B15. | Require cancellation to commit nothing. That is not Pi behavior. | A lock revision. |
+| P5-4 | If OM fails internally, storage is read-only, or no observer is available above the B4 backstop, return no result. The host summarizer runs. Done-predicate (c) applies while OM is healthy. | Always supply an OM result. | Small. |
+| P5-5 | Build text compaction and publication first. The lead decides L4a after S7. Native support waits for that decision. | Build native first. | Not applicable. |
+| P5-6 | Retire both work slots only on rewind or shrink. In prepare, reconcile, wait up to 60 seconds for buffering, then retire only the observation slot. Reflection does not depend on history. | Retire first, which makes the B17 wait dead code and wastes the observer call. | Small. |
+| P5-7 | Publish at the start of `shapeTurn`, before the stale-chunk discard. | Publish from `session.compaction.ended`, which adds another writer and location checks. | Small. |
+| P5-8 | Keep `generate` read-only. Apply a matching unpublished preparation in memory. Pass the request through raw and trace `generate-raw` if a rewind or fork seed is needed. | Write records from the `generate` hook. | Small. |
+| P5-9 | Keep warming activity as per-session `lastShapedGenerate {at, providerID, id}` in memory. Restart loses it. | Persist every warming ping. | Small. |
+| P5-10 | Keep the prepare, ordinary request, then reuse gate as a fake-host test and a probe-only live lane (L14). It needs background precompute, which D14 forbids. | Drop the gate. | Not applicable. |
 
 ## 11. Risks
 

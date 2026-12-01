@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L8** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L9** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -112,7 +112,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
 | B55 | OM owns compaction. Memory is brought up to date first, the kept tail starts at the first unobserved unit, the summary is a pointer to memory, and no second summarizer runs. | `index.ts`, `runtime.ts` (`session_before_compact`) | keep through the `compaction` hook `result` with `metadata.keepID`. Manual `/compact` included. The install docs require `compaction.background: false`, so the hook runs at commit time (L5, from proposed L4b). | D5, Bryan (L5) | regression 6, R2 |
-| B56 | A cancelled compaction commits nothing. | `runtime.ts` (signal) | keep | H | regression 6 |
+| B56 | A cancelled compaction writes no activation. Its observations stay buffered under B15. | `runtime.ts:411-414,425-426,878,1135-1143` | keep | L9, P5-3 | regression 6 |
 
 ## State
 
@@ -154,6 +154,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
   - **B52.** Full parity through fingerprints. The partial fallback applies only if they collide.
   - **B50.** Recall reads the last hook transcript through the observer's renderer. The older-history pointer names `opencode.session.read`, which is Code Mode only and returns at most 50 messages per call.
   - **B48.** Comma-segment ranges are accepted.
+- **L9** (2026-11-30, phase 5 lead): B56 prohibits activation on cancel, not buffering. Pi keeps completed observations in the buffer without publishing them under the cancelled compaction (P5-3).
 - **L4, proposed: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.
