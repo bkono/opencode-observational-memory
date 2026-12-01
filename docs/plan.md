@@ -100,6 +100,7 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F33 | A compaction `result` with `metadata.keepID` is honored for manual, automatic and background-precompute compaction: one checkpoint, zero summarizer sends, no repeat. The kept tail, including an automatic trigger's own request, is rendered as text inside one checkpoint user message. Background precompute's hook sees only an earlier prefix and is not re-run at commit. Compaction folds a pending instruction update into the standalone instruction part. | L S2 (`spike/s2-compaction/README.md`) |
 | F34 | `ctx.storage`: p95 set 0.10 to 0.17 ms at 20 KiB, 0.44 to 0.50 ms at 200 KiB, round trips to 64 MiB, survives restart; scans page at 100 (max 1,000) with an exclusive `after` cursor. | L S3 (`spike/s3-storage/README.md`) |
 | F35 | Tool completion to the next `context` hook grows from about 3 ms (200k stored tokens) to 7 to 10 ms p50, 13 ms p95 (2M); `ctx.session.context` 0.9 to 5.5 ms. | L S6 (`spike/s6-load/README.md`) |
+| F36 | OpenCode v2.4.3 assigns each step a new assistant id and settles tool results before the step ends. In-place replacement of settled assistant content is replay-only for older releases. Revert deletes rows and fork copies them under new ids (F11, F12). Pruning is disabled. Rendering a settled row can still change with the request model. The host replays `providerMetadata` for text, reasoning, tool calls, and local tool results only on the original provider and model. Hosted tool-result metadata needs only the original provider. | R `core/src/session/runner/llm.ts:245`, `core/src/session/runner/step.ts:185-192,290-320`, `schema/src/session-event.ts:147-158`, `core/src/config/normalize.ts:396`, `core/src/session/runner/to-llm-message.ts:148-222` |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -220,7 +221,7 @@ The block content, the section cache key (activated ids, reflection id, task, su
 ### 6.4 Lifecycle per `context` call
 
 1. Gate: if `parentID` (cached per session), return unchanged.
-2. Units from `event.messages`; validate state (anchors, chunk liveness); bump the epoch if the history shrank.
+2. Build units from `event.messages` and validate anchors. Discard any buffered chunk missing a covered unit (B11). Bump the epoch if history shrank.
 3. Status: pending, unbuffered, observation tokens, in band, must block.
 4. Run start (no assistant message after the latest user message): activate on provider change, idle ≥ cache TTL, or pending ≥ threshold.
 5. Mid-run: band activation with a ready chunk; start background buffering when the interval is crossed; at the backstop, bounded wait, activate, then blocking observe.
@@ -231,7 +232,7 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 
 ### 6.5 Tokens and calibration
 
-- Local counts use `tokenx@1.6.0` (D15) and are cached by unit id and content revision. Mastra Code's thresholds use `tokenx` estimates. Exact BPE stalls the hook on long pre-tokens.
+- Cache `tokenx@1.6.0` counts by unit id (D15, F36). Skip counting activated units. Mastra Code's thresholds use `tokenx` estimates. Exact BPE stalls the hook on long pre-tokens.
 - Count each unit as one Mastra message: `round(E(role) + payload + 3.8 × (1 + extra) − 12 × jsonAdjustments)`. `E` is the `tokenx` estimate. Include owned tool results in the assistant unit, with one `extra` per outcome and one adjustment per structured argument or successful structured result. A nonempty conversation adds 24 once to the sum of its unit counts.
 - Retain a flat 256-token cost per attachment. Count a text compaction checkpoint as text and skip encrypted checkpoints, reasoning, and effort controls. OpenCode encodes denial as a tool error rather than a separate approval part. Host-only instructions and id-less messages are not OM units.
 - **No calibration for now (D13, Bryan).** Thresholds apply to OM's local counts with a factor of 1 for every model. S5's o200k slope measurements (F30) are kept as data, not used. Pi's fixture-derived factors (about 1.2 to 1.4 for Claude) did not match real-world behavior, so calibration waits for real-world measurements from a working system.
@@ -272,7 +273,7 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 - With a text `summary` and `keepID` (the path S2 tested), the kept tail, including the request that triggered an automatic compaction, becomes text inside the checkpoint. **B33 cannot hold on that path.** A `result.native` window replays real messages (`runner/to-llm-message.ts:303-307`) and might keep the tail raw, but only on the provider and model that wrote it (`session/history.ts:47-53`). Whether a provider switch can trigger a new native checkpoint written on the new model is open. It is untested; S7 tests it.
 - Background precompute runs the hook on an earlier prefix and reuses its result at commit without calling the hook again. Units between that prefix and the commit become checkpoint text unobserved. **B55 (memory up to date before compaction) holds only as of the hook.**
-- These are lock exceptions, not design choices OM can make silently. They are proposed to Bryan as two separate decisions in lock revision L4 (`docs/lock.md`). Until he decides, B33 and B55 stand, and the compaction path is built behind those decisions.
+- These are lock exceptions, not design choices OM can make silently. See L4 in `docs/lock.md` for the two decisions.
 - Compaction moves pending instruction updates into the standalone instruction part. This is a prefix change OM does not cause and does not need to handle.
 
 ### 6.8 Fork and revert

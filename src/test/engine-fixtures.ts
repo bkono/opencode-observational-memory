@@ -10,7 +10,6 @@ import {
   type EngineState,
   exemptUnitIds,
   type Gates,
-  observationRevisions,
   planBlocking,
   type StepAction,
   staleChunkIds,
@@ -21,7 +20,6 @@ import {
 export function user(id: string, tokens = 10, extra: Partial<UnitInput> = {}): UnitInput {
   return {
     id,
-    revision: id,
     role: "user",
     tokens,
     observable: true,
@@ -40,7 +38,6 @@ export function assistant(
   const { tool, ...rest } = extra;
   return {
     id,
-    revision: id,
     role: "assistant",
     tokens,
     observable: true,
@@ -64,7 +61,6 @@ export function chunk(
   return {
     id,
     unitIds,
-    unitRevisions: Object.fromEntries(unitIds.map((id) => [id, id])),
     messageTokens,
     observationTokens,
   };
@@ -106,7 +102,7 @@ export class Simulation {
   step(...appended: UnitInput[]): StepAction[] {
     this.units.push(...appended);
     const units = this.view();
-    const stale = staleChunkIds(this.state, new Map(units.map((unit) => [unit.id, unit])));
+    const stale = staleChunkIds(this.state, new Set(units.map(({ id }) => id)));
     this.state = applyDiscard(this.state, stale);
     const actions = decideStep(units, this.state, this.gates);
     for (const action of actions) this.perform(action, units);
@@ -125,7 +121,6 @@ export class Simulation {
     return {
       id: `c${this.seq}`,
       unitIds: units.map(({ id }) => id),
-      unitRevisions: observationRevisions(units),
       messageTokens: tokens,
       observationTokens: Math.ceil(tokens / 10),
     };

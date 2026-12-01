@@ -3,7 +3,7 @@ import type { SessionContext } from "@opencode/plugin/promise/session";
 import type { ContextHost, ModelRef, RowFact } from "../host.ts";
 import { createContext } from "../plugin.ts";
 import { createMemoryStore, type MemoryStore, type ObservationText } from "../store.ts";
-import { type RequestMessage, transcriptTape, unitRevision } from "../units.ts";
+import type { RequestMessage } from "../units.ts";
 
 type ToolResult = Extract<RequestMessage, { role: "tool" }>["content"][number]["result"];
 
@@ -131,14 +131,6 @@ export function fixture(options: HarnessOptions = {}) {
         suggestion: "check the result",
       },
     ) {
-      const { heads } = transcriptTape(raw);
-      const unitRevisions = Object.fromEntries(
-        unitIds.map((id) => {
-          const head = heads.get(id);
-          if (!head) throw new Error(`Missing unit ${id} in fixture`);
-          return [id, unitRevision(head)];
-        }),
-      );
       return store.commit({
         sessionId: SID,
         anchor: raw.at(-1)?.id ?? unitIds.at(-1) ?? "fixture",
@@ -148,7 +140,6 @@ export function fixture(options: HarnessOptions = {}) {
           chunk: {
             id,
             unitIds,
-            unitRevisions,
             range: `${unitIds[0]}:${unitIds.at(-1)}`,
             messageTokens,
             observationTokens,

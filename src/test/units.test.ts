@@ -114,67 +114,10 @@ test("unit and conversation counts match Mastra's TokenCounter golden", () => {
   expect(computeStatus([], EMPTY_STATE).pendingTokens).toBe(golden.emptyConversationTokens);
 });
 
-test("the unit revision includes provider metadata but excludes host metadata", () => {
-  const base = {
-    id: "a1",
-    role: "assistant",
-    content: [text("same answer")],
-    providerMetadata: { openresponses: { itemId: "msg_first" } },
-    metadata: { source: "host" },
-  } satisfies RequestMessage;
-  const revision = (message: RequestMessage) => index([message]).units[0]?.revision;
-
-  expect(revision(base)).toBeDefined();
-  expect(revision({ ...base, metadata: { source: "other host data" } })).toBe(revision(base));
-  expect(
-    revision({ ...base, providerMetadata: { openresponses: { itemId: "msg_second" } } }),
-  ).not.toBe(revision(base));
-});
-
-test("a large field's first, middle and last samples each affect revision", () => {
-  const uri = "x".repeat(2 * 1_024 * 1_024);
-  const revision = (uri: string) =>
-    index([
-      { id: "a1", role: "assistant", content: [toolCall("file", {})] },
-      {
-        role: "tool",
-        content: [
-          toolResult("file", {
-            type: "content",
-            value: [{ type: "file", mime: "image/png", uri }],
-          }),
-        ],
-      },
-    ]).units[0]?.revision;
-  const original = revision(uri);
-  expect(original).toBeDefined();
-  for (const offset of [0, uri.length / 2, uri.length - 1]) {
-    expect(revision(`${uri.slice(0, offset)}y${uri.slice(offset + 1)}`)).not.toBe(original);
-  }
-});
-
-test("a sampled edit in a byte field changes the revision", () => {
-  const data = new Uint8Array(2 * 1_024 * 1_024);
-  const revision = () =>
-    index([
-      {
-        id: "a1",
-        role: "assistant",
-        content: [text("answer")],
-        providerMetadata: { example: { data } },
-      },
-    ]).units[0]?.revision;
-  const original = revision();
-  data[data.length / 2] = 1;
-  expect(original).toBeDefined();
-  expect(revision()).not.toBe(original);
-});
-
-test("an observed unit has no revision and contributes no pending tokens", () => {
+test("an observed unit is not tokenized", () => {
   const { units } = index(
     [{ id: "a1", role: "assistant", content: [text("already observed")] }],
     new Set(["a1"]),
   );
   expect(units).toMatchObject([{ id: "a1", tokens: 0 }]);
-  expect(units[0]?.revision).toBeUndefined();
 });

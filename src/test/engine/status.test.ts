@@ -4,17 +4,16 @@ import {
   applyBuffer,
   applyDiscard,
   computeStatus,
-  decideStep,
   type EngineState,
   selectActivationCount,
   staleChunkIds,
   type Unit,
 } from "../../engine/index.ts";
-import { assistant, chunk, OPEN, read, user, withState } from "../engine-fixtures.ts";
+import { assistant, chunk, read, user, withState } from "../engine-fixtures.ts";
 
 const ids = (items: readonly { id: string }[]) => items.map((item) => item.id);
 const stale = (state: EngineState, units: readonly Unit[]) =>
-  staleChunkIds(state, new Map(units.map((unit) => [unit.id, unit])));
+  staleChunkIds(state, new Set(ids(units)));
 
 describe("B10: pending and unbuffered accounting", () => {
   it("pending sums observable units not yet observed; unbuffered leaves out live buffered ones", () => {
@@ -42,7 +41,7 @@ describe("B10: pending and unbuffered accounting", () => {
 });
 
 describe("B11: chunk liveness", () => {
-  it("a chunk is live only while every unit it covers is present and observable", () => {
+  it("a chunk is live only while every unit it covers is present", () => {
     const units = read(
       user("u1"),
       assistant("a1"),
@@ -50,24 +49,9 @@ describe("B11: chunk liveness", () => {
       assistant("a2"),
     );
     const state = withState({
-      buffered: [
-        chunk("live", ["u1", "a1"], 20),
-        chunk("lost-unit", ["reverted"], 20),
-        chunk("unobservable", ["u2", "a2"], 20),
-      ],
+      buffered: [chunk("live", ["u1", "a1", "u2"], 30), chunk("lost-unit", ["a2", "reverted"], 20)],
     });
-    expect(stale(state, units)).toEqual(["lost-unit", "unobservable"]);
-  });
-
-  it("a revised unit makes the whole chunk stale and eligible for rebuffering", () => {
-    const units = read(user("u1"), { ...assistant("a1", 7_000), revision: "revised" });
-    const old = chunk("old", ["u1", "a1"], 7_010);
-    const state = withState({ buffered: [old] });
-
-    expect(stale(state, units)).toEqual(["old"]);
-    const next = applyDiscard(state, ["old"]);
-    expect(computeStatus(units, next).unbuffered).toEqual(units);
-    expect(decideStep(units, next, OPEN)).toContainEqual({ kind: "buffer", units });
+    expect(stale(state, units)).toEqual(["lost-unit"]);
   });
 
   it("buffering rejects units already observed or covered by another buffered chunk", () => {

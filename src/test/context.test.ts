@@ -24,6 +24,7 @@ import {
 import { assistant, user } from "./engine-fixtures.ts";
 
 const OTHER = { ...MODEL, providerID: "other" } as typeof MODEL;
+const OTHER_MODEL = { ...MODEL, id: "other-model" } as typeof MODEL;
 const hasOM = (messages: readonly RequestMessage[]) => {
   const first = messages[0]?.content[0];
   return first?.type === "text" && first.text.startsWith("<observational-memory>");
@@ -255,28 +256,6 @@ test.each([1, 8, 32])(
   },
 );
 
-test("a changed owned tool result under the same id crosses the buffering threshold", async () => {
-  const f = fixture({
-    observer: {
-      available: () => true,
-      run: async () => ({ observations: "updated result", observationTokens: 50 }),
-    },
-  });
-  const id = f.tool(5_500);
-  const result = f.raw.at(-1);
-  if (result?.role !== "tool" || !result.content[0]) throw new Error("Expected a tool result");
-  await f.send();
-  await flushWork();
-  expect(f.store.records(SID)).toEqual([]);
-  f.raw[f.raw.length - 1] = {
-    ...result,
-    content: [{ ...result.content[0], result: { type: "text", value: bulk(6_001) } }],
-  };
-  await f.send();
-  await flushWork();
-  expect(f.store.records(SID)).toMatchObject([{ kind: "chunk", unitIds: [id] }]);
-});
-
 test("overlapping provider changes both project memory and activate once", async () => {
   const f = fixture();
   const ask = f.user(bulk(6_000));
@@ -370,191 +349,29 @@ test("an in-flight observation cannot commit after a unit disappears", async () 
   }
 });
 
-test("an in-flight observation cannot hide a revised owned tool result", async () => {
-  const old = Promise.withResolvers<ObservationText>();
-  const fresh = Promise.withResolvers<ObservationText>();
-  const seen: { transcript: string; signal: AbortSignal }[] = [];
-  const f = fixture({
-    observer: {
-      available: () => true,
-      run: (request) => {
-        seen.push(request);
-        return seen.length === 1 ? old.promise : fresh.promise;
-      },
-    },
-  });
-  try {
-    f.user();
-    const owner = f.tool(`original result${bulk(7_000)}`);
-    const result = f.raw.at(-1);
-    if (result?.role !== "tool" || !result.content[0]) throw new Error("Expected a tool result");
-    await f.send();
-    await flushWork();
-    expect(seen.map(({ transcript }) => transcript)).toEqual([
-      expect.stringContaining("original result"),
-    ]);
-
-    const revised: RequestMessage = {
-      ...result,
-      content: [
-        { ...result.content[0], result: { type: "text", value: `revised result${bulk(7_000)}` } },
-      ],
-    };
-    f.raw[f.raw.length - 1] = revised;
-    expect((await f.send()).messages).toContainEqual(revised);
-    old.resolve({ observations: "old summary", observationTokens: 50 });
-    await flushWork();
-
-    f.assistant(bulk(25_000));
-    expect((await f.send()).messages).toContainEqual(revised);
-    expect(f.store.records(SID)).toEqual([]);
-    expect(seen[0]?.signal.aborted).toBe(true);
-    expect(seen.map(({ transcript }) => transcript)).toEqual([
-      expect.stringContaining("original result"),
-      expect.stringContaining("revised result"),
-    ]);
-
-    fresh.resolve({ observations: "new summary", observationTokens: 50 });
-    await flushWork();
-    const records = f.store.records(SID);
-    expect(replay(JSON.parse(JSON.stringify(records))).engine.buffered).toEqual(records);
-    const observed = await f.send();
-    expect(observed.messages).not.toContainEqual(revised);
-    expect(omittedUnitIds((await f.store.read(SID)).engine)).toContain(owner);
-    expect(JSON.stringify(observed.messages)).toContain("new summary");
-  } finally {
-    f.dispose();
-  }
-});
-
-test("revising an activated tool result leaves it omitted and the prefix unchanged", async () => {
+test("an activated tool result stays omitted after its unit disappears and comes back", async () => {
   const f = fixture();
   f.user();
   const owner = f.tool(7_000);
-  const resultIndex = f.raw.length - 1;
-  const result = f.raw[resultIndex];
-  if (result?.role !== "tool" || !result.content[0]) throw new Error("Expected a tool result");
+  const ownerIndex = f.raw.length - 2;
   const reply = f.assistant(bulk(500));
   f.user("next");
   await f.buffer("history", [owner], 7_000);
   await f.buffer("later", [reply], 500);
   const first = await f.send({ model: OTHER });
   expect(hasOM(first.messages)).toBe(true);
-  expect(first.messages).not.toContainEqual(result);
+  expect(first.messages.slice(1)).toEqual([f.raw[0], ...f.raw.slice(ownerIndex + 2)]);
   const records = f.store.records(SID);
   expect(records.at(-1)).toMatchObject({ kind: "activation", chunkIds: ["history"] });
-  f.raw[resultIndex] = {
-    ...result,
-    content: [{ ...result.content[0], result: { type: "text", value: "shortened result" } }],
-  };
+  const absent = f.raw.filter((_, i) => i !== ownerIndex && i !== ownerIndex + 1);
+  expect(bytes((await f.send({ model: OTHER, messages: absent })).messages)).toEqual(
+    bytes(first.messages),
+  );
   expect(bytes((await f.send({ model: OTHER })).messages)).toEqual(bytes(first.messages));
   expect(f.store.records(SID)).toEqual(records);
   const { engine } = await f.store.read(SID);
   expect(omittedUnitIds(engine)).toContain(owner);
   expect(engine.buffered.map(({ id }) => id)).toEqual(["later"]);
-});
-
-test("restoring a superseded revision before activation never publishes overlapping observations", async () => {
-  let observations = 0;
-  const f = fixture({
-    observer: {
-      available: () => true,
-      run: async () => {
-        const n = ++observations;
-        return { observations: `summary ${n}`, task: `task ${n}`, observationTokens: 50 };
-      },
-    },
-  });
-  try {
-    const a = f.assistant(`original ${bulk(7_000)}`);
-    const original = f.raw[0];
-    if (original?.role !== "assistant") throw new Error("Missing original assistant");
-    const revised = { ...original, content: [text(`replacement ${bulk(7_000)}`)] };
-    const land = async () => {
-      await f.send();
-      await flushWork();
-    };
-
-    await land();
-    f.raw[0] = revised;
-    const b = f.assistant(bulk(7_000));
-    await land();
-    f.raw[0] = original;
-    await land();
-    f.raw[0] = revised;
-    f.assistant(bulk(35_000));
-    const tail = f.raw.at(-1);
-    if (tail?.role !== "assistant") throw new Error("Missing tail assistant");
-    f.raw[f.raw.length - 1] = {
-      ...tail,
-      content: [...tail.content, { type: "tool-call", name: "read", id: "open", input: {} }],
-    };
-    await land();
-
-    const projected = await f.send();
-    const { engine, section } = await f.store.read(SID);
-    expect(section?.chunks.flatMap(({ unitIds }) => unitIds)).toEqual([a, b]);
-    expect(engine.observedUnitIds).toEqual(new Set([a, b]));
-    expect(section?.chunks.map(({ observations, task }) => [observations, task])).toEqual([
-      ["summary 4", "task 4"],
-    ]);
-    expect(section?.task).toBe("task 4");
-    expect(JSON.stringify(projected.messages[0])).toContain("task 4");
-    expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(1);
-  } finally {
-    f.dispose();
-  }
-});
-
-test("restoring a superseded revision after activation preserves the replacement summary and task", async () => {
-  let observations = 0;
-  const f = fixture({
-    observer: {
-      available: () => observations < 2,
-      run: async () => {
-        const n = ++observations;
-        return { observations: `summary ${n}`, task: `task ${n}`, observationTokens: 50 };
-      },
-    },
-  });
-  try {
-    const id = f.assistant(`original ${bulk(7_000)}`);
-    const original = f.raw[0];
-    if (original?.role !== "assistant") throw new Error("Missing original assistant");
-    await f.send();
-    await flushWork();
-    f.raw[0] = { ...original, content: [text(`replacement ${bulk(7_000)}`)] };
-    await f.send();
-    await flushWork();
-    const buffered = f.store.records(SID).filter(({ kind }) => kind === "chunk");
-    expect(buffered).toMatchObject([
-      { kind: "chunk", unitIds: [id], observations: "summary 1", task: "task 1" },
-      { kind: "chunk", unitIds: [id], observations: "summary 2", task: "task 2" },
-    ]);
-    const replacement = buffered[1];
-    if (replacement?.kind !== "chunk") throw new Error("Missing replacement observation");
-
-    f.assistant(bulk(23_000));
-    const activated = await f.send();
-    expect(hasOM(activated.messages)).toBe(true);
-    const memory = bytes(activated.messages.slice(0, 1));
-    expect(memory[0]).toContain("summary 2");
-    expect(memory[0]).toContain("task 2");
-
-    f.raw[0] = original;
-    f.assistant(bulk(8_000));
-    const restored = await f.send();
-    const { section } = await f.store.read(SID);
-    expect(section?.chunks.map(({ observations }) => observations)).toEqual(["summary 2"]);
-    expect(section?.task).toBe("task 2");
-    expect(bytes(restored.messages.slice(0, 1))).toEqual(memory);
-    expect(restored.messages.some((message) => message.id === id)).toBe(false);
-    expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toMatchObject([
-      { chunkIds: [replacement.id], task: "task 2" },
-    ]);
-  } finally {
-    f.dispose();
-  }
 });
 
 test("a buffered unit that disappears cannot revive when the entire request is restored", async () => {
@@ -574,14 +391,13 @@ test("a buffered unit that disappears cannot revive when the entire request is r
   }
 });
 
-test("revision and buffering interleavings keep coverage unique and replayable", async () => {
+test("presence and buffering interleavings keep coverage unique and replayable", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout"] });
   const witnessed = new Set<string>();
   try {
     for (let seed = 1; seed <= 12; seed++) {
       const random = rng(seed);
       const landings: Array<() => void> = [];
-      const originals = new Map<number, RequestMessage>();
       const f = fixture({
         observer: {
           available: () => true,
@@ -601,21 +417,15 @@ test("revision and buffering interleavings keep coverage unique and replayable",
         f.assistant(bulk(7_000));
         for (let step = 0; step < 40; step++) {
           const action = random();
-          if (action < 0.25) {
+          if (action < 0.35) {
             f.assistant(bulk(6_100 + Math.floor(random() * 1_000)));
-          } else if (action < 0.65) {
-            const index = Math.floor(random() * f.raw.length);
-            const original = originals.get(index);
-            const current = f.raw[index];
-            if (original) {
-              f.raw[index] = original;
-              originals.delete(index);
-              witnessed.add("restore");
-            } else if (current?.role === "assistant") {
-              originals.set(index, current);
-              f.raw[index] = { ...current, content: [...current.content, text(`edit ${step}`)] };
-              witnessed.add("revise");
-            }
+            witnessed.add("append");
+          } else if (action < 0.5 && f.raw.length > 0) {
+            f.raw.splice(Math.floor(random() * f.raw.length), 1);
+            witnessed.add("disappear");
+          } else if (action < 0.65 && f.raw.length > 1) {
+            f.raw.length = Math.floor(random() * (f.raw.length - 1));
+            witnessed.add("shrink");
           } else if (action < 0.85) {
             for (const land of landings.splice(0)) land();
             await flushWork();
@@ -649,7 +459,7 @@ test("revision and buffering interleavings keep coverage unique and replayable",
     vi.useRealTimers();
   }
   expect(witnessed).toEqual(
-    new Set(["revise", "restore", "landing", "chunk", "discard", "activation"]),
+    new Set(["append", "disappear", "shrink", "landing", "chunk", "discard", "activation"]),
   );
 });
 
@@ -659,7 +469,6 @@ test.each([false, true])(
     const f = fixture();
     const ask = f.user();
     const owner = f.assistant(bulk(7_000));
-    const ownerIndex = f.raw.length - 1;
     const anchor = f.user("next");
     if (reflected) {
       await f.buffer("earlier", [ask], 10);
@@ -691,9 +500,8 @@ test.each([false, true])(
       task: "stale task",
       suggestion: "stale suggestion",
     });
-    f.raw[ownerIndex] = { id: owner, role: "assistant", content: [text(bulk(7_001))] };
-    await f.send({ messages: f.raw.slice(0, -1) });
-    await f.buffer("replacement", [owner], 7_001, 100, {});
+    await f.send({ messages: f.raw.slice(0, -1).filter(({ id }) => id !== owner) });
+    await f.buffer("replacement", [owner], 7_000, 100, {});
 
     const shaped = await f.send({ model: OTHER });
     const memory = JSON.stringify(shaped.messages[0]);
@@ -1021,6 +829,64 @@ test.each(["provider_change", "ttl", "threshold"] as const)(
     });
     expect(bytes((await f.send({ model })).messages)).toEqual(bytes(one.messages));
     expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(1);
+  },
+);
+
+test.each([
+  { name: "a different provider", model: OTHER, activates: true },
+  { name: "a different model on the same provider", model: OTHER_MODEL, activates: false },
+])(
+  "run start keeps chunks across $name when provider metadata changes",
+  async ({ model, activates }) => {
+    const f = fixture({
+      observer: {
+        available: () => true,
+        run: async () => ({
+          observations: "- Buffered on the original model",
+          observationTokens: 50,
+        }),
+      },
+    });
+    try {
+      const covered: string[] = [];
+      const messages: RequestMessage[] = [];
+      for (let i = 0; i < 2; i++) {
+        const content = text(bulk(7_000));
+        const id = f.assistant(content.text);
+        covered.push(id);
+        messages.push({
+          id,
+          role: "assistant",
+          content: [
+            { ...content, providerMetadata: { [MODEL.providerID]: { itemId: `msg_${i}` } } },
+          ],
+        });
+        expect(hasOM((await f.send({ messages: messages.slice() })).messages)).toBe(false);
+        await flushWork();
+      }
+      const { buffered } = (await f.store.read(SID)).engine;
+      expect(buffered.map(({ unitIds }) => unitIds)).toEqual(covered.map((id) => [id]));
+
+      f.assistant(bulk(2_000));
+      const anchor = f.user("start a new run");
+      const shaped = await f.send({ model });
+      expect(f.store.records(SID).filter(({ kind }) => kind === "discard")).toEqual([]);
+      if (activates) {
+        expect(f.store.records(SID).at(-1)).toMatchObject({
+          kind: "activation",
+          trigger: "provider_change",
+          anchor,
+          chunkIds: buffered.map(({ id }) => id),
+        });
+        expect(hasOM(shaped.messages)).toBe(true);
+        expect(shaped.messages.slice(1)).toEqual(f.raw.slice(covered.length));
+      } else {
+        expect((await f.store.read(SID)).engine.buffered).toEqual(buffered);
+        expect(shaped.messages).toEqual(f.raw);
+      }
+    } finally {
+      f.dispose();
+    }
   },
 );
 

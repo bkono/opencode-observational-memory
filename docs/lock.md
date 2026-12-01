@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L6** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L7** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -37,7 +37,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 |---|---|---|---|---|---|
 | B9 | Coverage is tracked by message id, never by timestamp. | `runtime.ts:116-125` | keep (OpenCode stored message ids) | H | regression set |
 | B10 | Pending tokens are summed over observable units not yet observed. Unbuffered tokens exclude units covered by live buffered chunks. | `engine.ts:96-101` | keep | H | `units.test.ts` |
-| B11 | A buffered chunk is live only while every unit it covers is present with the content revision it observed. Otherwise it is stale and its units are buffered again. | `engine.ts:167-170` | keep, with revision check (L6) | H | regression R1 |
+| B11 | A buffered chunk is live only while every unit it covers is present. Otherwise it is stale and its units are buffered again. | `engine.ts:167-170` | keep | H | regression R1 |
 | B12 | Buffering runs in the background on the whole safe prefix of unbuffered units, one call in flight at a time. It is never awaited below B4. | `runtime.ts:716-758` | keep | H | `runtime.test.ts` P1 and P3 |
 | B13 | The safe prefix is the longest prefix with no open tool call. A new user or assistant unit clears open calls, and calls on aborted or errored responses are ignored. | `engine.ts:144-158,46` | keep | H | regressions 2 and 2b |
 | B14 | A unit is read if it is assistant output or an assistant unit follows it. Unread units are never activated. | `runtime.ts:566-584` | keep | H | regression 7 |
@@ -148,6 +148,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 - **L3** (2026-11-30, Bryan): B8 deferred (no calibration; factor 1 until real-world testing). B61 dropped (no toasts).
 - **L5** (2026-11-30, Bryan): L4b accepted: require `compaction.background: false` (B55 kept whole). B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. No proposed rows remain except L4a.
 - **L6** (2026-11-30, Bryan): B11 requires an unchanged content revision as well as presence. An activated unit stays omitted even if its content later changes (Pi parity).
+- **L7** (2026-11-30, Bryan): L6 withdrawn. Its premise (OpenCode rewrites settled rows under the same id) was false: v2.4.3 assigns each step a new assistant id and never rewrites a settled row (see plan F36). B11 is presence-only again. Activation stays permanent (Pi parity).
 - **L4, proposed: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.

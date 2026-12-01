@@ -1,13 +1,12 @@
 import { calculateProjectedMessageRemoval } from "../upstream/thresholds.ts";
 import { THRESHOLDS, type Thresholds } from "./config.ts";
-import type { Unit, UnitInput } from "./units.ts";
+import type { Unit } from "./units.ts";
 
 /** One observer result covering a run of units. */
 export interface Chunk {
   readonly id: string;
   /** Covered unit ids, in order (B9). */
   readonly unitIds: readonly string[];
-  readonly unitRevisions: Readonly<Record<string, string>>;
   /** Message tokens of the covered units when observed. */
   readonly messageTokens: number;
   /** Tokens of the observations themselves. */
@@ -76,27 +75,10 @@ export function computeStatus(
   };
 }
 
-export function isStaleObservation(
-  observation: Pick<Chunk, "unitRevisions">,
-  units: ReadonlyMap<string, UnitInput>,
-): boolean {
-  return Object.entries(observation.unitRevisions).some(([id, revision]) => {
-    const unit = units.get(id);
-    return !unit?.observable || unit.revision !== revision;
-  });
-}
-
-export function observationRevisions(units: readonly UnitInput[]): Chunk["unitRevisions"] {
-  return Object.fromEntries(
-    units.map(({ id, revision }) => {
-      if (revision === undefined) throw new Error("Cannot observe a unit without a revision");
-      return [id, revision];
-    }),
-  );
-}
-
-export function staleChunkIds(state: EngineState, units: ReadonlyMap<string, UnitInput>): string[] {
-  return state.buffered.filter((chunk) => isStaleObservation(chunk, units)).map(({ id }) => id);
+export function staleChunkIds(state: EngineState, visibleIds: ReadonlySet<string>): string[] {
+  return state.buffered
+    .filter(({ unitIds }) => unitIds.some((id) => !visibleIds.has(id)))
+    .map(({ id }) => id);
 }
 
 /** B14/B15: buffered chunks, in order, up to the first one that covers an unread unit. */
