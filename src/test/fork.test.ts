@@ -192,6 +192,31 @@ test("B52: a failed fork hook is repaired on the first context call", async () =
   expect(f.store.records(FORK).map(({ kind }) => kind)).toEqual(["fork"]);
 });
 
+test("B52: disposing during a fork lookup prevents a later source bootstrap write", async () => {
+  const queried = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const boundary = { type: "through" as const, messageID: "msg_last" };
+  const f = fixture({
+    host: {
+      async forkOf(id) {
+        if (id === NESTED) {
+          queried.resolve();
+          await release.promise;
+          return { source: FORK, boundary };
+        }
+        if (id === FORK) return { source: SID, boundary };
+      },
+    },
+  });
+  const forked = f.fork(NESTED);
+  await queried.promise;
+  const disposed = f.dispose();
+  release.resolve();
+  await Promise.all([forked, disposed]);
+  expect(f.store.records(FORK)).toEqual([]);
+  expect(f.store.records(NESTED)).toEqual([]);
+});
+
 test("B52: nested forks compose aliases and inherit a flat list of reachable records", async () => {
   const { f, ask, answer, next, last, first } = await twoBlocks();
   const { mapped } = f.copy(FORK, SID, { type: "through", messageID: last }, [

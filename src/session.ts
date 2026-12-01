@@ -269,7 +269,7 @@ export class Session {
   private async bootstrapFork(snapshot: MemorySnapshot, loadRows: () => Promise<RowFactIndex>) {
     if (snapshot.nextSeq || snapshot.readOnly || this.disposed) return snapshot;
     if (this.forkInfo === undefined) this.forkInfo = (await this.deps.host.forkOf(this.id)) ?? null;
-    if (!this.forkInfo) return snapshot;
+    if (!this.forkInfo || this.disposed) return snapshot;
     const { source, boundary } = this.forkInfo;
     const parent = await this.deps.forkSource(source);
     if (parent.snapshot.readOnly || this.disposed) return snapshot;

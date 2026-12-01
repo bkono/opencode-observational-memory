@@ -200,7 +200,7 @@ export async function phase4(lane, { api, create, own, send, sessionID, traces, 
       sessionID,
       `P4-${range ? "3" : "2"}. What is the receipt for row 17? This detail is in the earlier ledger. Use om_recall with ${
         range
-          ? `range "${range}" and follow its Code Mode pointer`
+          ? `range "${range}". Follow its pointer in one Code Mode call. Find row 17 inside the script and print only that row, not the full message page`
           : "the observation group's range"
       }. Do not call om_fixture again. Reply with the exact receipt.`,
     );
@@ -214,9 +214,21 @@ export async function phase4(lane, { api, create, own, send, sessionID, traces, 
     const asked = entriesFor(traces, sessionID, "hook").filter(({ call }) => call > firstHook);
     assert.ok(asked.length && asked.every(({ fixtureProjected }) => !fixtureProjected));
     if (!range) assert.ok(asked.some(({ fixtureVisible }) => fixtureVisible));
+    const historyReads = entriesFor(traces, sessionID, "history-read");
+    if (range)
+      assert.ok(
+        historyReads.some(({ codeMode }) => codeMode),
+        "Expected a Code Mode history read",
+      );
     const answer = responseText(await messages(sessionID));
     assert.match(answer ?? "", /\b5389\b/);
-    return { sessionID, fixtureCallsAfterQuestion: calls - 1, results, answer };
+    return {
+      sessionID,
+      fixtureCallsAfterQuestion: calls - 1,
+      results,
+      historyReads: historyReads.length,
+      answer,
+    };
   }
 
   assert.equal(lane, "L9");

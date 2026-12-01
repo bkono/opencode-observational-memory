@@ -425,12 +425,14 @@ async function run(lane) {
     const entries = traces();
     const hooks = entries.filter(({ event }) => event === "hook");
     const phase3 = lane === "L1" || lane === "L2" || lane === "L3";
+    const tokens = hooks.map(({ pendingTokens, activeTokens }) => [pendingTokens, activeTokens]);
     assert.ok(
-      hooks.length &&
-        hooks.every(
-          ({ pendingTokens, activeTokens }) =>
-            pendingTokens < (phase3 ? 60_000 : 6_000) && activeTokens < (phase3 ? 44_000 : 20_000),
+      tokens.length &&
+        tokens.every(
+          ([pending, active]) =>
+            pending < (phase3 ? 60_000 : 6_000) && active < (phase3 ? 44_000 : 20_000),
         ),
+      `A non-blocking fixture crossed a threshold: ${JSON.stringify(tokens)}`,
     );
     const maxNonBlockingHookMs = Math.max(...hooks.map(({ hookMs }) => hookMs));
     assert.ok(maxNonBlockingHookMs < 50, `Non-block hook exceeded 50ms: ${maxNonBlockingHookMs}`);

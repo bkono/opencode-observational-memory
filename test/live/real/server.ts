@@ -95,7 +95,7 @@ export default {
             .object({ bulk: z.boolean(), batch: z.number().int().min(1).max(6) })
             .parse(input);
           const content = bulk
-            ? fixtureOutput(batch, lane === "L8" || lane === "L8b" ? 60 : 370)
+            ? fixtureOutput(batch, lane === "L8b" ? 24 : lane === "L8" ? 60 : 370)
             : `Batch ${batch}: ${FACTS[batch - 1]}.`;
           emit({ event: "fixture", sessionID, batch, bulk, tokens: estimateTokenCount(content) });
           return { content };
@@ -115,7 +115,11 @@ export default {
       });
     }
     await ctx.tool.hook("execute.after", (event) => {
-      if (event.tool !== "om_recall" || event.status !== "completed") return;
+      if (event.status !== "completed") return;
+      if (event.tool === "opencode_session_read") {
+        emit({ event: "history-read", sessionID: event.sessionID, codeMode: event.codemode });
+      }
+      if (event.tool !== "om_recall") return;
       const result = event.result.content;
       const content =
         typeof result === "string"

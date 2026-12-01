@@ -80,7 +80,6 @@ const fork = envelope.extend({
 type ForkRecord = z.infer<typeof fork>;
 export type ForkData = Omit<ForkRecord, keyof Envelope | "kind">;
 
-// Unknown v1 records keep their original JSON when inherited by a fork.
 type UnknownRecord = Envelope & { kind: "unknown"; value: Json };
 export type DataRecord = z.infer<typeof data> | UnknownRecord;
 export type OmRecord = DataRecord | z.infer<typeof rewind> | ForkRecord;

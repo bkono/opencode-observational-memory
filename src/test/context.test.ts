@@ -1293,9 +1293,12 @@ test.each([
       },
     });
     const records = f.store.records(SID);
-    expect(records.at(-1)).toMatchObject(
-      JSON.parse(JSON.stringify({ kind: "reflection", ...recorded })),
-    );
+    const reflection = records.at(-1);
+    expect(reflection).toMatchObject({ kind: "reflection" });
+    for (const field of ["task", "suggestion"] as const) {
+      if (recorded[field] === undefined) expect(reflection).not.toHaveProperty(field);
+      else expect(reflection).toHaveProperty(field, recorded[field]);
+    }
     const replayed = replay(JSON.parse(JSON.stringify(records)));
     expect.soft(live.section, "live section").toMatchObject(expected);
     expect.soft(replayed.section, "replayed section").toMatchObject(expected);

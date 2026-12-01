@@ -67,7 +67,6 @@ function bindSpan(
   const ranks = new Map<number, { id: string; i: number } | null>();
   for (const ofRow of matches) {
     for (const m of ofRow) {
-      // A pair is forced only if no other pair can occupy its rank in an optimal alignment.
       if (m.left + m.right - 1 === longest) ranks.set(m.left, ranks.has(m.left) ? null : m);
     }
   }
