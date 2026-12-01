@@ -345,7 +345,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 4. **Store, revert, fork, recall.** Anchored records, replay, fork remap, `om_recall` with unit tests. Regressions: revert into a folded reflection, fork at a boundary, stale background result after revert.
 5. **Compaction and `generate` shaping.** Provider switch, manual `/compact`, overflow; goal judge and warming see the projection.
 6. **Status.** `ctx.rpc` plus `./tui` footer: pending/threshold, memory size, in-flight work, failover and errors. Desktop bundle after.
-7. **Live evals.** The §1 done-predicate on the real binary (`opencode --standalone`, scratch data dir), including the Pi 42-page fixture against OM-off and Pi v2 numbers. Evidence stored with the run.
+7. **Live evals.** The §1 done-predicate on the real binary (`opencode --standalone`, scratch data dir), including the Pi 42-page fixture against OM-off and Pi v2 numbers. Measure row-fact read latency against visible attachment bytes in real sessions (§11). Store the evidence with the run.
 
 ## 9. Test plan
 
@@ -371,6 +371,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
 - `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Inferred from source; the native transition across an activation is deferred to phase 2 (S1 did not exercise it).
 - Per-step history load grows with raw size (F5). Measured in S6.
+- **Row-fact reads add hook latency in sessions with large attachments.** For a new id, OM calls `ctx.session.context`. OpenCode v2.4.3 selects and decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). With 32 attachments of 2 MiB each, hook calls took about 100 to 182 ms (`~/.local/state/opencode-om/phase2/run-lMXl5r`). The cost scales with attachment bytes in the visible history. OpenCode's own request build reads the same rows through the same history function (inferred from source). This does not block phase 2. The 50 ms hung-observer budget tests whether the hook waits for the observer, not the cost of the host read. Measure on real sessions in phase 7. If the cost matters, build row facts from session events with a cold-start context read. Keep retryable misses and frozen markers.
 - Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS cannot show OM status (no plugin UI source; unverified). Behavior is unaffected.

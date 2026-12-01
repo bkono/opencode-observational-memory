@@ -20,7 +20,10 @@ export interface UnitInput {
    * result, other synthetic rows). It is never the protected request (B33).
    */
   readonly injected?: boolean;
-  /** A goal-continuation row (`metadata.source === "goal"`). The newest one stays raw next to the protected request so the goal objective survives omission. */
+  /**
+   * A goal-continuation row (`metadata.source === "goal"`). The newest one stays raw next to the
+   * protected request so the goal objective survives omission.
+   */
   readonly goal?: boolean;
 }
 
@@ -79,7 +82,10 @@ export function protectedRequestId(units: readonly UnitInput[]): string | undefi
   return undefined;
 }
 
-/** B33: pinned until the next prefix change re-pins, so a new run's first request still extends the cached prefix (B34). */
+/**
+ * B33: the protected request and the newest goal row. They stay raw until the next prefix
+ * change re-pins, so a new run's first request still extends the cached prefix (B34).
+ */
 export function exemptUnitIds(units: readonly UnitInput[]): ReadonlySet<string> {
   const exempt = new Set<string>();
   const request = protectedRequestId(units);
@@ -89,7 +95,10 @@ export function exemptUnitIds(units: readonly UnitInput[]): ReadonlySet<string> 
   return exempt;
 }
 
-/** Retries of a run's first step see the same anchor, so the runtime memoizes run start on this id. Injected rows count, unlike for the protected request. */
+/**
+ * Retries of a run's first step see the same anchor, so the runtime memoizes run start on this id.
+ * Injected rows count, unlike for the protected request.
+ */
 export function runAnchorId(units: readonly UnitInput[]): string | undefined {
   const last = units.at(-1);
   return last?.role === "user" ? last.id : undefined;

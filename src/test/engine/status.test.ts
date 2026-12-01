@@ -16,7 +16,7 @@ const stale = (state: EngineState, units: readonly Unit[]) =>
   staleChunkIds(state, new Set(ids(units)));
 
 describe("B10: pending and unbuffered accounting", () => {
-  it("pending sums observable units not yet observed; unbuffered leaves out live buffered ones", () => {
+  it("pending sums observable units not yet observed; unbuffered leaves out buffered ones", () => {
     const units = read(
       user("u1", 1_000),
       assistant("a1", 2_000),

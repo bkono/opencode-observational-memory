@@ -13,7 +13,7 @@ export interface Chunk {
   readonly observationTokens: number;
 }
 
-/** The slice of OM state the decisions read. The store (phase 4) replays it from records. */
+/** The slice of OM state the decisions read. The store replays it from records. */
 export interface EngineState<Buffered extends Chunk = Chunk> {
   /** Units covered by any activated chunk, folded into a reflection or not. */
   readonly observedUnitIds: ReadonlySet<string>;
