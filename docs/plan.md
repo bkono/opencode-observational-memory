@@ -1,6 +1,6 @@
 # Observational Memory for OpenCode v2: rebuild plan
 
-**Status:** Phases 0 to 5 are implemented. The phase 5 live gates pass. Independent review and verification are pending.
+**Status:** Phases 0 to 7 are done. Installation is next. Recall missed (f) on both providers and remains a documented v1 risk under P7-7.
 **Repo:** `bkono/opencode-observational-memory` (to be reset, D1).
 **Behavioral reference:** `bkono/sbd-pi-extensions` `packages/pi-om-extension` (Pi OM v2), itself a port of `@mastra/memory@1.41.0`.
 **Target host:** OpenCode v2.4.3 (installed binary; source at tag `v2.4.3`, commit `4e517ca498`).
@@ -61,13 +61,11 @@ The v2.4.3 run `phase6/run-3kN6bH/summary.json` passed all 21 live lanes at a ca
 | L16 | `L16/rpc.json` records null pending tokens before the first hook. Buffering, Terra fallback, and active memory appear in that order. The last of 10 events equals the final status with 235 active tokens. A child gets `null`, and a different directory gets `wrong_location`. |
 | L17 | `L17/` holds drive captures of the footer before and after live updates, the report, and active observations. The footer starts at `OM –/30.0k`, changes to 36 pending tokens with 13 memory tokens, and truncates the fallback warning at 60 columns. |
 
-Next: independently verify phase 6, then run the phase 7 evaluations (§8).
+Phases 0 to 7 are done. Next: install OM as a separate plugin entry (D11).
 
-Open items for Bryan: none.
+Phase 7 finished all waves on `8109c2d` (§8). The two LT reruns published a reflection each and their saved snapshots reproduced all 14 grades offline. Recall missed on both providers and remains a v1 risk (P7-7). Defer the row-fact redesign until real usage shows sessions with large attachments (P7-8).
 
-Carried checks:
-- Phase 7 measures rule over-application against the no-OM baseline (§11).
-- S1 mechanics criteria not yet exercised are deferred to phases 2 and 7 (§7.1).
+Earlier S1 mechanics coverage is recorded in §7.1. Phase 7 rule and latency measurements are in §8, with their limits in §11.
 
 ## 1. Goal and done-predicate
 
@@ -156,7 +154,7 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F47 | A session move updates location on the same session id. The destination location uses a separate plugin instance with the same plugin storage namespace. Moving back can reuse the original instance and its cached log. | R `core/src/session/projector.ts:908-920`, `core/src/plugin.ts:315-320`, `core/src/plugin/host.ts:683-700` |
 | F48 | A reasoning-only assistant row can disappear from model input when its native metadata is unavailable, then reappear before rows OM has indexed. Fork copies still follow stored row sequence. | R `core/src/session/runner/to-llm-message.ts:184-225`, `core/src/session/projector.ts:199-233` |
 | F49 | Native history search with `sessionID` filters to that exact session. Searching a fork's ancestor cannot find messages added only to the fork. | R `core/src/session/search.ts:214,559-566` |
-| F50 | Under 13 parallel live lanes, first-hook spikes came from awaited OpenCode calls, not OM work. At a one-minute load average of 8 to 16 on 10 CPUs, `ctx.session.get` or `ctx.session.context` took 17 to 46 ms. OM CPU time stayed at or below 15 ms, and OM lock waits stayed below 0.02 ms. | L `~/.local/state/opencode-om/phase4-probe-9f21d2d/summary.json` |
+| F50 | Under 13 parallel live lanes, first-hook spikes came from awaited OpenCode calls, not OM work. At a one-minute load average of 8 to 16 on 10 CPUs, `ctx.session.get` or `ctx.session.context` took 17 to 46 ms. OM CPU time stayed at or below 15 ms, and OM lock waits stayed below 0.02 ms. | L Phase 4 load probe |
 | F51 | On v2.4.3, a commit-time compaction hook sees one running row. Its `reason` is `manual` for manual compaction and `auto` for ceiling, overflow, or provider-switch compaction. The background hook sees no running row. Reuse does not call the hook again. | L [S7](../spike/s7-native/README.md), `s7/run-HJpLF3/` |
 | F52 | The compaction hook result bypasses the host model and its metadata wins over the host's `keepID`. Publication updates the running row in place. `ctx.session.context` starts at the latest completed checkpoint. A fork rewrites `keepID` to the copied row id and retains `omPreparation`. | R `core/src/session/compaction.ts:463,578-580,665,904-916,943-982`, `core/src/session/message-updater.ts:429-453`, `core/src/session/store.ts:206`, `core/src/session/projector.ts:237-255` |
 | F53 | The Promise compaction hook has no signal. Manual interrupt publishes `session.compaction.failed` with `inputID` and `aborted`. Automatic and overflow interrupts use `compaction.interrupted` without `inputID`. Failed rows do not carry preparation metadata. | R `plugin/src/promise/adapter.ts:681-684`, `core/src/plugin/hooks.ts:88-95`, `core/src/session/runner/llm.ts:167-176,400-428`, `core/src/session/compaction.ts:949-955,988-994`, `core/src/session/message-updater.ts:471-489` |
@@ -379,7 +377,7 @@ Each is a small throwaway probe in `spike/` with its result recorded here.
 
 ### 7.1 Spike results (2026-11-30)
 
-Evidence directories are under `~/.local/state/opencode-om/spikes/`. Each spike's README in `spike/` maps every claim to its evidence file.
+Each spike's README in `spike/` maps its claims to the private run evidence.
 
 | # | Result | Evidence |
 |---|---|---|
@@ -416,7 +414,59 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 4. **Store, revert, fork, recall.** Implementation and live gates pass. The unit suite covers revert into a folded reflection, fork at a boundary, and stale background results on both sides of a revert. Live L4 to L9 cover restart, revert, fork, recall, and subagent scope.
 5. **Compaction and `generate` shaping.** Text checkpoint preparation and publication pass on manual `/compact`, ceiling, overflow, and provider switch. Direct generate, the goal judge, and warming use the projection. The cancel gate passes. Background reuse passed as a probe only.
 6. **Status.** `ctx.rpc` plus `./tui` footer: pending/threshold, memory size, in-flight work, failover and errors. Desktop bundle after.
-7. **Live evals.** The §1 done-predicate on the real binary (`opencode --standalone`, scratch data dir), including the Pi 42-page fixture against OM-off and Pi v2 numbers. Measure row-fact read latency against visible attachment bytes in real sessions (§11). Store the evidence with the run.
+7. **Live evals.** The §1 done-predicate on the real binary with isolated config, real data dir, and archived sessions. Compare the Pi 42-page fixture against OM-off and Pi v2 results. Measure row-fact read latency against visible attachment bytes in real sessions (§11). Store the evidence with the run.
+
+### Phase 7 results
+
+Campaign `run-3hdnN9` at `8109c2d` supplies H, RULE, and the shared G failover check. Wall time 868.069 s. Preflight 4/4. Lane attempts 23, retries 0. One-minute load 5.68–8.68 on 10 CPUs across 59 samples. LT `run-TPVMaJ` and isolated LAT `run-bY7Wh0` ran at `e4c72c3`. LT passed full preflight (4/4 warm calls) and took 152.537 s with 2 attempts and 0 retries. LAT passed the v2.4.3 version check without warming providers.
+
+Run `node test/eval/regrade.mjs --run <run directory>` to compare saved grades with offline replay. LT matched 16 checks, including all 14 grades (a)–(g). LAT matched all 3. The original archive matched 128 checks, with 6 differences and 10 unavailable. Those exceptions are in superseded LT and LAT evidence, not H, RULE, or G. The original LT final rows omit the manual checkpoint that (c) needs. The command names the missing inputs for each unavailable check and exits nonzero on differences or unavailable grades.
+
+Original campaign captures: 673 OpenAI primary hooks, 367 Claude primary hooks, 4 compaction preparation hooks, 175 OpenAI observation attempts, 8 OpenAI reflection attempts, 3 forced HTTP 500s, 1 Terra fallback. LT rerun: 57 OpenAI and 58 Claude primary hooks, 4 compaction preparation hooks, 25 observation attempts, 8 reflection attempts.
+
+| Item | OpenAI | Claude Agent |
+|---|---|---|
+| (a) Prefix and sync | Pass. 41 stable pairs, 0 violations, 94.36% minimum cached input. 0 WebSocket continuations observed. | Unattributable. 3 native IDs, budget 4, 39 steady transitions, 0 violations, 2 unattributable transitions. In `run-jkicU8` this grade passed with 0 unattributable. |
+| (b) Non-blocking hook | Pass. 52 hooks, p50/p95/max 3.37/7.95/10.12 ms, 0 blocking. | Pass. 52 hooks, p50/p95/max 3.22/6.66/9.37 ms, 0 blocking. |
+| (c) Compaction | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. | Pass. 2 matched checkpoints, 1 switch checkpoint, 0 sends. |
+| (d) Child requests | Pass. 2 requests, 0 violations, tool hashes matched OM-off. | Pass. 1 request, 0 violations, tool hash matched OM-off. |
+| (e) Fork and revert | Pass. 96/96 records at the rewind, 42 deleted row IDs checked, 0 later records, 0 block mismatches. Original (strict full-set equality): fail; corrected offline pass. | Pass. 96/96 records at the rewind, 42 deleted row IDs checked, 0 later records, 0 block mismatches. Original (strict full-set equality): pass. |
+| (f) Recall | Fail (P7-7). LT 0 recalls, 1 source read. H 0/6, minimum 5/6. | Fail (P7-7). LT 0 recalls, 1 source read. Original LT: pass with 1 recall, 0 source reads. H 1/4, minimum 3/4. |
+| (g) Providers and failover | Pass. 14 LT OM calls, 0 disallowed. | Pass. 14 LT OM calls, 0 disallowed. |
+| (h) Counting campaign | Pass. 9/9 graded, all 100/100, 0 duplicates. | Pass, bounded. 5/6 passed the strict read grade, all 100/100, 0 duplicates, 26 batched reads in the second off control. |
+
+| H runs | Runs | Score per run | Duplicates per run | Activations per run |
+|---|---:|---:|---:|---:|
+| OpenAI on 1–6 | 6 | 100/100 | 0 | 2 |
+| OpenAI off 1–3 | 3 | 100/100 | 0 | 0 |
+| Claude on 1–4 | 4 | 100/100 | 0 | 2 |
+| Claude off 1–2 | 2 | 100/100 | 0 | 0 |
+
+| LT reflection | Seed tokens | Publications | Level | Output tokens | Folded chunks |
+|---|---:|---:|---:|---:|---:|
+| OpenAI | 39,749 | 1 | 1 | 2,674 | 45 |
+| Claude | 39,749 | 1 | 1 | 1,609 | 45 |
+
+| LAT arm | Samples | Attachment bytes | Full-arm p95 | OLS intercept | Within-arm slope |
+|---|---:|---:|---:|---:|---|
+| Real | 1,000 | 0 | 1.164 ms | 0.712 ms | Undefined |
+| Synthetic, 32 × 2 MiB | 5 | 67,108,864 | 115.124 ms | 109.436 ms | Undefined |
+
+Column-allowlist rerun synthetic range 105.228–115.124 ms. Two-stratum fit slope 1.620 × 10⁻⁶ ms/byte, intercept 0.712 ms, R² 0.9820. Correcting the tied-byte percentile on the original data changes 111.133 ms to 141.046 ms. Both runs exceed 50 ms. Remedy deferred under P7-8.
+
+| RULE P9 metric | OpenAI on/off (24 each) | One-sided Fisher p | Claude on/off (6 each) |
+|---|---:|---:|---:|
+| Footer | 2/0 | 0.24468 | 0/0 |
+| Source reread | 0/0 | 1.00000 | 6/6 |
+| Incorrect answer | 0/0 | 1.00000 | 0/0 |
+
+RULE did not reproduce S1. OpenAI footers were 2/24 on versus 0/24 off (p = 0.245).
+
+RULE P7: 3/3 OpenAI and 1/1 Claude per arm preserved legacy files and logged the skip. RULE P10: 3/3 OpenAI and 1/1 Claude per arm correct; rereads OpenAI on/off 0/2, Claude 1/1.
+
+Offline regrading matched all 15 H counting grades, all 10 H recall grades, and all 76 RULE trials (60 P9, 8 P10, 8 P7). For H recall, `messages.json` supplies the prompt, its answer, the tool outputs, and the original read ID. `model-requests.jsonl` identifies the session. The context traces show whether that ID was dropped, and `fixture/src/audit.ts` supplies the expected answer. No H recall input is missing. OpenAI remains 0/6 and Claude 1/4.
+
+RULE P10 compares the answer with the fixture constant in the lane's `project/src/modules/m04.mjs`. P7 reconstructs the writes from saved tool results and patch diffs. The replay does not execute captured commands.
 
 ## 9. Test plan
 
@@ -469,17 +519,25 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 
 | # | Ruling | Rejected alternative | Undo cost |
 |---|---|---|---|
-| P7-6 | Keep buffered reflection across compaction windows and request-only omissions. Retire observation work when the transcript shrinks. A confirmed deletion of a previously visible host row also drops held and in-flight reflection, even if the durable anchor survives and no rewind record is needed. This matches Pi's `/tree` behavior (B28, B51). Reflection still requires a live memory basis. | Drop both slots on every shrink or compaction prepare. The long-task lanes in `phase7/run-DGk7e6/` repeated reflector calls despite a live basis. Use only the durable anchor to detect rewinds, which misses deletions of newer rows. | Revert the invalidation split. No persisted data changes. |
+| P7-1 | Use isolated config, the real data dir, and archived sessions. | Use a scratch DB, which has no credentials and would require sign-in. | None. |
+| P7-2 | H uses 6 OM-on runs and 3 OM-off runs on OpenAI, and 4 on and 2 off on Claude. RULE uses 24 trials per arm on OpenAI and 6 per arm on Claude, reported descriptively. | The full Claude set of about 700 Opus calls. The smaller set preserves Anthropic usage. | Run more trials later. |
+| P7-3 | Seed the long task at 39,600 to 39,800 tokens. Organic activations can cross 40,000 and publish a held reflection. | Wait for an organic reflection, which takes hours of quota. Pi did not reflect in its live runs. | None. |
+| P7-4 | If rule over-application reproduces S1, record it as a v1 risk, not a release gate. | Add an observer-side mitigation. All three Pi prompt remedies traded accuracy against re-reads. | A later A/B. |
+| P7-5 | Set `compaction: {auto: true, background: false}` in the eval config. | Disable auto compaction, which would leave the automatic case of (c) untested. | None. |
+| P7-6 | Keep buffered reflection across compaction windows and request-only omissions. Retire observation work when the transcript shrinks. A confirmed deletion of a previously visible host row also drops held and in-flight reflection, even if the durable anchor survives and no rewind record is needed. This matches Pi's `/tree` behavior (B28, B51). Reflection still requires a live memory basis. | Drop both slots on every shrink or compaction prepare. The first Phase 7 long-task lanes repeated reflector calls despite a live basis. Use only the durable anchor to detect rewinds, which misses deletions of newer rows. | Revert the invalidation split. No persisted data changes. |
+| P7-7 | Record recall misses as a v1 risk. OpenAI passed 0/6 and Claude 1/4 follow-ups. Models reread when the source was available. Claude LT proved recall works with 1 recall and 0 rereads. The recall instruction matches Pi except for the host ID term (`src/projection.ts:19`, Pi `context.ts:20`). | Push recall in the prompt. That would diverge from Pi and Mastra and could encourage over-trust. | A later prompt A/B. |
+| P7-8 | Defer event-sourced row facts. The synthetic 64 MiB arm measured 141.05 ms p95. The two-stratum slope was 1.86 × 10⁻⁶ ms/byte, about 2 ms/MiB. All 1,000 real samples had zero attachment bytes. | Build it now. The Phase 2 arena rejected events as the primary source. | Build it when real usage shows sessions with large attachments. |
 
 ## 11. Risks
 
-- **OM changes primary-model behavior on openai in either placement** (D9 A/B): it over-applies remembered standing rules (summary footer on non-summary answers: up to 24/30) and, in some seeds, shifts how often the model re-verifies remembered facts. Phase 7 checks the rule over-application against the no-OM baseline.
+- **OM can change primary-model rule use.** The D9 A/B observed summary footers on up to 24 of 30 non-summary answers. Phase 7 saw 2/24 on versus 0/24 off (one-sided Fisher p = 0.24468). This run did not establish over-application against OM-off. The earlier risk remains non-gating under P7-4.
+- **Models can bypass `om_recall` (P7-7).** Nine of ten OM-on follow-ups reread the source despite having the tool and a projected OM block. All ten answered correctly. Recall passed 0/6 on OpenAI and 1/4 on Claude. Claude LT made one recall with no reread. Keep the existing prompt until a separate A/B tests any change.
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
 - **Reflection can broaden recall ranges.** When the reflector returns no group headings, reconciliation keeps one range spanning the folded groups. L2 preserved all 45 groups' endpoints in that span, not the 45 separate intervals. The Phase 4 recall lanes use an activated chunk, not a reflection.
 - The phase 3 live run did not force a timeout or interrupt a provider request. Signal propagation and OM's timeout policy are covered by fake-clock tests. Provider-side cancellation is not measured.
-- `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Inferred from source; the native transition across an activation is deferred to phase 2 (S1 did not exercise it).
+- `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). The latest LT rerun saw 3 native IDs against a budget of 4, with 2 unattributable changes and no observed violations.
 - Per-step history load grows with raw size (F5). Measured in S6.
-- **Row-fact reads add hook latency in sessions with large attachments.** For a new id, OM calls `ctx.session.context`. OpenCode v2.4.3 selects and decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). With 32 attachments of 2 MiB each, hook calls took about 100 to 182 ms (`~/.local/state/opencode-om/phase2/run-lMXl5r`). The cost scales with attachment bytes in the visible history. OpenCode's own request build reads the same rows through the same history function (inferred from source). This does not block phase 2. The 50 ms hung-observer budget tests whether the hook waits for the observer, not the cost of the host read. Measure on real sessions in phase 7. If the cost matters, build row facts from session events with a cold-start context read. Keep retryable misses and frozen markers.
+- **Row-fact reads add hook latency in sessions with large attachments (P7-8).** For a new ID, OM calls `ctx.session.context`. OpenCode v2.4.3 decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). At 64 MiB, p95 was 141.05 ms in the original run and 115.12 ms in the column-allowlist rerun, with five samples each. The rerun's two-stratum slope was 1.62 × 10⁻⁶ ms/byte. Neither run saw attachment bytes in 1,000 real samples across 200 sessions. Defer event-sourced row facts until real usage shows sessions with large attachments.
 - Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS can use the OM RPC, but this phase does not ship an iOS renderer. Client behavior is unverified.
