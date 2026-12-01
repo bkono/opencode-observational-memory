@@ -1,6 +1,6 @@
 # Observational Memory for OpenCode v2: rebuild plan
 
-**Status:** Phases 0 to 3 complete. Phase 4 implementation and live lanes pass. Phase 4 still needs independent review and a verdict.
+**Status:** Phases 0 to 5 are implemented. The phase 5 live gates pass. Independent review and verification are pending.
 **Repo:** `bkono/opencode-observational-memory` (to be reset, D1).
 **Behavioral reference:** `bkono/sbd-pi-extensions` `packages/pi-om-extension` (Pi OM v2), itself a port of `@mastra/memory@1.41.0`.
 **Target host:** OpenCode v2.4.3 (installed binary; source at tag `v2.4.3`, commit `4e517ca498`).
@@ -38,9 +38,23 @@ Phase 4 adds durable anchored memory, history-first rewind, fork remapping, and 
 
 The longest non-blocking hook in this run took 13.50 ms across 49 hooks. This is a fixture maximum, not an estimate for other sessions.
 
-Next: review and verify phase 4. Then start phase 5 at S7 (§7).
+Phase 5 adds OM-owned text compaction and read-only `generate` projection. L10 resolves L4a. The triggering request survives as text in the retained tail, not as a separate user message. New writes keep record format v1.
 
-Open items for Bryan: none. L4a (keeping the triggering request raw on a compaction turn) returns only if spike S7 forces a tradeoff.
+| Lane | Evidence in `phase5/run-vLl6p1/` |
+|---|---|
+| L1 to L9 | Passed, including L5b, L5c, L7b, and L8b. |
+| L10 | The manual checkpoint matched the preparation. Its actual retained text began at the first uncovered unit. One activation, zero summarizer sends. |
+| L11 | The ceiling compaction and one overflow recovery each kept the first uncovered unit and published once. Zero summarizer sends. |
+| L12 | A switch to the narrow model triggered a matched checkpoint and one publication. The Claude SDK caught up from the text checkpoint rather than reopening raw history. `fresh` is inferred from the new SDK transcript and the host source. Zero summarizer sends. |
+| L13 | The delayed observer was interrupted. The host marked the row `aborted`. No completed checkpoint or activation appeared, and the next primary request's OM prefix did not change. |
+| L14 | Probe only. The host reused one background preparation without invoking the hook again. The text tail started at the recorded row and one activation published. Zero summarizer sends. D14 still disables background precompute. |
+| L15 | Direct `generate` virtually applied the preparation. Its history prefix matched the next primary request. Direct, goal, and warming calls used the same OM block and wrote zero memory keys. The next primary published once. Zero summarizer sends. |
+
+The longest non-blocking hook took 11.09 ms in this v2.4.3 fixture run. The measurement covers the OM hook body, including its awaited host reads, but not the provider call.
+
+Next: review and independently verify phase 5. Then start phase 6 (§8).
+
+Open items for Bryan: none.
 
 Carried checks:
 - Phase 7 measures rule over-application against the no-OM baseline (§11).
@@ -54,7 +68,7 @@ Rebuild OM as a native OpenCode v2 server plugin with behavioral parity to Pi OM
 
 - (a) Requests between activations are append-only extensions of the previous request (captured provider bodies on `openai`; native-session sync decisions on `claude-agent`).
 - (b) No observer or reflector call is awaited by a primary step below the blocking backstop (hook latency trace).
-- (c) Native compaction never calls its summarizer model while OM is on; any compaction that fires is OM-supplied (event log).
+- (c) While OM is healthy, a compaction uses OM's text result and sends no host summarizer request (event log and transport capture). Internal OM failure leaves the host summarizer available (P5-4).
 - (d) Subagent sessions are byte-identical with OM on and off, and have no `om_recall` tool.
 - (e) Fork and revert produce the memory state of the fork point or revert point (state dump plus a recall answer).
 - (f) `om_recall` answers a pruned-detail question with zero re-reads of the source file.
@@ -135,6 +149,13 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F49 | Native history search with `sessionID` filters to that exact session. Searching a fork's ancestor cannot find messages added only to the fork. | R `core/src/session/search.ts:214,559-566` |
 | F50 | Under 13 parallel live lanes, first-hook spikes came from awaited OpenCode calls, not OM work. At a one-minute load average of 8 to 16 on 10 CPUs, `ctx.session.get` or `ctx.session.context` took 17 to 46 ms. OM CPU time stayed at or below 15 ms, and OM lock waits stayed below 0.02 ms. | L `~/.local/state/opencode-om/phase4-probe-9f21d2d/summary.json` |
 | F51 | On v2.4.3, a commit-time compaction hook sees one running row. Its `reason` is `manual` for manual compaction and `auto` for ceiling, overflow, or provider-switch compaction. The background hook sees no running row. Reuse does not call the hook again. | L [S7](../spike/s7-native/README.md), `s7/run-HJpLF3/` |
+| F52 | The compaction hook result bypasses the host model and its metadata wins over the host's `keepID`. Publication updates the running row in place. `ctx.session.context` starts at the latest completed checkpoint. A fork rewrites `keepID` to the copied row id and retains `omPreparation`. | R `core/src/session/compaction.ts:463,578-580,665,904-916,943-982`, `core/src/session/message-updater.ts:429-453`, `core/src/session/store.ts:206`, `core/src/session/projector.ts:237-255` |
+| F53 | The Promise compaction hook has no signal. Manual interrupt publishes `session.compaction.failed` with `inputID` and `aborted`. Automatic and overflow interrupts use `compaction.interrupted` without `inputID`. Failed rows do not carry preparation metadata. | R `plugin/src/promise/adapter.ts:681-684`, `core/src/plugin/hooks.ts:88-95`, `core/src/session/runner/llm.ts:167-176,400-428`, `core/src/session/compaction.ts:949-955,988-994`, `core/src/session/message-updater.ts:471-489` |
+| F54 | `keepID` references a stored row in the current session. The host rebuilds `recent` from that row to the checkpoint, excluding instruction rows and older checkpoints. Keeping an older checkpoint id does not preserve its text. | R `core/src/session/history.ts:242-280`, `core/src/session/recent-text.ts:15-24` |
+| F55 | Goal judge, warming, and `/api/session/:id/generate` use the same `generate` hook. With history, the hook sees the settled preview, optional id-less instructions, and the id-less prompt. `history: false` supplies no historical rows. | R `core/src/plugin/goal.ts:105-137`, `core/src/plugin/warming.ts:111-129`, `core/src/session.ts:514-522`, `core/src/session/generate.ts:68-115`, `core/src/session/model-request.ts:457-464` |
+| F56 | An `openai-compatible` HTTP 400 with `context_length_exceeded` triggers overflow compaction. The retry receives the triggering request as text inside the new checkpoint. | L `phase5/run-vLl6p1/L11/stub.jsonl`, `overflow-context.json` |
+| F57 | Interrupting a manual compaction while the hook waits for its observer emits a location-bearing failure event. The observer exits before its delayed response, the running row becomes `aborted`, and OM writes no preparation or activation. | L `phase5/run-vLl6p1/L13/trace.jsonl`, `stub.jsonl`, `cancelled-rows.json` |
+| F58 | On v2.4.3, the direct generate route, goal judge, and a 20-second warming interval all reach the OM `generate` hook. After compaction, direct generate shares the next primary request's history prefix without writing memory. The host records warming without a cache-miss stop in the fixture. | L `phase5/run-vLl6p1/L15/summary.json`, `trace.jsonl`, `server.log` |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -209,7 +230,7 @@ A single promise plugin (`{ id, setup(ctx) }`), loaded from `opencode.json` `plu
 | `registerTool("om_recall")` | `ctx.tool.transform` | Direct tool (`codemode: false`). Removed from subagent requests in the `context` hook; rejected in `tool.hook("execute.before")` as backstop. |
 | footer, renderers, `/om` | `ctx.rpc` + `./tui` footer; `./gui-experimental` later | Phase 6. |
 
-Every hook body is wrapped fail-open: on an internal error OM returns the event unchanged (raw request), records the error, and shows it in status. Native compaction is then the safety net (D5 still supplies the summary from memory if any exists).
+Hooks fail open. An internal error leaves the original request intact and records the failure for status. When OM cannot supply a compaction result, the host summarizer is the safety net.
 
 ## 6. Design
 
@@ -232,7 +253,8 @@ Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v
 |---|---|
 | `chunk` | Covered units, range, observations, token counts, and observer provenance. |
 | `discard` | Buffered chunk ids to drop. |
-| `activation` | Chunk ids, trigger, and units protected from omission. |
+| `activation` | Chunk ids, trigger, units protected from omission, and the optional matching `preparation` id. |
+| `preparation` | Id, canonical `keep`, visible `keepID`, chunk ids, optional running checkpoint and base, mode, and kept fingerprints. Phase 5 writes only text mode. |
 | `reflection` | Reflected observations, token count, merged chunk ids, protected units, and model provenance. |
 | `rewind` | The first deleted canonical unit and whether history or the event detected it. |
 | `fork` | Source, boundary, aliases, ancestry, and a flat list of inherited records. |
@@ -241,7 +263,8 @@ Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v
 - **A8.** `seen` is an ordered run of fingerprints. An already-indexed entry acts as a position marker. Replay inserts each new entry immediately before the next known entry in the run, or appends it in run order if no known entry follows. An unknown marker counts as a new entry. An index of `[B]` followed by a record with `seen: [A, B, C]` becomes `[A, B, C]`.
 - A8 keeps the v1 JSON shape. Bryan rejected adding an explicit "insert after" position to each entry. No reader of the previous meaning shipped, so no compatibility policy is needed.
 - **A4.** A rewind removes records anchored at or after its boundary, then truncates the index at `pos(to)`. Seen entries from removed records still contribute to the prefix before the boundary. The writer excludes markers at or after `pos(to)` from the rewind's own `seen` run, so replay cannot reinsert them after truncation.
-- Active memory is the latest live reflection plus activated chunks not folded into it. A request applies an activation only after its `set` succeeds.
+- Active memory is the latest live reflection plus activated chunks not folded into it. A primary request applies an activation only after its `set` succeeds. A `generate` request can apply a matching preparation to its own projection without a write (P5-8).
+- **A5.** The phase 4 reader keeps the `preparation` envelope for indexing but skips its payload. It applies a compaction activation and ignores the optional `preparation` field. Phase 5 replay reads the preparation's `seen` and kept fingerprints.
 - Each location serializes writes per session. Before shaping or committing on a warm log, OM scans up to two keys from the start of the latest cached sequence. If the log is empty, OM scans from the start of the prefix. Any key other than the cached last key retires in-flight work and triggers a full replay. If a session prepared a write before that replay, OM drops the stale write. On replay, a sequence shared by two writer nonces, or a newer record version, disables writes and projection for that session. An unknown v1 kind keeps its envelope and has no effect on projection.
 - Buffered chunks persist. The reflection candidate, backoff, failover, last error, epoch, run-start marker, and transcript cache do not. There is no `meta` key and no garbage collection in v1.
 
@@ -262,7 +285,7 @@ The block content, the section cache key (activated ids, reflection id, task, su
 ### 6.4 Lifecycle per `context` call
 
 1. Gate: if `parentID` (cached per session), return unchanged.
-2. Check storage for newer records before shaping. Build units from `event.messages` and validate anchors. Discard any buffered chunk missing a covered unit (B11). Bump the epoch if history shrank.
+2. Check storage for newer records before shaping. Build units from `event.messages` and validate anchors. Publish a matching compaction before discarding buffers with missing units (B11, §6.7). Bump the epoch if history shrank.
 3. Status: pending, unbuffered, observation tokens, in band, must block.
 4. Run start (no assistant message after the latest user message): activate on provider change, idle ≥ cache TTL, or pending ≥ threshold.
 5. Mid-run: band activation with a ready chunk; start background buffering when the interval is crossed; at the backstop, bounded wait, activate, then blocking observe.
@@ -290,33 +313,22 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 
 ### 6.7 Compaction (D5)
 
-Preparation and publication are separate. The hook can run early (background precompute), OpenCode keeps a prepared result across intervening steps and reuses it later (`session/compaction.ts:357-405`), and a compaction can be cancelled (S2, F33).
+Preparation runs in the `compaction` hook. Publication runs in the next `context` hook that sees the matching completed checkpoint. Compaction never runs OM in a child session.
 
-**Prepare, in the `compaction` hook, for every trigger:**
+1. Reconcile history first. A rewind or shrink retires old work. A running row identifies a commit-time hook (F51).
+2. At commit time, wait up to 60 seconds for a buffer call. Retire only the observation slot if the call has not finished. Observe read units outside the roughly 2,000-token tail in batches. Cap the target tail at 40% of the model input window without cutting past the protected request. Observe any earlier checkpoint that OpenCode cannot serialize into the new tail (F54). A background hook uses ready chunks only and calls no observer.
+3. Write completed observations as ordinary buffered `chunk` records. The `preparation` records the chunks and the first uncovered unit, clamped to preserve the protected request. `keep` is canonical. `keepID` is the row id in the current session.
+4. Return a text pointer plus `metadata.keepID` and `metadata.omPreparation`. Leave `tokens` unset. On internal error, return no result so the host can summarize (P5-4).
 
-1. Bring memory up to date as of the hook: bounded wait on in-flight buffering, then blocking-observe the remaining read units (batched).
-2. Store the resulting chunks as **prepared** chunks, tagged with a new preparation id. They are not buffered chunks: B15 never activates them, and they don't count toward the pending or buffered totals.
-3. Write a preparation record: preparation id, chunk ids, `keepID` (the first unit not covered by those chunks; the protected request at minimum), anchor.
-4. Return `result.summary` (a short pointer to observational memory), `result.metadata.keepID` and `result.metadata.omPreparation` = the preparation id. No summarizer call (F9).
+On a matching completed checkpoint, `context` publishes one activation at the checkpoint before the stale-chunk discard. The preparation id must match. For commit-time work, the checkpoint id must also match after fork aliasing. If none of the referenced chunks remain buffered, no activation is written. If a rewind removes the activation but leaves the preparation, it needs a surviving matching checkpoint to publish again.
 
-**Publish only on a matching completed checkpoint.** When a later `context` hook (or the owner's `session.compaction.ended` event) shows a completed checkpoint whose metadata carries `omPreparation`, OM turns exactly that preparation's chunks into an activation record. The checkpoint's `keepID` and the record agree because both came from the same preparation.
+An ordinary request does not cancel a background preparation. A different completed checkpoint, a failed running row, a newer preparation, or a rewind makes the old preparation ineligible. The owner checks the failure event's location before aborting the in-flight observer. Cancellation writes no activation. Observations already stored stay buffered under B15 (B56, L9).
 
-**Never infer cancellation from timing.** An intervening ordinary request does not expire a preparation, because OpenCode may still reuse its result. A preparation is discarded only when:
+Background precompute stays off in the install config (D14). It uses ready chunks from the earlier hook-time prefix. It cannot cover units that arrive between that hook and reuse. The two gates still cover prepare, ordinary request, then reuse (one publication) and prepare, then cancel (no publication). The live reuse lane is probe-only (P5-10).
 
-- a later completed checkpoint carries a different preparation id (or none);
-- the history it covers is reverted;
-- or it is superseded by a newer preparation for the same session.
+The text checkpoint flattens the retained tail, including the newest request. B33's exception applies only on the compaction turn (L10). Compaction can also move pending instruction updates into the standalone instruction part. OM does not control that prefix change.
 
-The phase 5 rulings below supersede the prepared-chunk design. A cancelled compaction writes no activation, but its observations stay buffered under B15 (B56, L9). The gates still cover prepare, ordinary request, then reuse (one publication), and prepare, then cancel (no publication).
-
-Fires in practice on a provider switch with no same-provider anchor (F8), on overflow, on manual `/compact`, and in background precompute near the ceiling. After it, the kept tail is text in the checkpoint (F10); OM treats the checkpoint message as an id-bearing unit.
-
-**Measured in S2 (F33), and what it costs the lock:**
-
-- With a text `summary` and `keepID` (the path S2 tested), the kept tail, including the request that triggered an automatic compaction, becomes text inside the checkpoint. **B33 cannot hold on that path.** A `result.native` window replays real messages (`runner/to-llm-message.ts:303-307`) and might keep the tail raw, but only on the provider and model that wrote it (`session/history.ts:47-53`). Whether a provider switch can trigger a new native checkpoint written on the new model is open. It is untested; S7 tests it.
-- Background precompute runs the hook on an earlier prefix and reuses its result at commit without calling the hook again. Units between that prefix and the commit become checkpoint text unobserved. **B55 (memory up to date before compaction) holds only as of the hook.**
-- These are lock exceptions, not design choices OM can make silently. See L4 in `docs/lock.md` for the two decisions.
-- Compaction moves pending instruction updates into the standalone instruction part. This is a prefix change OM does not cause and does not need to handle.
+`generate` reads a fresh snapshot and applies a matching preparation in memory. It writes no memory record, starts no observer, and does not update the primary transcript cache. A history rewind or unseeded fork passes through raw for the next primary hook to reconcile. A shaped `generate` counts as TTL activity for the same provider and model until restart (B37).
 
 ### 6.8 Fork and revert
 
@@ -389,7 +401,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 2. **Projection and `context` hook.** Done: a property test proves the projected request is an append-only extension of the previous one exactly when no activation, reflection or day rollover happened (Pi prefix-signal oracle); a hung observer leaves the hook under 50 ms below the backstop; id-less messages survive; subagents untouched.
 3. **Observer, reflector, models.** Done. Upstream drift check, transcript serializer, and retry, failover, and backoff tests pass. L1 to L3 exercised the real model path.
 4. **Store, revert, fork, recall.** Implementation and live gates pass. The unit suite covers revert into a folded reflection, fork at a boundary, and stale background results on both sides of a revert. Live L4 to L9 cover restart, revert, fork, recall, and subagent scope.
-5. **Compaction and `generate` shaping.** Provider switch, manual `/compact`, overflow; goal judge and warming see the projection.
+5. **Compaction and `generate` shaping.** Text checkpoint preparation and publication pass on manual `/compact`, ceiling, overflow, and provider switch. Direct generate, the goal judge, and warming use the projection. The cancel gate passes. Background reuse passed as a probe only.
 6. **Status.** `ctx.rpc` plus `./tui` footer: pending/threshold, memory size, in-flight work, failover and errors. Desktop bundle after.
 7. **Live evals.** The §1 done-predicate on the real binary (`opencode --standalone`, scratch data dir), including the Pi 42-page fixture against OM-off and Pi v2 numbers. Measure row-fact read latency against visible attachment bytes in real sessions (§11). Store the evidence with the run.
 
@@ -443,6 +455,11 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - Bus events reach every location's plugin instance (S4, F32); handlers check ownership first (§6.2).
 - Storage does not offer compare-and-set. A replay detects overlapping writer nonces, but an instance with a loaded cache does not poll for other writers. Plugin cleanup drains admitted writes before it returns.
 - The v1 log and flattened fork payloads grow with retained history. Creation-time placement assumes the stored times order an unindexed checkpoint relative to indexed units. Dense timestamp collisions can force partial inheritance, even though the tested compacted fork had full parity.
+- **Prepared work can outlive a cancelled host call.** The Promise hook receives no signal. OM aborts on an owned failure event, checks the running row before writing newly observed chunks, and publishes only from a matching completed checkpoint. A late event can leave a buffered result or a dead preparation in the v1 log. It cannot supply a completed checkpoint.
+- **Text tails count differently on the provider.** The 40% cap is a local estimate and cannot trim through the protected request. A single very large request or undercounted media can still overflow after compaction. OpenCode retries overflow once.
+- **Text compaction serializes content.** Tool calls and the triggering request lose message structure on the compaction turn (L10). An older checkpoint cannot survive inside the new tail. OM must observe it or let the host summarizer handle it (F54).
+- **Generate takes its own row read.** A concurrent generation reads the latest checkpoint without publishing it. It proceeds raw if history needs a rewind or fork seed. Warming activity is local to the session and resets on restart.
+- **A phase 4 rollback cannot publish a pending preparation.** Older readers apply compaction activations already in the log, but skip unpublished preparations (A5). Let a primary request publish the matching checkpoint before downgrading.
 
 ## 12. Evidence log
 
@@ -451,3 +468,5 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - The v2.4.3 source was read from a scratch worktree of `anomalyco/opencode` at tag `v2.4.3` (`4e517ca498`); recreate it from the tag.
 - Phase 4. Run `node test/live/real/run.mjs` to reproduce the all-lane run. It starts v2.4.3 with an isolated configuration and the existing data directory. It archives its test sessions and writes a root summary, one summary per lane, and traces.
 - Phase 4 review fixes. The live traces count freshness scans completed inside each timed `context` hook and record their summed elapsed time. These scans now use `limit: 2` to detect a same-sequence conflict from either writer. The lane summaries report the p95 and maximum per-hook scan time among hooks that ran a scan. These timings describe the fixture, not a before-and-after latency comparison.
+- Phase 5. `node test/live/real/run.mjs` runs at most four lanes at once. Each phase 5 lane keeps a trace and a summary. Successful lanes also save the host checkpoint and verify the start of the stored recent text. The runner keeps background reuse as a probe, not an install requirement.
+- Smoke at the same code SHA passed in `phase2/run-22frua/results.json`. It compares enabled requests byte-for-byte with recall-enabled `origin/main` and separately checks that recall is the only difference from disabled requests.
