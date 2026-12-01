@@ -39,6 +39,64 @@ test("accepts strict post extension, a linked continuation, and a reconstructabl
   ).toMatchObject({ ok: true, compared: 2, continuations: 1, failures: [] });
 });
 
+function continuationWith(fields, boundaries = []) {
+  return [
+    {
+      post: post(["a"]),
+      wire: [{ ...wire(["a"]), responseID: "r1", output: ["reply1"] }],
+    },
+    {
+      post: post(["a", "reply1", "b"]),
+      wire: [
+        {
+          ...wire(["b"], { type: "response.create", previous_response_id: "r1", ...fields }),
+          responseID: "r2",
+          output: ["reply2"],
+        },
+      ],
+      boundaries,
+      usage,
+    },
+    {
+      post: post(["a", "reply1", "b", "reply2", "c"]),
+      wire: [wire(["a", "reply1", "b", "reply2", "c"], fields)],
+      usage,
+    },
+  ];
+}
+
+test.each([
+  ["instructions", { instructions: "new instructions" }],
+  ["tools", { tools: ["changed read"] }],
+  ["tool choice", { tool_choice: "required" }],
+])("rejects changed continuation %s despite stable context hashes", (_name, fields) => {
+  expect(gradeOpenAI(continuationWith(fields))).toMatchObject({
+    ok: false,
+    continuations: 1,
+    failures: [{ index: 1, reason: "wire-settings" }],
+  });
+});
+
+test("accepts unchanged continuation settings independently of the frame envelope", () => {
+  expect(gradeOpenAI(continuationWith({}))).toMatchObject({
+    ok: true,
+    continuations: 1,
+    failures: [],
+  });
+});
+
+test.each(["activation", "reflection", "day-rollover"])(
+  "reconstructs a continuation with its current settings after %s",
+  (boundary) => {
+    expect(gradeOpenAI(continuationWith({ instructions: "rebased" }, [boundary]))).toMatchObject({
+      ok: true,
+      compared: 1,
+      continuations: 1,
+      failures: [],
+    });
+  },
+);
+
 test("rejects post changes and unlinked frames, and scores cache except on activation", () => {
   expect(
     gradeOpenAI([

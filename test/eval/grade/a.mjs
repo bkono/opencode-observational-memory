@@ -96,26 +96,29 @@ export function gradeOpenAI(requests) {
     }
     const previousStep = previousWire;
     for (const { transport, body, responseID, output } of wire) {
-      if (!Array.isArray(body?.input) || !body.input.length) {
+      const { input, type: _type, previous_response_id: continuationID, ...settings } = body ?? {};
+      if (!Array.isArray(input) || !input.length) {
         fail("wire-input");
         previousWire = undefined;
         continue;
       }
-      const continuationID = body.previous_response_id;
       if (continuationID != null) {
         const valid =
           transport === "ws" &&
           typeof continuationID === "string" &&
           continuationID.trim() &&
           previousStep?.responseID === continuationID;
-        if (valid) continuations++;
-        else fail("wire-continuation");
+        if (valid) {
+          continuations++;
+          if (steady && !isDeepStrictEqual(previousStep.settings, settings)) fail("wire-settings");
+        } else fail("wire-continuation");
         previousWire = {
+          settings,
           full:
             valid && previousStep.full && Array.isArray(previousStep.output)
               ? {
-                  ...previousStep.full,
-                  input: [...previousStep.full.input, ...previousStep.output, ...body.input],
+                  ...settings,
+                  input: [...previousStep.full.input, ...previousStep.output, ...input],
                 }
               : undefined,
           responseID,
@@ -126,7 +129,7 @@ export function gradeOpenAI(requests) {
           if (!previousStep?.full) fail("wire-prefix-unproven");
           else if (!wirePrefix(previousStep.full, body)) fail("wire-prefix");
         }
-        previousWire = { full: body, responseID, output };
+        previousWire = { settings, full: { ...settings, input }, responseID, output };
       }
     }
   }
