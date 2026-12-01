@@ -1,6 +1,6 @@
 # Observational Memory for OpenCode v2: rebuild plan
 
-**Status:** Phases 0 to 5 are implemented. The phase 5 live gates pass. Independent review and verification are pending.
+**Status:** Phases 0 to 6 are merged. Phase 7 is running the live evals.
 **Repo:** `bkono/opencode-observational-memory` (to be reset, D1).
 **Behavioral reference:** `bkono/sbd-pi-extensions` `packages/pi-om-extension` (Pi OM v2), itself a port of `@mastra/memory@1.41.0`.
 **Target host:** OpenCode v2.4.3 (installed binary; source at tag `v2.4.3`, commit `4e517ca498`).
@@ -61,7 +61,7 @@ The v2.4.3 run `phase6/run-3kN6bH/summary.json` passed all 21 live lanes at a ca
 | L16 | `L16/rpc.json` records null pending tokens before the first hook. Buffering, Terra fallback, and active memory appear in that order. The last of 10 events equals the final status with 235 active tokens. A child gets `null`, and a different directory gets `wrong_location`. |
 | L17 | `L17/` holds drive captures of the footer before and after live updates, the report, and active observations. The footer starts at `OM –/30.0k`, changes to 36 pending tokens with 13 memory tokens, and truncates the fallback warning at 60 columns. |
 
-Next: independently verify phase 6, then run the phase 7 evaluations (§8).
+Phase 6 is merged. Next: finish the Phase 7 evals and verify the §1 predicate on both providers.
 
 Open items for Bryan: none.
 
@@ -416,7 +416,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 4. **Store, revert, fork, recall.** Implementation and live gates pass. The unit suite covers revert into a folded reflection, fork at a boundary, and stale background results on both sides of a revert. Live L4 to L9 cover restart, revert, fork, recall, and subagent scope.
 5. **Compaction and `generate` shaping.** Text checkpoint preparation and publication pass on manual `/compact`, ceiling, overflow, and provider switch. Direct generate, the goal judge, and warming use the projection. The cancel gate passes. Background reuse passed as a probe only.
 6. **Status.** `ctx.rpc` plus `./tui` footer: pending/threshold, memory size, in-flight work, failover and errors. Desktop bundle after.
-7. **Live evals.** The §1 done-predicate on the real binary (`opencode --standalone`, scratch data dir), including the Pi 42-page fixture against OM-off and Pi v2 numbers. Measure row-fact read latency against visible attachment bytes in real sessions (§11). Store the evidence with the run.
+7. **Live evals.** The §1 done-predicate on the real binary with isolated config, real data dir, and archived sessions. Compare the Pi 42-page fixture against OM-off and Pi v2 results. Measure row-fact read latency against visible attachment bytes in real sessions (§11). Store the evidence with the run.
 
 ## 9. Test plan
 
@@ -469,7 +469,12 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 
 | # | Ruling | Rejected alternative | Undo cost |
 |---|---|---|---|
-| P7-6 | Keep buffered reflection across compaction windows and request-only omissions. Retire observation work when the transcript shrinks. A confirmed deletion of a previously visible host row also drops held and in-flight reflection, even if the durable anchor survives and no rewind record is needed. This matches Pi's `/tree` behavior (B28, B51). Reflection still requires a live memory basis. | Drop both slots on every shrink or compaction prepare. The long-task lanes in `phase7/run-DGk7e6/` repeated reflector calls despite a live basis. Use only the durable anchor to detect rewinds, which misses deletions of newer rows. | Revert the invalidation split. No persisted data changes. |
+| P7-1 | Use isolated config, the real data dir, and archived sessions. | Use a scratch DB, which has no credentials and would require sign-in. | None. |
+| P7-2 | H uses 6 OM-on runs and 3 OM-off runs on OpenAI, and 4 on and 2 off on Claude. RULE uses 24 trials per arm on OpenAI and 6 per arm on Claude, reported descriptively. | The full Claude set of about 700 Opus calls. The smaller set preserves Anthropic usage. | Run more trials later. |
+| P7-3 | Seed the long task near the reflection threshold so it reflects after two organic activations. | Wait for an organic reflection, which takes hours of quota. Pi did not reflect in its live runs. | None. |
+| P7-4 | If rule over-application reproduces S1, record it as a v1 risk, not a release gate. | Add an observer-side mitigation. All three Pi prompt remedies traded accuracy against re-reads. | A later A/B. |
+| P7-5 | Set `compaction: {auto: true, background: false}` in the eval config. | Disable auto compaction, which would leave the automatic case of (c) untested. | None. |
+| P7-6 | Keep buffered reflection across compaction windows and request-only omissions. Retire observation work when the transcript shrinks. A confirmed deletion of a previously visible host row also drops held and in-flight reflection, even if the durable anchor survives and no rewind record is needed. This matches Pi's `/tree` behavior (B28, B51). Reflection still requires a live memory basis. | Drop both slots on every shrink or compaction prepare. The first Phase 7 long-task lanes repeated reflector calls despite a live basis. Use only the durable anchor to detect rewinds, which misses deletions of newer rows. | Revert the invalidation split. No persisted data changes. |
 
 ## 11. Risks
 
