@@ -21,7 +21,7 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --config test/eval/vitest.config.mjs",
     "upstream:diff": "node scripts/upstream-diff.mjs"
   },
   "dependencies": {
