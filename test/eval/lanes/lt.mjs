@@ -148,15 +148,23 @@ async function forkAndRevert(host, id, before, boundary, model) {
       anchor === undefined || (current.snapshot.index.pos.get(anchor) ?? Infinity) < cut,
   );
   const expected = replay(expectedRecords);
+  const canonical = ({ id: rowID }) => current.snapshot.aliases.get(rowID) ?? rowID;
+  const beforeRows = (await host.messages(id)).map(canonical);
   await host.api("POST", `/api/session/${id}/revert/stage`, {
     messageID: reflection.anchor,
     files: false,
   });
   await host.api("POST", `/api/session/${id}/revert/commit`);
+  const afterRows = new Set((await host.messages(id)).map(canonical));
+  const deletedUnitIds = beforeRows.filter((rowID) => !afterRows.has(rowID));
   const oldCall =
     host.trace("context-post").findLast(({ sessionID }) => sessionID === id)?.call ?? 0;
   await host.send(id, quiet, model);
   const actual = await memory(id);
+  const rewind = actual.records.find(
+    ({ kind, seq, to }) =>
+      kind === "rewind" && seq >= current.snapshot.nextSeq && to === reflection.anchor,
+  );
   const rewound = host
     .trace("context-post")
     .find(({ sessionID, call }) => sessionID === id && call > oldCall);
@@ -164,6 +172,8 @@ async function forkAndRevert(host, id, before, boundary, model) {
     source: current.records,
     fork: forked.records,
     reverted: actual.records,
+    rewindSeq: rewind?.seq,
+    deletedUnitIds,
   });
   return gradeForkRevert({
     fork: forkEvidence,
@@ -171,7 +181,9 @@ async function forkAndRevert(host, id, before, boundary, model) {
       expectedSha: blockSha(expected, rewound?.at ?? Date.now()),
       blockSha: rewound?.memorySha,
       expectedRecords,
-      replayedRecords: actual.snapshot.live,
+      records: actual.records,
+      rewindSeq: rewind?.seq,
+      deletedUnitIds,
     },
     recall,
   });
