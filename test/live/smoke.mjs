@@ -257,7 +257,9 @@ async function run(mode, plugin = repo) {
         response.ok,
         `${method} ${route}: ${response.status} ${await response.clone().text()}`,
       );
-      return response.status === 204 ? undefined : (await response.json()).data;
+      if (response.status === 204) return;
+      const result = await response.json();
+      return Object.hasOwn(result, "output") ? result.output : result.data;
     };
     for (const { id, parentID, agent, prompt } of sessions) {
       const created = await api("POST", "/api/session", {
@@ -291,6 +293,16 @@ async function run(mode, plugin = repo) {
       "om.phase2-smoke.capture",
     ]) {
       assert.equal(plugins.find((plugin) => plugin.id === id)?.state.status, "active", id);
+    }
+    if (mode === "disabled") {
+      const status = await api(
+        "POST",
+        `/api/rpc/solvedbydev.observational-memory/status?${new URLSearchParams({ "location[directory]": project })}`,
+        { input: { sessionID: sessions[0].id } },
+      );
+      assert.equal(status.paused.kind, "disabled");
+      assert.equal(status.pendingTokens, null);
+      writeFileSync(path.join(dir, "status.json"), JSON.stringify(status, null, 2));
     }
   } finally {
     socket?.close();
