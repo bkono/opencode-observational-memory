@@ -465,6 +465,12 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | P6-6 | Clear a stage's last failure on that stage's next success. | Follow Pi and clear only after a buffer success. | Small. |
 | P6-7 | Verify rendering live in drive mode, including a resize, in L17. | Add a second test runner for TUI render unit tests. | Small. |
 
+### Decisions while Bryan was away (phase 7)
+
+| # | Ruling | Rejected alternative | Undo cost |
+|---|---|---|---|
+| P7-6 | Keep buffered reflection across compaction windows and request-only omissions. Retire observation work when the transcript shrinks. A confirmed deletion of a previously visible host row also drops held and in-flight reflection, even if the durable anchor survives and no rewind record is needed. This matches Pi's `/tree` behavior (B28, B51). Reflection still requires a live memory basis. | Drop both slots on every shrink or compaction prepare. The long-task lanes in `phase7/run-DGk7e6/` repeated reflector calls despite a live basis. Use only the durable anchor to detect rewinds, which misses deletions of newer rows. | Revert the invalidation split. No persisted data changes. |
+
 ## 11. Risks
 
 - **OM changes primary-model behavior on openai in either placement** (D9 A/B): it over-applies remembered standing rules (summary footer on non-summary answers: up to 24/30) and, in some seeds, shifts how often the model re-verifies remembered facts. Phase 7 checks the rule over-application against the no-OM baseline.
@@ -494,4 +500,5 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - Phase 4. Run `node test/live/real/run.mjs` to reproduce the all-lane run. It starts v2.4.3 with an isolated configuration and the existing data directory. It archives its test sessions and writes a root summary, one summary per lane, and traces.
 - Phase 4 review fixes. The live traces count freshness scans completed inside each timed `context` hook and record their summed elapsed time. These scans now use `limit: 2` to detect a same-sequence conflict from either writer. The lane summaries report the p95 and maximum per-hook scan time among hooks that ran a scan. These timings describe the fixture, not a before-and-after latency comparison.
 - Phase 5. `node test/live/real/run.mjs` runs at most four lanes at once. Each phase 5 lane keeps a trace and a summary. Successful lanes also save the host checkpoint and verify the start of the stored recent text. The runner keeps background reuse as a probe, not an install requirement.
+- Reflection and compaction. `node test/live/real/run.mjs --lanes L18,L18b` runs on the real host and uses Terra to buffer a reflection from the S5 corpus. L18 compacts, then uses ledger tool calls to activate a buffered S5 chunk and cross 40k. It compares the published basis with the held model request digest. L18b withholds the revert event and deletes a turn newer than the durable seed anchor before `/compact`. Its first new prompt crosses 40k without publishing the old reflection.
 - Smoke at the same code SHA passed in `phase2/run-22frua/results.json`. It compares enabled requests byte-for-byte with recall-enabled `origin/main` and separately checks that recall is the only difference from disabled requests.

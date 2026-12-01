@@ -99,6 +99,7 @@ export default {
     const seedPath = process.env.OPENCODE_OM_LIVE_SEED;
     const seed = seedPath ? seedSchema.parse(JSON.parse(readFileSync(seedPath, "utf8"))) : [];
     const lane = process.env.OPENCODE_OM_LIVE_LANE;
+    const reflectionLane = lane === "L18" || lane === "L18b";
     if (lane === "L17" && path.basename(ctx.location.directory) === "no-om-location") return;
     const phase5 = lane !== undefined && phase5Lanes.has(lane);
     const emit = (entry: unknown) => appendFileSync(file, `${JSON.stringify(entry)}\n`);
@@ -238,14 +239,19 @@ export default {
     const subscribe: Plugin.Context["event"]["subscribe"] = (options) => {
       const source = ctx.event.subscribe(options);
       if (
-        (lane !== "L5b" && lane !== "L5c") ||
+        (lane !== "L5b" && lane !== "L5c" && lane !== "L18b") ||
         !options?.types?.some((type) => type === "session.revert.committed")
       )
         return source;
       return (async function* () {
         for await (const event of source) {
-          if (lane === "L5c") {
-            emit({ event: "revert-withheld" });
+          if (lane === "L5c" || lane === "L18b") {
+            if (event.type === "session.revert.committed")
+              emit({
+                event: "revert-withheld",
+                sessionID: event.data.sessionID,
+                to: event.data.to,
+              });
             continue;
           }
           await delay(5_000, undefined, { signal: options.signal });
@@ -422,7 +428,14 @@ export default {
       const { model, prompt } = request;
       const ref =
         model && `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`;
-      const kind = prompt.includes("## OBSERVATIONS TO REFLECT ON") ? "reflect" : "observe";
+      const reflectorInput = prompt.indexOf("## OBSERVATIONS TO REFLECT ON");
+      const kind = reflectorInput === -1 ? "observe" : "reflect";
+      if (reflectionLane && kind === "reflect")
+        emit({
+          event: "reflect-start",
+          model: ref,
+          inputSha: createHash("sha256").update(prompt.slice(reflectorInput)).digest("hex"),
+        });
       const started = performance.now();
       try {
         const result = await ctx.experimental.generate.text(request, options);
@@ -501,7 +514,13 @@ export default {
             const snapshot = await store.commit(input, onReload);
             const call = hookCount.get(input.sessionId);
             for (const record of store.records(input.sessionId).slice(before)) {
-              emit({ event: "record", sessionID: input.sessionId, call, record });
+              emit({
+                event: "record",
+                sessionID: input.sessionId,
+                call,
+                record,
+                ...(reflectionLane && { activeTokens: snapshot.engine.observationTokens }),
+              });
             }
             return snapshot;
           },

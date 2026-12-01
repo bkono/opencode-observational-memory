@@ -131,6 +131,7 @@ type BufferWork = Work & {
 type BlockWork = Work & { readonly kind: "block"; readonly tokens?: number };
 type Idle = { readonly kind: "idle" };
 type Slot = Idle | BufferWork | BlockWork;
+type WorkKey = "observation" | "reflection";
 type Candidate = Pick<ReflectionCandidate, "id" | "basis">;
 type ModelOutcome<Output> =
   | { readonly ok: true; readonly text: Output }
@@ -286,7 +287,7 @@ export class Session {
   private forkInfo?: ForkInfo | null;
   private lastTranscript?: Pick<RecallSource, "transcript" | "facts" | "access">;
   private compacted = false;
-  private epoch = 0;
+  private transcriptEpoch = 0;
   private disposed = false;
   private observation: Slot = IDLE;
   private waitingFor?: BufferWork;
@@ -436,7 +437,7 @@ export class Session {
         this.tokens.delete(aliases.get(id) ?? id);
         shrank = true;
       }
-      if (shrank) this.invalidateWork();
+      if (shrank) this.invalidateTranscriptWork();
       const unchanged = !shrank && visibleIds.size === this.visibleIds.size;
       let to: string | undefined;
       if (
@@ -453,6 +454,8 @@ export class Session {
         aliases = bound;
         to = firstDeleted(snapshot, history, aliases);
       }
+      if (to === undefined && shrank && this.hasDeletedVisibleRows(await loadRows(), visibleIds))
+        this.invalidateReflectionWork();
       this.facts = await refreshRowFacts(tape, this.facts, loadRows);
       const boundary = latestUnits(
         tape,
@@ -578,7 +581,7 @@ export class Session {
   dispose(): void {
     this.disposed = true;
     this.preparing?.abort.abort();
-    this.invalidateWork();
+    this.invalidateHistoryWork();
   }
 
   drain() {
@@ -642,12 +645,14 @@ export class Session {
           const to = firstDeleted(snapshot, rows, aliases);
           if (to !== undefined) {
             snapshot = await this.rewind(to, "history", { seen: [] });
+          } else if (this.hasDeletedVisibleRows(facts)) {
+            this.invalidateHistoryWork();
           } else if (
             [...this.visibleIds].some(
               (id) => !facts.has(id) || (running && !tape.heads.has(aliases.get(id) ?? id)),
             )
           ) {
-            this.invalidateWork();
+            this.invalidateTranscriptWork();
           }
           if (hasResult || signal.aborted) return;
           const latest = rows.findLast(({ checkpoint }) => checkpoint?.status === "completed");
@@ -670,7 +675,7 @@ export class Session {
             tape,
             boundary,
             running,
-            epoch: this.epoch,
+            epoch: this.transcriptEpoch,
             pending: running && this.observation.kind === "buffer" ? this.observation : undefined,
           };
         });
@@ -686,7 +691,7 @@ export class Session {
         const windowTokens = await this.deps.host.inputWindow(model, this.id);
         const plan = await this.lock.run(async () => {
           const snapshot = await this.readLatest();
-          if (signal.aborted || snapshot.readOnly || input.epoch !== this.epoch) return;
+          if (signal.aborted || snapshot.readOnly || input.epoch !== this.transcriptEpoch) return;
           const transcript = indexTranscript(
             input.tape,
             input.facts,
@@ -760,7 +765,7 @@ export class Session {
         }
         return await this.lock.run(async () => {
           const { anchor, seen } = input.boundary;
-          if (!anchor || signal.aborted || input.epoch !== this.epoch) return;
+          if (!anchor || signal.aborted || input.epoch !== this.transcriptEpoch) return;
           const { units } = plan.transcript;
           const prospective = [...plan.activate, ...chunks];
           const covered = new Set([
@@ -931,15 +936,45 @@ export class Session {
     });
   }
 
-  private invalidateWork(): void {
-    this.epoch++;
-    this.reflected = undefined;
+  private invalidateTranscriptWork(): void {
+    this.transcriptEpoch++;
     this.retire("observation");
+  }
+
+  private invalidateReflectionWork(): void {
+    this.reflected = undefined;
     this.retire("reflection");
   }
 
+  private invalidateHistoryWork(): void {
+    this.invalidateTranscriptWork();
+    this.invalidateReflectionWork();
+  }
+
+  private hasDeletedVisibleRows(rows: RowFactIndex, stillVisible?: ReadonlySet<string>): boolean {
+    const first = rows.entries().next().value;
+    const fact = first?.[1];
+    const checkpoint =
+      fact?.kind === "injected" &&
+      fact.type === "compaction" &&
+      (!fact.checkpoint || fact.checkpoint.status === "completed")
+        ? first
+        : undefined;
+    const visibleCheckpoint =
+      checkpoint && this.visibleIds.has(checkpoint[0]) ? checkpoint[0] : undefined;
+    let hiddenPrefix = visibleCheckpoint !== undefined;
+    for (const id of this.visibleIds) {
+      if (id === visibleCheckpoint) hiddenPrefix = false;
+      if (hiddenPrefix || rows.has(id) || stillVisible?.has(id)) continue;
+      const prior = this.facts.get(id);
+      if (prior && (!checkpoint || visibleCheckpoint || prior.createdAt > checkpoint[1].createdAt))
+        return true;
+    }
+    return false;
+  }
+
   private resetHistoryWork() {
-    this.invalidateWork();
+    this.invalidateHistoryWork();
     this.boundary = { seen: [] };
     this.lastRunStart = undefined;
     this.lastShapedGenerate = undefined;
@@ -1029,21 +1064,25 @@ export class Session {
     });
   }
 
-  private isCurrent(slot: Slot, work: Work): boolean {
-    return !this.disposed && slot === work && work.epoch === this.epoch;
+  private isCurrent(key: WorkKey, work: Work): boolean {
+    return (
+      !this.disposed &&
+      this[key] === work &&
+      (key === "reflection" || work.epoch === this.transcriptEpoch)
+    );
   }
 
   private reserveBlock(tokens?: number): BlockWork {
-    return { kind: "block", epoch: this.epoch, abort: new AbortController(), tokens };
+    return { kind: "block", epoch: this.transcriptEpoch, abort: new AbortController(), tokens };
   }
 
-  private setSlot(key: "observation" | "reflection", slot: Slot): void {
+  private setSlot(key: WorkKey, slot: Slot): void {
     if (this[key] === slot) return;
     this[key] = slot;
     this.deps.changed(this.id);
   }
 
-  private retire(key: "observation" | "reflection"): void {
+  private retire(key: WorkKey): void {
     const work = this[key];
     this.setSlot(key, IDLE);
     retire(work);
@@ -1059,38 +1098,37 @@ export class Session {
     const key = kind === "reflect" ? "reflection" : "observation";
     const work: BufferWork = {
       kind: "buffer",
-      epoch: this.epoch,
+      epoch: this.transcriptEpoch,
       abort: new AbortController(),
       committed: promise,
       settle: resolve,
     };
+    const isCurrent = () => this.isCurrent(key, work);
     this.setSlot(key, work);
     const finish = (outcome?: ModelOutcome<Output>) =>
       this.lock.run(async () => {
-        if (!this.isCurrent(this[key], work)) return;
+        if (!isCurrent()) return;
         try {
           if (!outcome) {
             this.deps.fail(this.id, "context");
           } else if (outcome.ok) {
             await accept(forRecord(outcome.text));
-            if (this.isCurrent(this[key], work)) this.modelServed(kind, outcome.text);
+            if (isCurrent()) this.modelServed(kind, outcome.text);
           } else {
             this.modelFailed(kind, outcome.attempts);
           }
         } catch {
           this.deps.fail(this.id, "context");
         } finally {
-          if (this.isCurrent(this[key], work)) this.setSlot(key, IDLE);
+          if (isCurrent()) this.setSlot(key, IDLE);
           work.settle();
         }
       });
     setImmediate(() => {
-      if (!this.isCurrent(this[key], work)) return;
+      if (!isCurrent()) return;
       void Promise.resolve()
         .then(prepare)
-        .then((request) =>
-          this.isCurrent(this[key], work) ? invoke(port, request, work.abort.signal) : undefined,
-        )
+        .then((request) => (isCurrent() ? invoke(port, request, work.abort.signal) : undefined))
         .then(finish, () => finish());
     });
   }
@@ -1170,22 +1208,21 @@ export class Session {
     try {
       const priorTitle = await this.title();
       for (let i = 0; i < batches.length; i += BLOCKING_CONCURRENCY) {
-        if (!this.isCurrent(this.observation, work)) return;
+        if (!this.isCurrent("observation", work)) return;
         const results = await Promise.all(
           batches.slice(i, i + BLOCKING_CONCURRENCY).map(async ({ request, chunk }) => {
             const outcome = await invoke(plan.port, { ...request, priorTitle }, work.abort.signal);
-            if (outcome.ok && this.isCurrent(this.observation, work)) {
+            if (outcome.ok && this.isCurrent("observation", work)) {
               this.deps.served(this.id, "block", outcome.text);
             }
             return { chunk, outcome };
           }),
         );
-        if (!this.isCurrent(this.observation, work)) return;
+        if (!this.isCurrent("observation", work)) return;
         for (const { chunk, outcome } of results) {
           if (!outcome.ok) {
             await this.lock.run(() => {
-              if (this.isCurrent(this.observation, work))
-                this.modelFailed("block", outcome.attempts);
+              if (this.isCurrent("observation", work)) this.modelFailed("block", outcome.attempts);
             });
             return;
           }
@@ -1193,9 +1230,9 @@ export class Session {
         }
       }
       await this.lock.run(async () => {
-        if (!this.isCurrent(this.observation, work)) return;
+        if (!this.isCurrent("observation", work)) return;
         for (const chunk of chunks) {
-          if (!this.isCurrent(this.observation, work)) return;
+          if (!this.isCurrent("observation", work)) return;
           await this.commit({ kind: "buffer", chunk });
         }
         const { engine } = await this.deps.store.read(this.id);
@@ -1205,7 +1242,7 @@ export class Session {
       });
     } finally {
       await this.lock.run(() => {
-        if (this.isCurrent(this.observation, work)) this.retire("observation");
+        if (this.isCurrent("observation", work)) this.retire("observation");
       });
     }
   }
@@ -1230,9 +1267,10 @@ export class Session {
             "reflect",
             port,
             () => request,
-            (text) => {
-              this.reflected = { ...text, ...candidate };
-              return undefined;
+            async (text) => {
+              const result = { ...text, ...candidate };
+              const { section } = await this.deps.store.read(this.id);
+              if (!this.disposed && reflectionIsLive(result, section)) this.reflected = result;
             },
           );
         } else if (action === "sync" && this.reflection.kind !== "block") {
@@ -1261,10 +1299,10 @@ export class Session {
     if (!sync) return;
     const { request, candidate, work } = sync;
     try {
-      if (!this.isCurrent(this.reflection, work)) return;
+      if (!this.isCurrent("reflection", work)) return;
       const outcome = await invoke(decision.port, request, work.abort.signal);
       await this.lock.run(async () => {
-        if (!this.isCurrent(this.reflection, work)) return;
+        if (!this.isCurrent("reflection", work)) return;
         if (outcome.ok) {
           await this.commit({
             kind: "reflect",
@@ -1278,7 +1316,7 @@ export class Session {
       });
     } finally {
       await this.lock.run(() => {
-        if (this.isCurrent(this.reflection, work)) this.retire("reflection");
+        if (this.isCurrent("reflection", work)) this.retire("reflection");
       });
     }
   }

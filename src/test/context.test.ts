@@ -1494,37 +1494,82 @@ test("B60/B57: a status read after a move does not consume the next hook's store
   await f.dispose();
 });
 
-test("B28: shrinking history after a reflection finishes prevents its publication", async () => {
-  const pending = Promise.withResolvers<ObservationText>();
-  const reflect = vi.fn(() => pending.promise);
+test("B28: a held buffered reflection survives compaction and activates at ≥40k", async () => {
+  const reflect = vi.fn(async (_: ReflectInput) => ({
+    observations: "Consolidated before compaction",
+    observationTokens: 5_000,
+  }));
   const f = fixture({ reflector: { available: () => true, run: reflect } });
-  const control = fixture({ host: { rows: async () => f.rows }, store: () => f.store });
+  const ask = f.user(bulk(6_000));
+  const old = f.assistant();
+  const newer = f.user("Continue");
+  await f.buffer("first", [ask, old], 6_100, 21_000);
+  await f.send({ model: OTHER });
+  await flushWork();
+  expect(reflect.mock.calls.map(([input]) => input.mode)).toEqual(["buffer"]);
+
+  const middle = f.assistant(bulk(5_000));
+  const keep = f.user("Retain this request");
+  await f.buffer("second", [newer, middle], 5_100, 19_000);
+  f.advance(10);
+  const result = await f.compact("checkpoint", { messages: f.raw.slice(2) });
+  expect(result?.metadata?.keepID).toBe(keep);
+  expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+  await f.send();
+  await flushWork();
+  expect.soft(reflect).toHaveBeenCalledTimes(1);
+
+  f.finishCompaction("checkpoint", result?.metadata);
+  f.user("After compaction");
+  const projected = await f.send();
+  expect(f.store.records(SID)).toContainEqual(
+    expect.objectContaining({ kind: "activation", trigger: "compaction", chunkIds: ["second"] }),
+  );
+  expect(f.store.records(SID).at(-1)).toMatchObject({
+    kind: "reflection",
+    foldedChunkIds: ["first"],
+  });
+  expect(bytes(projected.messages)[0]).toContain("Consolidated before compaction");
+  await flushWork();
+  expect(reflect).toHaveBeenCalledTimes(1);
+});
+
+test("B28: an in-flight buffered reflection survives a transcript shrink and is published when live", async () => {
+  const pending = Promise.withResolvers<ObservationText>();
+  const reflect = vi
+    .fn(async (_: ReflectInput & { signal: AbortSignal }) => ({
+      observations: "Replacement reflection",
+      observationTokens: 5_000,
+    }))
+    .mockImplementationOnce(() => pending.promise);
+  const f = fixture({ reflector: { available: () => true, run: reflect } });
   try {
     const ask = f.user(bulk(6_000));
-    const removed = f.assistant();
+    const hidden = f.assistant();
     const newer = f.user("continue");
-    await f.buffer("first", [ask, removed], 6_100, 20_100);
+    await f.buffer("first", [ask, hidden], 6_100, 20_100);
     const first = await f.send({ model: OTHER });
     await flushWork();
-    expect(reflect).toHaveBeenCalledTimes(1);
-    pending.resolve({ observations: "Consolidated history", observationTokens: 5_000 });
-    await flushWork();
+    expect(reflect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: "buffer" }));
 
     f.raw.splice(1, 1);
     expect(bytes((await f.send({ model: OTHER })).messages)).toEqual(bytes(first.messages));
+    expect.soft(reflect.mock.calls[0]?.[0].signal.aborted).toBe(false);
+    pending.resolve({ observations: "Consolidated in flight", observationTokens: 5_000 });
+    await flushWork();
 
     const middle = f.assistant(bulk(6_000));
     f.user("next");
     await f.buffer("second", [newer, middle], 6_100, 20_100);
-    const expected = await control.send({ model: OTHER, messages: f.raw.slice() });
-    const records = f.store.records(SID);
-    expect(records.at(-1)).toMatchObject({ kind: "activation", chunkIds: ["second"] });
     const projected = await f.send({ model: OTHER });
-    expect(f.store.records(SID)).toEqual(records);
-    expect(bytes(projected.messages)).toEqual(bytes(expected.messages));
+    expect(f.store.records(SID).at(-1)).toMatchObject({
+      kind: "reflection",
+      foldedChunkIds: ["first"],
+    });
+    expect(bytes(projected.messages)[0]).toContain("Consolidated in flight");
+    expect(reflect).toHaveBeenCalledTimes(1);
   } finally {
-    f.dispose();
-    control.dispose();
+    await f.dispose();
   }
 });
 
