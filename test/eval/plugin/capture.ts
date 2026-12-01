@@ -114,6 +114,22 @@ export function capture(phase: Phase): Plugin.Plugin {
         },
         openai,
       );
+      const events = new AbortController();
+      const deltas = (async () => {
+        for await (const { type, data } of ctx.event.subscribe({
+          types: ["session.compaction.delta"],
+          signal: events.signal,
+        })) {
+          if (type === "session.compaction.delta")
+            emit("compaction-deltas", { type, sessionID: data.sessionID });
+        }
+      })().catch(() => {
+        if (!events.signal.aborted) emit("compaction-deltas", { type: "capture-error" });
+      });
+      return async () => {
+        events.abort();
+        await deltas;
+      };
     },
   };
 }

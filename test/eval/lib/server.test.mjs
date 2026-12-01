@@ -69,7 +69,7 @@ const server = createServer(async (request, response) => {
   } }));
 });
 server.listen(0, "127.0.0.1", () => console.log("server listening on http://127.0.0.1:" + server.address().port));
-process.once("SIGTERM", () => server.close());
+process.once("SIGTERM", () => server.close(() => process.exit(143)));
 `,
       { mode: 0o700 },
     );
@@ -119,6 +119,28 @@ test("records each forced HTTP 500 without a provider or a credential", async ()
     expect(statSync(join(dir, "stub.jsonl")).mode & 0o777).toBe(0o600);
   } finally {
     await stub?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reports an unsolicited exit from a ready OpenCode process as a crash", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "om-eval-crash-"));
+  let host;
+  try {
+    writeFileSync(
+      join(dir, "opencode"),
+      `#!${process.execPath}
+const { createServer } = require("node:http");
+const server = createServer(() => process.exit(42));
+server.listen(0, "127.0.0.1", () => console.log("server listening on http://127.0.0.1:" + server.address().port));
+`,
+      { mode: 0o700 },
+    );
+    host = await startServer({ dir, project: dir, config: dir, env: { PATH: dir } });
+    await expect(host.api("GET", "/")).rejects.toThrow();
+    await expect(host.stop()).rejects.toMatchObject({ productCrash: { code: 42, signal: null } });
+  } finally {
+    await host?.stop().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   }
 });

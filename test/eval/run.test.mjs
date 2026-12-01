@@ -116,19 +116,20 @@ test("keeps the full trial counts distinct from the smoke", () => {
   expect(count("RULE", "claude-agent").map(({ trials }) => trials)).toEqual([6]);
 });
 
-test("records a wave before holding later evidence at a predicate checkpoint", async () => {
+test.each([true, false])("only a product crash stops later waves (%s)", async (productCrash) => {
   const sent = [];
   const outcomes = await runWaves(
     { ok: true },
-    [[{ id: "lt" }], [{ id: "h" }]],
+    [[{ id: "lat" }], [{ id: "lt" }], [{ id: "h" }], [{ id: "rule" }]],
     (job) => {
       sent.push(job.id);
-      return { status: "failed" };
+      return job.id === "lt" ? { status: "failed", productCrash } : { status: "passed" };
     },
-    (wave, all) => wave[0].lane === "lt" && all.length === 1,
+    (wave) => wave[0].lane === "lt",
   );
-  expect(sent).toEqual(["lt"]);
-  expect(outcomes.map(({ lane }) => lane)).toEqual(["lt"]);
+  const expected = productCrash ? ["lat", "lt"] : ["lat", "lt", "h", "rule"];
+  expect(sent).toEqual(expected);
+  expect(outcomes.map(({ lane }) => lane)).toEqual(expected);
 });
 
 test("writes private reports with preflight and graded lane numbers", () => {
@@ -159,6 +160,53 @@ test("writes private reports with preflight and graded lane numbers", () => {
     );
     for (const file of ["summary.json", "report.md"])
       expect(statSync(join(dir, file)).mode & 0o777).toBe(0o600);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reports unattributable Claude sync and cites the independent switch evidence", () => {
+  const dir = mkdtempSync(join(tmpdir(), "om-eval-report-full-"));
+  try {
+    const load = { oneMinute: 1, cpuCount: 8 };
+    writeReport(dir, {
+      head: "test",
+      mode: "full",
+      preflight: { ok: true },
+      load: { start: load, end: load },
+      outcomes: [
+        {
+          lane: "LT-claude",
+          status: "ungraded",
+          evidence: "lane",
+          grades: {
+            a: {
+              ok: null,
+              distinctIDs: 2,
+              budget: 2,
+              steadyTransitions: 1,
+              failures: [],
+              unattributable: 1,
+            },
+            c: {
+              ok: true,
+              summarizerSends: 0,
+              completed: 1,
+              unmatched: [],
+              missingTriggers: [],
+              providerSwitchFired: false,
+            },
+          },
+        },
+      ],
+    });
+    const rows = JSON.parse(readFileSync(join(dir, "summary.json"), "utf8")).predicate;
+    expect(rows).toContainEqual(
+      expect.objectContaining({ provider: "claude-agent", item: "a", verdict: "unattributable" }),
+    );
+    const report = readFileSync(join(dir, "report.md"), "utf8");
+    expect(report).toContain("1 unattributable");
+    expect(report).toContain("LT switch did not fire; see Phase 5 L12 (stub small-window switch)");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -117,7 +117,7 @@ export function joinOpenAI({ sessionID, post, requests, wire, received, rows, ch
   });
 }
 
-export function joinClaude({ samples, changes, rows }) {
+export function joinClaude({ samples, changes, rows, primary }) {
   const timeline = [
     ...changes,
     ...rows
@@ -125,10 +125,38 @@ export function joinClaude({ samples, changes, rows }) {
       .map(({ time }) => ({ kind: "compaction", at: time.created })),
   ];
   const present = samples.filter(({ record }) => record !== null);
-  return present.map((sample, index) => ({
-    record: sample.record,
-    boundaries: index ? crossed(timeline, present[index - 1].at, sample.at) : [],
-  }));
+  const requests = primary.toSorted((a, b) => a.at - b.at);
+  let previousRequest = -1;
+  return present.map((sample, index) => {
+    const request = requests.findLastIndex(({ at }) => at <= sample.at);
+    const start = requests[request]?.at;
+    const previous = present[index - 1];
+    const since = sample.since ?? previous?.at;
+    const changed = previous && previous.record.claudeSessionID !== sample.record.claudeSessionID;
+    const budgetBoundaries =
+      index && request > previousRequest && previousRequest >= 0
+        ? crossed(timeline, requests[previousRequest].at, start)
+        : [];
+    const boundaries =
+      changed && request > 0
+        ? crossed(timeline, requests[request - 1].at, start)
+        : budgetBoundaries;
+    const unattributable = Boolean(
+      changed &&
+        (request < 1 ||
+          since <= start ||
+          requests[request - 1].at === start ||
+          crossed(timeline, start, sample.at).some((kind) => claudeBoundaries.has(kind))),
+    );
+    previousRequest = request;
+    return {
+      record: sample.record,
+      boundaries,
+      budgetBoundaries,
+      requestCall: requests[request]?.call,
+      unattributable,
+    };
+  });
 }
 
 export function gradeCheckpointRows(rows, sessionID, switchedAt = Infinity) {
@@ -145,3 +173,5 @@ export function gradeCheckpointRows(rows, sessionID, switchedAt = Infinity) {
             : "auto",
     }));
 }
+
+import { claudeBoundaries } from "./claude-sync.mjs";

@@ -38,14 +38,15 @@ export function planWaves(mode) {
   ];
 }
 
-export async function runWaves(preflight, waves, launch, checkpoint = () => false) {
+export async function runWaves(preflight, waves, launch, checkpoint = () => {}) {
   if (!preflight.ok) return [];
   const outcomes = [];
   for (const wave of waves) {
     const jobs = new Map(wave.map((job) => [job.id, job]));
     const results = await runLanePool([...jobs.keys()], (id) => launch(jobs.get(id)));
     outcomes.push(...results);
-    if (await checkpoint(results, outcomes)) break;
+    await checkpoint(results, outcomes);
+    if (results.some(({ productCrash }) => productCrash)) break;
   }
   return outcomes;
 }

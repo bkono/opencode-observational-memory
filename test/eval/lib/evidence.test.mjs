@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { gradeClaude } from "../grade/a.mjs";
 import {
   contextPairs,
   finalText,
@@ -92,11 +93,76 @@ test("uses only the requested turn and separates manual and switch checkpoints",
   expect(
     joinClaude({
       samples: [
-        { at: 1, record },
+        { at: 1.75, record },
         { at: 6, record },
       ],
       changes: [],
       rows: checkpoints,
+      primary: [{ at: 1.5 }, { at: 5.5 }],
     })[1].boundaries,
-  ).toEqual(["compaction", "compaction"]);
+  ).toEqual(["compaction"]);
+});
+
+test.each([
+  ["unattributable", 19, [{ at: 18, kind: "activation" }], null],
+  ["fresh-or-changed", 21, [{ at: 18, kind: "activation" }], true],
+  ["fresh-or-changed", 21, [], false],
+  ["unattributable", 21, [{ at: 21.5, kind: "activation" }], null],
+])(
+  "attributes Claude native IDs using capture-post timestamps (%s)",
+  (kind, since, changes, ok) => {
+    const record = (claudeSessionID, ...hashes) => ({
+      claudeSessionID,
+      history: hashes.map((hash) => ({ hash })),
+    });
+
+    const joined = joinClaude({
+      samples: [
+        { at: 5, record: record("first", "a") },
+        { at: 15, since: 14, record: record("first", "a", "b") },
+        { at: 25, since, record: record("second", "c") },
+      ],
+      changes,
+      rows: [],
+      primary: [
+        { at: 0, call: 1 },
+        { at: 10, call: 2 },
+        { at: 20, call: 3 },
+      ],
+    });
+    const grade = gradeClaude(joined);
+    expect(joined[2].requestCall).toBe(3);
+    expect(grade).toMatchObject({
+      ok,
+      transitions: ["initial", "continue-or-catch-up", kind],
+      unattributable: kind === "unattributable" ? 1 : 0,
+    });
+  },
+);
+
+test("a late poll with the old Claude ID does not erase the next request's activation", () => {
+  const record = (claudeSessionID, ...hashes) => ({
+    claudeSessionID,
+    history: hashes.map((hash) => ({ hash })),
+  });
+  const joined = joinClaude({
+    samples: [
+      { at: 5, record: record("first", "a") },
+      { at: 22, since: 21, record: record("first", "a", "late") },
+      { at: 30, since: 29, record: record("second", "new") },
+    ],
+    changes: [{ at: 18, kind: "activation" }],
+    rows: [],
+    primary: [
+      { at: 0, call: 1 },
+      { at: 10, call: 2 },
+      { at: 20, call: 3 },
+    ],
+  });
+  expect(joined[2]).toMatchObject({
+    requestCall: 3,
+    boundaries: ["activation"],
+    unattributable: false,
+  });
+  expect(gradeClaude(joined)).toMatchObject({ budget: 2, failures: [], unattributable: 0 });
 });

@@ -54,7 +54,12 @@ export async function runAttempts({ job, out, run, retry }) {
     try {
       result = await run(root);
     } catch (error) {
-      result = { status: "failed", reason: String(error), providerError: error.providerError };
+      result = {
+        status: "failed",
+        reason: String(error),
+        providerError: error.providerError,
+        productCrash: error.productCrash,
+      };
     }
     const transient = isTransientProvider(result.providerError);
     const attempt = {
@@ -68,7 +73,7 @@ export async function runAttempts({ job, out, run, retry }) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeJson(dir, "attempt", attempt);
     attempts.push(attempt);
-    if (!retry || !transient || number === 2) break;
+    if (!retry || result.productCrash || !transient || number === 2) break;
     console.log(`Retrying ${job.id} once after a transient provider error`);
   }
   return { ...attempts.at(-1), om: job.om, provider: job.model?.providerID, attempts };

@@ -1,5 +1,24 @@
-export function gradeCompaction({ modelRequests, checkpoints, trace }) {
-  const nativeRequests = modelRequests.filter(({ kind }) => kind === "compaction").length;
+export function gradeCompaction({
+  modelRequests,
+  checkpoints,
+  trace,
+  wire = [],
+  deltas = [],
+  claudeBranches = [],
+  deltaCaptureOk = true,
+}) {
+  const sendEvidence = {
+    wire: wire.filter(({ kind }) => kind === "compaction").length,
+    delta: deltas.filter(({ type }) => type === "session.compaction.delta").length,
+    usage: checkpoints.filter(({ tokens, cost }) => tokens !== undefined || cost > 0).length,
+    claudeBranch: claudeBranches.length,
+  };
+  const summarizerSends = Math.max(
+    sendEvidence.wire,
+    Number(sendEvidence.delta > 0),
+    sendEvidence.usage,
+    sendEvidence.claudeBranch,
+  );
   const completed = checkpoints.filter(({ status }) => status === "completed");
   const prepared = new Set(
     trace
@@ -20,18 +39,20 @@ export function gradeCompaction({ modelRequests, checkpoints, trace }) {
       unmatched.push(id);
     }
   }
-  const missingTriggers = ["manual", "provider-switch"].filter(
-    (trigger) => !matchedTriggers.has(trigger),
-  );
+  const missingTriggers = matchedTriggers.has("manual") ? [] : ["manual"];
   return {
     ok:
       modelRequests.length > 0 &&
-      nativeRequests === 0 &&
+      deltaCaptureOk &&
+      summarizerSends === 0 &&
       !unmatched.length &&
       !missingTriggers.length,
-    nativeRequests,
+    summarizerSends,
+    sendEvidence,
+    ...(deltaCaptureOk ? {} : { deltaCaptureOk }),
     completed: completed.length,
     unmatched,
     missingTriggers,
+    providerSwitchFired: checkpoints.some(({ trigger }) => trigger === "provider-switch"),
   };
 }

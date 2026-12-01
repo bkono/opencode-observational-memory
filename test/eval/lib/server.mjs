@@ -92,6 +92,9 @@ export async function startServer({ dir, project, config, env = {} }) {
   }
   const ready = Promise.withResolvers();
   let startup = "";
+  let stopping;
+  let forced = false;
+  let productCrash;
   const capture = (chunk) => {
     try {
       writeSync(fd, chunk);
@@ -109,6 +112,15 @@ export async function startServer({ dir, project, config, env = {} }) {
   child.stdout.on("data", capture);
   child.stderr.on("data", capture);
   child.once("error", ready.reject);
+  child.once("exit", (code, signal) => {
+    const expected =
+      stopping &&
+      (code === 0 ||
+        code === 143 ||
+        signal === "SIGTERM" ||
+        (forced && (code === 137 || signal === "SIGKILL")));
+    if (startup === undefined && !expected) productCrash = { code, signal };
+  });
   const closed = new Promise((resolve) => {
     child.once("close", (code, signal) => {
       closeSync(fd);
@@ -116,7 +128,6 @@ export async function startServer({ dir, project, config, env = {} }) {
       resolve();
     });
   });
-  let stopping;
   function stop() {
     stopping ??= (async () => {
       child.kill("SIGTERM");
@@ -125,6 +136,7 @@ export async function startServer({ dir, project, config, env = {} }) {
         delay(15_000, false, { ref: false }),
       ]);
       if (!graceful) {
+        forced = true;
         child.kill("SIGKILL");
         await closed;
       }
@@ -135,7 +147,20 @@ export async function startServer({ dir, project, config, env = {} }) {
   const timer = setTimeout(() => ready.reject(new Error("Server startup timed out")), 30_000);
   timer.unref();
   try {
-    return { api: apiFor(await ready.promise, password), stop };
+    const url = await ready.promise;
+    return {
+      api: apiFor(url, password),
+      async stop() {
+        const graceful = await stop();
+        if (productCrash) {
+          const { code, signal } = productCrash;
+          throw Object.assign(new Error(`OpenCode exited unexpectedly (${signal ?? code})`), {
+            productCrash,
+          });
+        }
+        return graceful;
+      },
+    };
   } catch (error) {
     await stop();
     throw error;

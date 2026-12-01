@@ -26,18 +26,22 @@ function predicate(summary) {
           a: () =>
             provider === "openai"
               ? `${grade.compared} stable pairs; ${grade.continuations} continuations; ${grade.failures.length} violations`
-              : `${grade.distinctIDs} native IDs, budget ${grade.budget}; ${grade.steadyTransitions} steady transitions; ${grade.failures.length} violations`,
+              : `${grade.distinctIDs} native IDs, budget ${grade.budget}; ${grade.steadyTransitions} steady transitions; ${grade.failures.length} violations; ${grade.unattributable} unattributable`,
           b: () =>
             `${grade.measured} hooks; p50/p95/max ${[grade.p50, grade.p95, grade.max].map((value) => value?.toFixed(2) ?? "n/a").join("/")} ms; ${grade.blockedBelowBackstop.length} blocking`,
           c: () =>
-            `${grade.nativeRequests} native requests; ${grade.completed} checkpoints; ${grade.unmatched.length} unmatched; ${grade.missingTriggers.join(", ") || "no missing triggers"}`,
+            `at least ${grade.summarizerSends} summarizer sends; ${grade.completed} checkpoints; ${grade.unmatched.length} unmatched${grade.missingTriggers.length ? "; missing manual checkpoint" : ""}${grade.deltaCaptureOk === false ? "; delta capture failed" : ""}; LT switch ${grade.providerSwitchFired ? "fired" : "did not fire"}; see Phase 5 L12 (stub small-window switch)`,
           d: () => `${grade.requests} child requests; ${grade.failures.length} violations`,
           e: () => grade.failures.join(", ") || "Fork/revert SHA, records, and recall matched",
           f: () =>
             `LT correct ${grade.correct}; ${grade.recalls} recalls; ${grade.sourceReads} source reads`,
           g: () => `${grade.calls} OM calls; ${grade.disallowed.length} disallowed`,
         }[item]();
-        row = { verdict: verdict(grade.ok), numbers, evidence };
+        row = {
+          verdict: grade.ok === null ? "unattributable" : verdict(grade.ok),
+          numbers,
+          evidence,
+        };
       }
       if (item === "f" && summary.campaign?.recalls.rates[provider]) {
         const rate = summary.campaign.recalls.rates[provider];
@@ -153,7 +157,7 @@ export function writeReport(out, summary) {
       ? []
       : [`Wall time: ${(summary.wallMs / 1_000).toFixed(1)} s.`]),
     ...(summary.hold?.length
-      ? [`Campaign stopped for predicate triage after ${summary.hold.join(", ")}.`]
+      ? [`Campaign stopped after an unexpected OpenCode exit in ${summary.hold.join(", ")}.`]
       : []),
     "",
     ...rows,
@@ -176,6 +180,7 @@ export function writeReport(out, summary) {
                 "## LAT",
                 stat("Real sessions", latency),
                 stat("Synthetic attachments", latency.synthetic),
+                `Decision arm: ${latency.decisionArm ?? "none"}.`,
               ].filter(Boolean)
             : []),
         ]

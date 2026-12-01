@@ -162,8 +162,13 @@ export default {
       const { model } = request;
       const ref =
         model && `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`;
+      const estimatedInputTokens =
+        kind === "reflect" ? estimateTokenCount(request.prompt) : undefined;
       const started = performance.now();
-      function record(ok: boolean, tag?: unknown) {
+      const describe = (reason: unknown) =>
+        reason instanceof Error ? { name: reason.name, message: reason.message } : String(reason);
+      function record(ok: boolean, error?: unknown) {
+        const signal = options?.signal;
         emit({
           event: "generate",
           sessionID: call?.sessionID,
@@ -171,8 +176,11 @@ export default {
           kind,
           model: ref,
           blocked,
-          ok,
-          tag,
+          ok: ok && !signal?.aborted,
+          tag: error && typeof error === "object" && "_tag" in error ? error._tag : undefined,
+          estimatedInputTokens,
+          failure: ok ? undefined : describe(error),
+          abortReason: signal?.aborted ? describe(signal.reason) : undefined,
           ms: performance.now() - started,
         });
       }
@@ -181,10 +189,7 @@ export default {
         record(true);
         return value;
       } catch (error) {
-        record(
-          false,
-          error && typeof error === "object" && "_tag" in error ? error._tag : undefined,
-        );
+        record(false, error);
         throw error;
       }
     };

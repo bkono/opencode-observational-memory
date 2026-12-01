@@ -38,18 +38,13 @@ async function seedAttachments(copy, sessionID) {
     const at = Date.now();
     db.exec("BEGIN");
     for (let index = 0; index < 32; index++) {
+      const created = at + index;
       const row = {
+        time: { created },
         text: "Eval attachment",
         files: [{ data, mime: "text/plain", source: { type: "inline" } }],
       };
-      write.run(
-        `msg_${randomUUID()}`,
-        sessionID,
-        index + 1,
-        at + index,
-        at + index,
-        JSON.stringify(row),
-      );
+      write.run(`msg_${randomUUID()}`, sessionID, index + 1, created, created, JSON.stringify(row));
     }
     db.exec("COMMIT");
   } finally {
@@ -70,6 +65,7 @@ export default async function runLatency({ out, job }) {
   const actual = [];
   let host;
   let failure;
+  let useSynthetic = false;
   try {
     execFileSync("sqlite3", [
       "-readonly",
@@ -110,7 +106,8 @@ export default async function runLatency({ out, job }) {
         if (!repeat && sample.attachmentBytes > MiB) large++;
       }
     }
-    if (!job.smoke && large < 5) {
+    useSynthetic = !job.smoke && large < 5;
+    if (useSynthetic) {
       const { id } = await host.api("POST", "/api/session", {
         title: "Synthetic latency attachments",
         location: { directory: project },
@@ -131,21 +128,39 @@ export default async function runLatency({ out, job }) {
         ? `Latency API returned HTTP ${error.status}`
         : "Latency setup or measurement failed";
   } finally {
-    await host?.stop();
-    rmSync(scratch, { recursive: true, force: true });
+    try {
+      await host?.stop();
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   }
   const method = "plugin session.context";
   const grade = gradeLatency(actual);
-  if (job.smoke) grade.needsRowEvents = null;
   const syntheticGrade = synthetic.length ? gradeLatency(synthetic) : undefined;
+  const decisionArm = job.smoke || failure ? null : useSynthetic ? "synthetic" : "real";
+  const needsRowEvents =
+    decisionArm === "synthetic"
+      ? syntheticGrade.needsRowEvents
+      : decisionArm === "real"
+        ? grade.needsRowEvents
+        : null;
   writeJson(dir, "samples", { method, actual, synthetic });
-  writeJson(dir, "grade-lat", { method, grade, synthetic: syntheticGrade, failure });
+  writeJson(dir, "grade-lat", {
+    method,
+    grade,
+    synthetic: syntheticGrade,
+    decisionArm,
+    needsRowEvents,
+    failure,
+  });
   const ok =
     !failure && grade.samples > 0 && grade.rejected === 0 && (!job.smoke || actual[0].rows > 0);
   return {
     status: ok ? "passed" : "failed",
     method,
     ...grade,
+    decisionArm,
+    needsRowEvents,
     point: job.smoke ? actual[0] : undefined,
     synthetic: syntheticGrade,
     reason: failure,

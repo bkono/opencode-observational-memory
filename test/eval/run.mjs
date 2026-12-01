@@ -116,17 +116,7 @@ async function run() {
       },
       (results, completed) => {
         writeJson(out, "progress", { head, outcomes: completed });
-        if (mode !== "full") return false;
-        hold = results
-          .filter(
-            ({ lane, status, grades = {} }) =>
-              lane.startsWith("LT-") &&
-              status !== "passed" &&
-              (!Object.keys(grades).length ||
-                ["a", "b", "c", "d", "e", "g"].some((item) => grades[item]?.ok !== true)),
-          )
-          .map(({ lane }) => lane);
-        return hold.length > 0;
+        hold = results.filter(({ productCrash }) => productCrash).map(({ lane }) => lane);
       },
     );
   } finally {

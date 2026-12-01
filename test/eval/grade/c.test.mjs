@@ -11,16 +11,18 @@ const checkpoint = (trigger, preparation) => ({
 const prepared = (id, sessionID = "owner") => ({ event: "prepared", id, sessionID });
 const checkpoints = [checkpoint("manual", "p1"), checkpoint("provider-switch", "p2")];
 
-test("requires both completed checkpoints to match session-scoped prepared events", () => {
+test("requires every completed checkpoint to match a session-scoped preparation", () => {
   const modelRequests = [{ kind: "primary" }, { kind: "title" }];
   expect(
     gradeCompaction({ modelRequests, checkpoints, trace: [prepared("p1"), prepared("p2")] }),
   ).toEqual({
     ok: true,
-    nativeRequests: 0,
+    summarizerSends: 0,
+    sendEvidence: { wire: 0, delta: 0, usage: 0, claudeBranch: 0 },
     completed: 2,
     unmatched: [],
     missingTriggers: [],
+    providerSwitchFired: true,
   });
   expect(
     gradeCompaction({
@@ -31,16 +33,40 @@ test("requires both completed checkpoints to match session-scoped prepared event
   ).toMatchObject({
     ok: false,
     unmatched: ["provider-switch"],
-    missingTriggers: ["provider-switch"],
+    missingTriggers: [],
   });
 });
 
-test("rejects native requests even if the prepared evidence is complete", () => {
+test("a compaction request hook without a send passes with just the manual checkpoint", () => {
   expect(
     gradeCompaction({
       modelRequests: [{ kind: "compaction" }],
+      checkpoints: checkpoints.slice(0, 1),
+      trace: [prepared("p1")],
+    }),
+  ).toMatchObject({ ok: true, summarizerSends: 0, providerSwitchFired: false });
+});
+
+test.each([
+  ["delta", { deltas: [{ type: "session.compaction.delta" }] }],
+  [
+    "wire",
+    {
+      wire: [
+        { kind: "compaction", transport: "http" },
+        { kind: "compaction", transport: "ws" },
+      ],
+    },
+  ],
+  ["usage", { checkpoints: [{ ...checkpoints[0], tokens: { input: 1 } }, checkpoints[1]] }],
+  ["claudeBranch", { claudeBranches: [{ compaction: true }] }],
+])("rejects %s send evidence even with matched OM preparations", (source, evidence) => {
+  expect(
+    gradeCompaction({
+      modelRequests: [{ kind: "primary" }],
       checkpoints,
       trace: [prepared("p1"), prepared("p2")],
+      ...evidence,
     }),
-  ).toMatchObject({ ok: false, nativeRequests: 1 });
+  ).toMatchObject({ ok: false, summarizerSends: source === "wire" ? 2 : 1 });
 });

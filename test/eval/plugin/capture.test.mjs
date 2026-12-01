@@ -10,6 +10,15 @@ test("captures pre and post context and OpenAI wire data without modifying reque
   vi.stubEnv("OPENCODE_OM_EVAL_CAPTURE_DIR", dir);
   const hooks = new Map();
   const context = {
+    event: {
+      async *subscribe({ types }) {
+        expect(types).toEqual(["session.compaction.delta"]);
+        yield {
+          type: "session.compaction.delta",
+          data: { sessionID: "synthetic", text: "private" },
+        };
+      },
+    },
     session: {
       async hook(name, handle, { providerID } = {}) {
         const list = hooks.get(name) ?? [];
@@ -39,7 +48,7 @@ test("captures pre and post context and OpenAI wire data without modifying reque
     await context.session.hook("context", (event) => {
       if (event.agent === "build") event.messages.push({ role: "user", content: "added" });
     });
-    await post.setup(context);
+    const cleanup = await post.setup(context);
     const input = {
       ...scope,
       system: [],
@@ -84,6 +93,11 @@ test("captures pre and post context and OpenAI wire data without modifying reque
     ]);
     expect(rows("model-requests")).toMatchObject([{ ...scope, kind: "compaction", call: 2 }]);
     expect(rows("model-requests")[0]).not.toHaveProperty("headers");
+    await cleanup();
+    expect(rows("compaction-deltas")).toMatchObject([
+      { type: "session.compaction.delta", sessionID: "synthetic" },
+    ]);
+    expect(rows("compaction-deltas")[0]).not.toHaveProperty("text");
     expect(statSync(join(dir, "wire.jsonl")).mode & 0o777).toBe(0o600);
   } finally {
     vi.unstubAllEnvs();

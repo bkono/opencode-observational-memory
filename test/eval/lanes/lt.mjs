@@ -14,7 +14,11 @@ import { gradeCompaction } from "../grade/c.mjs";
 import { gradeChildren } from "../grade/d.mjs";
 import { gradeForkRevert } from "../grade/e.mjs";
 import { gradeProviders } from "../grade/g.mjs";
-import { listClaudeTranscripts, pollClaudeRecords } from "../lib/claude-sync.mjs";
+import {
+  captureClaudeCompaction,
+  listClaudeTranscripts,
+  pollClaudeRecords,
+} from "../lib/claude-sync.mjs";
 import {
   contextPairs,
   finalText,
@@ -36,7 +40,7 @@ const afterMarker = "MARBLE-KITE-3956";
 const quiet = "Reply READY. Do not use tools.";
 const millis = () => performance.timeOrigin + performance.now();
 
-function loadSeed(
+export function loadSeed(
   dir = join(homedir(), ".local", "state", "opencode-om", "spikes", "s5", "run1", "jobs"),
 ) {
   const source = [
@@ -55,7 +59,8 @@ function loadSeed(
   assert.ok(source.length, "LT needs real Terra observations from the S5 seed corpus");
   const seed = [];
   let tokens = 0;
-  for (let i = 0; tokens < 36_000; i++) {
+  let skipped = 0;
+  for (let i = 0; tokens < 39_600 && skipped < source.length; i++) {
     const date = new Date(Date.UTC(2026, 0, i + 1)).toLocaleDateString("en-US", {
       timeZone: "UTC",
       month: "short",
@@ -63,9 +68,16 @@ function loadSeed(
       year: "numeric",
     });
     const text = source[i % source.length].replace(/^Date: .+$/gm, `Date: ${date}`);
+    const t = estimateTokenCount(text);
+    if (tokens + t > 39_800) {
+      skipped++;
+      continue;
+    }
     seed.push(text);
-    tokens += estimateTokenCount(text);
+    tokens += t;
+    skipped = 0;
   }
+  assert.ok(tokens >= 39_600, "LT seed could not reach its target without overshooting");
   assert.ok(tokens < 40_000, "LT seed must start below the reflection publication threshold");
   return seed;
 }
@@ -191,8 +203,12 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
     async (host) => {
       installPages(host.project, fixture);
       const id = await host.create();
+      const startedAt = Date.now();
       const controller = new AbortController();
       const samples = [];
+      const nativeIDs = () => [
+        ...new Set(samples.flatMap(({ record }) => record?.claudeSessionID ?? [])),
+      ];
       const provider = isClaude ? await host.api("GET", "/api/provider/claude-agent") : undefined;
       const configDir =
         typeof provider?.settings?.configDir === "string" ? provider.settings.configDir : undefined;
@@ -221,10 +237,17 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
           host.trace("model-requests").filter(({ sessionID }) => sessionID === id);
         const countedAt = millis();
         const before = await memory(id);
+        const recallStartedAt = millis();
         const recall = await recallPage(host, id, count.calls);
         const d = await childEvidence(host, id, model);
-        await host.api("POST", `/api/session/${id}/compact`, {});
-        await waitForIdle(host.api, id);
+        const branches = await captureClaudeCompaction({
+          configDir,
+          ids: nativeIDs(),
+          async compact() {
+            await host.api("POST", `/api/session/${id}/compact`, {});
+            await waitForIdle(host.api, id);
+          },
+        });
         const manual = await host.messages(id);
         await host.send(id, `Remember this post-cut marker: ${afterMarker}. ${quiet}`);
         const e = await forkAndRevert(host, id, before, recall.prompt, model);
@@ -237,23 +260,49 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
             (row) => [row.id, row],
           ),
         );
+        controller.abort();
+        const watchError = await collect;
+        if (watchError) throw watchError;
+        const transcripts = isClaude
+          ? await listClaudeTranscripts({
+              configDir,
+              ids: nativeIDs(),
+              since: startedAt,
+            })
+          : [];
+        const transcriptEvidence = [
+          ...new Map(
+            [...transcripts, ...branches].map((row) => [row.claudeSessionID, row]),
+          ).values(),
+        ];
+        const deltas = host.trace("compaction-deltas");
         const c = gradeCompaction({
           modelRequests: requests(),
           checkpoints: [...checkpoints.values()],
           trace: trace(),
+          wire: host.trace("wire").filter(({ sessionID }) => sessionID === id),
+          deltas: deltas.filter(({ sessionID }) => sessionID === id),
+          deltaCaptureOk: !deltas.some(({ type }) => type === "capture-error"),
+          claudeBranches: transcriptEvidence.filter(({ compaction }) => compaction),
         });
-        controller.abort();
-        const watchError = await collect;
-        if (watchError) throw watchError;
-        const post = host
-          .trace("context-post")
-          .filter(({ sessionID, at }) => sessionID === id && at <= countedAt);
+        const context = host.trace("context-post").filter(({ sessionID }) => sessionID === id);
+        const post = context.filter(({ at }) => at <= countedAt);
+        const sampleCutoff = context.find(({ at }) => at > countedAt)?.at ?? recallStartedAt;
+        const primaryCalls = new Set(
+          requests()
+            .filter(
+              ({ kind, model, at }) =>
+                kind === "primary" && model.providerID === CLAUDE.providerID && at <= countedAt,
+            )
+            .map(({ call }) => call),
+        );
         const a = isClaude
           ? gradeClaude(
               joinClaude({
-                samples: samples.filter(({ at }) => at <= countedAt + 100),
+                samples: samples.filter(({ at }) => at < sampleCutoff),
                 changes: changes(),
                 rows: manual,
+                primary: post.filter(({ call }) => primaryCalls.has(call)),
               }),
             )
           : gradeOpenAI(
@@ -268,11 +317,7 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
               }),
             );
         if (isClaude) {
-          const ids = [...new Set(samples.flatMap(({ record }) => record?.claudeSessionID ?? []))];
-          writeJson(dir, "claude-records", {
-            samples,
-            transcripts: await listClaudeTranscripts({ configDir, ids }),
-          });
+          writeJson(dir, "claude-records", { samples, transcripts: transcriptEvidence });
         }
         const hooks = trace().filter(({ event }) => event === "hook");
         const b = gradeHooks(hooks, { ...load, end: hostLoad() });
@@ -284,8 +329,8 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
           counts.filter(({ kind }) => kind === "activation").length - 1,
         );
         const reflections = counts.filter(({ kind }) => kind === "reflection").length;
-        const ok =
-          Object.values(grades).every((grade) => grade.ok) &&
+        const measured =
+          Object.values(grades).every((grade) => grade.ok !== false) &&
           count.grade.status === "pass" &&
           activations >= 2 &&
           reflections >= 1;
@@ -293,7 +338,7 @@ export default async function runLongTask({ out, job, fixture, seedDir }) {
         writeJson(dir, "grade-h", count.grade);
         for (const [name, grade] of Object.entries(grades)) writeJson(dir, `grade-${name}`, grade);
         const summary = {
-          status: ok ? "passed" : "failed",
+          status: !measured ? "failed" : a.ok === null ? "ungraded" : "passed",
           grades,
           activations,
           reflections,

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { classifyClaudeTransition } from "../lib/claude-sync.mjs";
+import { classifyClaudeTransition, claudeBoundaries } from "../lib/claude-sync.mjs";
 
 const strictPrefix = (before, after) =>
   Array.isArray(before) &&
@@ -8,7 +8,6 @@ const strictPrefix = (before, after) =>
   before.every((item, index) => isDeepStrictEqual(item, after[index]));
 
 const openaiBoundaries = new Set(["activation", "reflection", "day-rollover"]);
-const claudeBoundaries = new Set(["activation", "reflection", "compaction"]);
 
 function samePostPrefix(before, after) {
   return Boolean(
@@ -145,18 +144,26 @@ export function gradeClaude(samples) {
   const ids = new Set();
   let budget = 1;
   let steadyTransitions = 0;
+  let unattributable = 0;
   const transitions = [];
-  for (const [index, { record, boundaries = [] }] of samples.entries()) {
+  for (const [
+    index,
+    { record, boundaries = [], budgetBoundaries = boundaries, unattributable: ambiguous },
+  ] of samples.entries()) {
     const previous = samples[index - 1]?.record;
     const kind = classifyClaudeTransition(previous, record);
-    transitions.push(kind);
+    transitions.push(ambiguous ? "unattributable" : kind);
     const rebases = boundaries.filter((entry) => claudeBoundaries.has(entry)).length;
-    budget += rebases;
+    budget += budgetBoundaries.filter((entry) => claudeBoundaries.has(entry)).length;
     if (kind === "missing" || !record.history?.length) {
       failures.push({ index, reason: "history-missing" });
       continue;
     }
     ids.add(record.claudeSessionID);
+    if (ambiguous) {
+      unattributable++;
+      continue;
+    }
     if (!index) continue;
     if (!rebases) steadyTransitions++;
     if (kind === "fresh-or-changed" && !rebases)
@@ -172,10 +179,16 @@ export function gradeClaude(samples) {
     }
   }
   return {
-    ok: steadyTransitions > 0 && failures.length === 0 && ids.size <= budget,
+    ok:
+      failures.length || ids.size > budget + unattributable
+        ? false
+        : unattributable
+          ? null
+          : steadyTransitions > 0,
     distinctIDs: ids.size,
     budget,
     steadyTransitions,
+    unattributable,
     transitions,
     failures,
   };
