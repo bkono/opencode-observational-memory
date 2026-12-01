@@ -3,6 +3,8 @@ import { memoryStorage, type ObservationText } from "../store.ts";
 import { bulk, CHILD, fixture, flushWork, SID } from "./context-fixtures.ts";
 
 const observed = { observations: "Observer receipt", observationTokens: 10 };
+const activations = (f: ReturnType<typeof fixture>) =>
+  f.store.records(SID).filter(({ kind }) => kind === "activation");
 
 test("B55: prepare observes the read prefix and supplies the first uncovered row without tokens", async () => {
   const run = vi.fn(async () => observed);
@@ -179,4 +181,85 @@ test("B56/L9: only an owned failed checkpoint aborts an in-flight preparation", 
   pending.resolve(observed);
   expect(await compacting).toBeUndefined();
   expect(f.store.records(SID)).toEqual([]);
+});
+
+test("§6.7 gate 1/B55: prepare, ordinary request, then reuse publishes once before stale discard", async () => {
+  const f = fixture();
+  const old = f.user(bulk(5_000));
+  f.assistant();
+  await f.buffer("reused", [old], 5_000);
+  const result = await f.compact();
+  expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+  f.user("Intervening request");
+  await f.send();
+  expect(activations(f)).toEqual([]);
+  f.assistant();
+  f.finishCompaction("reused-checkpoint", result?.metadata);
+  f.user("After reuse");
+  expect(JSON.stringify((await f.send()).messages)).toContain("Memory reused");
+  await f.send();
+  expect(activations(f)).toMatchObject([
+    {
+      trigger: "compaction",
+      preparation: result?.metadata?.omPreparation,
+      anchor: "reused-checkpoint",
+    },
+  ]);
+  expect(f.store.records(SID).map(({ kind }) => kind)).toEqual([
+    "chunk",
+    "preparation",
+    "activation",
+  ]);
+});
+
+test("§6.7 gate 2/B56/L9: prepare then cancel writes no activation and leaves chunks for B15", async () => {
+  const f = fixture({ observer: { available: () => true, run: async () => observed } });
+  f.user(bulk(3_000));
+  f.assistant();
+  f.user(bulk(2_100));
+  const before = (await f.send()).messages;
+  const result = await f.compact("cancelled-checkpoint");
+  expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+  f.finishCompaction("cancelled-checkpoint");
+  expect((await f.send()).messages).toEqual(before);
+  expect(activations(f)).toEqual([]);
+  expect((await f.store.read(SID)).engine.buffered).toHaveLength(1);
+  f.assistant();
+  f.advance(11 * 60_000);
+  f.user("New run after TTL");
+  await f.send();
+  expect(activations(f)).toMatchObject([{ trigger: "ttl" }]);
+});
+
+test.each([{}, { omPreparation: "other" }])(
+  "§6.7/B55: a new checkpoint with different or absent omPreparation settles without activation (%o)",
+  async (metadata) => {
+    const f = fixture();
+    const old = f.user(bulk(5_000));
+    f.assistant();
+    await f.buffer("stale", [old], 5_000);
+    const result = await f.compact();
+    expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+    f.finishCompaction("other-checkpoint", metadata);
+    f.user("After unrelated compaction");
+    await f.send();
+    expect(activations(f)).toEqual([]);
+    expect(f.store.records(SID).at(-1)).toMatchObject({ kind: "discard", chunkIds: ["stale"] });
+  },
+);
+
+test("B55: two completed checkpoints before a primary request carry unpublished observations forward", async () => {
+  const f = fixture({ observer: { available: () => true, run: async () => observed } });
+  f.user(bulk(3_000));
+  f.assistant();
+  f.user(bulk(2_100));
+  const first = await f.compact("first-checkpoint");
+  f.finishCompaction("first-checkpoint", first?.metadata);
+  const second = await f.compact("second-checkpoint");
+  f.finishCompaction("second-checkpoint", second?.metadata);
+  f.user("After two compactions");
+  expect(JSON.stringify((await f.send()).messages)).toContain("Observer receipt");
+  expect(activations(f)).toMatchObject([
+    { trigger: "compaction", preparation: second?.metadata?.omPreparation },
+  ]);
 });

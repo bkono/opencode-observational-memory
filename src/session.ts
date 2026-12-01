@@ -80,7 +80,8 @@ type CompactionTrace =
       keepID: string;
       checkpoint?: string;
       units: readonly { id: string; visibleId: string; covered: boolean; protected: boolean }[];
-    };
+    }
+  | { event: "published"; id: string; checkpoint: string; chunkIds: readonly string[] };
 
 export interface SessionDeps {
   readonly host: ContextHost;
@@ -392,11 +393,17 @@ export class Session {
       this.checkedAnchor = snapshot.lastAnchor;
       this.visibleIds = visibleIds;
       if (this.disposed) return;
-      let { engine } = snapshot;
       const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
-        observedUnitIds: engine.observedUnitIds,
+        observedUnitIds: snapshot.engine.observedUnitIds,
         memo: this.tokens,
       });
+      snapshot = await this.publishIfCheckpointed(
+        { ...snapshot, aliases },
+        transcript,
+        boundary,
+        loadRows,
+      );
+      let { engine } = snapshot;
       this.boundary = boundary;
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
@@ -453,6 +460,44 @@ export class Session {
         },
       };
     });
+  }
+
+  private async publishIfCheckpointed(
+    snapshot: MemorySnapshot,
+    transcript: IndexedTranscript,
+    boundary: Anchor,
+    loadRows: () => Promise<RowFactIndex>,
+  ) {
+    const { preparation } = snapshot;
+    if (
+      !preparation ||
+      preparation.published ||
+      transcript.units[0]?.id === preparation.base ||
+      this.disposed
+    )
+      return snapshot;
+    const rows = historyRows(await loadRows());
+    const match = matchingPreparation(snapshot, rows);
+    const checkpoint = rows[0];
+    if (!match || !checkpoint || this.disposed) return snapshot;
+    const saved = await this.commit(
+      {
+        kind: "activate",
+        trigger: "compaction",
+        preparation: match.id,
+        chunkIds: match.chunkIds,
+        visibleUnits: transcript.units,
+      },
+      { ...boundary, anchor: snapshot.aliases.get(checkpoint.id) ?? checkpoint.id },
+    );
+    if (saved.preparation?.published)
+      this.deps.traced(this.id, {
+        event: "published",
+        id: match.id,
+        checkpoint: checkpoint.id,
+        chunkIds: match.chunkIds,
+      });
+    return saved;
   }
 
   dispose(): void {

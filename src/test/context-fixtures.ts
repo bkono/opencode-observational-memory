@@ -183,6 +183,35 @@ export function fixture(options: HarnessOptions = {}) {
       await om.compaction(event);
       return event.result;
     },
+    finishCompaction(checkpoint: string, metadata?: Record<string, unknown>) {
+      const running = rows.get(checkpoint);
+      const fields = { kind: "injected", type: "compaction", goal: false } as const;
+      const createdAt = running?.createdAt ?? now;
+      if (metadata === undefined) {
+        rows.set(checkpoint, {
+          ...fields,
+          createdAt,
+          checkpoint: { status: "failed", reason: "manual" },
+        });
+        return;
+      }
+      rows.clear();
+      rows.set(checkpoint, {
+        ...fields,
+        createdAt,
+        checkpoint: {
+          status: "completed",
+          preparation:
+            typeof metadata.omPreparation === "string" ? metadata.omPreparation : undefined,
+          keepID: typeof metadata.keepID === "string" ? metadata.keepID : undefined,
+        },
+      });
+      raw.splice(0, raw.length, {
+        id: checkpoint,
+        role: "user",
+        content: [text("Host checkpoint")],
+      });
+    },
     buffer(
       id: string,
       unitIds: readonly string[],
