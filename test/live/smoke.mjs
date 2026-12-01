@@ -12,7 +12,6 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { getEncoding } from "js-tiktoken";
 import { THRESHOLDS } from "../../src/engine/config.ts";
 import { BULK_RESULTS, OBSERVATIONS, PROMPT, SHORT_RESULTS, TOOL } from "./scenario.ts";
 
@@ -423,15 +422,11 @@ assert.ok(
 assert.deepEqual(hung.traces.at(-1).observerCalls, ["buffer"]);
 assert.ok(hung.traces.every(({ activationCount }) => activationCount === 0));
 assert.ok(hung.wire.every((body) => !body.includes("<observational-memory>")));
-const encoder = getEncoding("o200k_base");
-const hungWireTokens = Math.max(
-  ...hung.bodies.map(
-    ({ messages }) =>
-      encoder.encode(JSON.stringify(messages.filter(({ role }) => role !== "system"))).length,
-  ),
-);
+const hungPendingTokens = Math.max(...hung.traces.map(({ pendingTokens }) => pendingTokens));
 assert.ok(
-  hungWireTokens >= THRESHOLDS.messageTokens && hungWireTokens < THRESHOLDS.observationBlockAfter,
+  hungPendingTokens >= THRESHOLDS.messageTokens &&
+    hungPendingTokens < THRESHOLDS.observationBlockAfter,
+  `Hung lane pending tokens: ${hungPendingTokens}`,
 );
 
 const result = {
@@ -457,7 +452,7 @@ const result = {
   hung: {
     outcome: "succeeded",
     providerCalls: hung.wire.length,
-    maxWireTokensExcludingSystem: hungWireTokens,
+    maxPendingTokens: hungPendingTokens,
     hookMs: hungTimes,
   },
 };

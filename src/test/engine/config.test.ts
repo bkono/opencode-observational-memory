@@ -18,9 +18,9 @@ describe("thresholds (Mastra Code's numbers, factor 1 per D13)", () => {
   it("B1: activation threshold is 30,000 pending message tokens", () => {
     expect(THRESHOLDS.messageTokens).toBe(30_000);
     const status = (tokens: number) => computeStatus(read(user("u", tokens)), EMPTY_STATE);
-    expect(status(29_999).shouldObserve).toBe(false);
-    expect(status(30_000).shouldObserve).toBe(true);
-    expect(status(30_000).inBand).toBe(true);
+    expect(status(29_975).shouldObserve).toBe(false);
+    expect(status(29_976).shouldObserve).toBe(true);
+    expect(status(29_976).inBand).toBe(true);
   });
 
   it("B2: buffer interval is 6,000 (one fifth of B1)", () => {
@@ -36,10 +36,10 @@ describe("thresholds (Mastra Code's numbers, factor 1 per D13)", () => {
     expect(THRESHOLDS.observationBlockAfter).toBe(60_000);
     const status = (tokens: number) =>
       computeStatus(read(user("u", 10), assistant("a", tokens)), EMPTY_STATE);
-    expect(status(59_989).mustBlock).toBe(false);
-    expect(status(59_989).inBand).toBe(true);
-    expect(status(59_990).mustBlock).toBe(true);
-    expect(status(59_990).inBand).toBe(false);
+    expect(status(59_965).mustBlock).toBe(false);
+    expect(status(59_965).inBand).toBe(true);
+    expect(status(59_966).mustBlock).toBe(true);
+    expect(status(59_966).inBand).toBe(false);
   });
 
   it("B5: reflection buffers from 20,000, activates at 40,000 and blocks at 44,000", () => {

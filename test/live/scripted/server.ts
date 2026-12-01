@@ -1,7 +1,9 @@
 import { appendFileSync } from "node:fs";
 import type { Plugin } from "@opencode/plugin";
+import { computeStatus } from "../../../src/engine/index.ts";
 import { attachContext } from "../../../src/plugin.ts";
 import { createMemoryStore } from "../../../src/store.ts";
+import { indexTranscript, transcriptTape } from "../../../src/units.ts";
 import { BULK_TOKENS, OBSERVATIONS, PROMPT, TOOL } from "../scenario.ts";
 
 export default {
@@ -32,6 +34,8 @@ export default {
     );
 
     const store = createMemoryStore();
+    const timestamp = new Intl.DateTimeFormat("en-US", { timeZone: "UTC" });
+    const memo = new Map();
     const observerCalls: string[] = [];
     const hook: Plugin.Context["session"]["hook"] = (name, handler, options) =>
       ctx.session.hook(
@@ -43,11 +47,17 @@ export default {
           await handler(event);
           const hookMs = performance.now() - started;
           const records = store.records(event.sessionID);
+          const { engine } = await store.read(event.sessionID);
+          const { units } = indexTranscript(transcriptTape(raw), new Map(), timestamp, new Map(), {
+            observedUnitIds: engine.observedUnitIds,
+            memo,
+          });
           appendFileSync(
             file,
             `${JSON.stringify({
               sessionID: event.sessionID,
               hookMs,
+              pendingTokens: computeStatus(units, engine).pendingTokens,
               observerCalls,
               rawIds: raw.flatMap(({ id }) => id ?? []),
               projectedIds: event.messages.flatMap(({ id }) => id ?? []),
@@ -70,7 +80,7 @@ export default {
                 event.messages[0]?.role === "user" && !event.messages[0].id
                   ? event.messages[0]
                   : undefined,
-              observedIds: [...(await store.read(event.sessionID)).engine.observedUnitIds],
+              observedIds: [...engine.observedUnitIds],
               activationCount: records.filter(({ kind }) => kind === "activation").length,
             })}\n`,
           );

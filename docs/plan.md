@@ -231,8 +231,11 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 
 ### 6.5 Tokens and calibration
 
-- Local counts: o200k (`js-tiktoken`), images flat, cached per message identity.
-- **No calibration for now (D13, Bryan).** Thresholds apply to OM's local o200k counts with a factor of 1 for every model. S5's slope measurements (F30) are kept as data, not used. Pi's fixture-derived factors (about 1.2 to 1.4 for Claude) did not match real-world behavior, so calibration waits for real-world measurements from a working system.
+- Local counts use `tokenx@1.6.0` (D15) and are cached by unit id and content revision. Mastra Code's thresholds use `tokenx` estimates. Exact BPE stalls the hook on long pre-tokens.
+- Count each unit as one Mastra message: `round(E(role) + payload + 3.8 × (1 + extra) − 12 × jsonAdjustments)`. `E` is the `tokenx` estimate. Include owned tool results in the assistant unit, with one `extra` per outcome and one adjustment per structured argument or successful structured result. A nonempty conversation adds 24 once to the sum of its unit counts.
+- Retain a flat 256-token cost per attachment. Count a text compaction checkpoint as text and skip encrypted checkpoints, reasoning, and effort controls. OpenCode encodes denial as a tool error rather than a separate approval part. Host-only instructions and id-less messages are not OM units.
+- **No calibration for now (D13, Bryan).** Thresholds apply to OM's local counts with a factor of 1 for every model. S5's o200k slope measurements (F30) are kept as data, not used. Pi's fixture-derived factors (about 1.2 to 1.4 for Claude) did not match real-world behavior, so calibration waits for real-world measurements from a working system.
+- Rerun the historical o200k spikes in a worktree at `e538af5`, before D15 removed the runtime tokenizer dependency.
 - Cache TTL: `model.cache.ttl` when configured, else the Mastra table; last activity = latest assistant message time or the latest warming request OM shaped (F23).
 
 ### 6.6 Recall (D4)
@@ -359,6 +362,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | D12 | No upstream PRs. Work only with released OpenCode plugin APIs. |
 | D14 | Install docs require `compaction.background: false` (lock L5). Lock rows B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. |
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
+| D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). About 11% above o200k on English. Base64 undercounts about 3× (risk, §11). |
 
 ## 11. Risks
 
@@ -366,6 +370,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
 - `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Inferred from source; the native transition across an activation is deferred to phase 2 (S1 did not exercise it).
 - Per-step history load grows with raw size (F5). Measured in S6.
+- Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS cannot show OM status (no plugin UI source; unverified). Behavior is unaffected.
 - Bus events reach every location's plugin instance (S4, F32); handlers check ownership first (§6.2).

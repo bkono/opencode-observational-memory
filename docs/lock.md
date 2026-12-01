@@ -29,7 +29,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B5 | Reflection: background from 20,000 observation tokens, activation at 40,000, blocking at 44,000. | `engine.ts:237-277` | keep | H | `units.test.ts:245` |
 | B6 | The observer sees about 1,000 tokens of prior observations, truncated so 🔴 and ✅ lines are kept. | `observer.ts:77`, `upstream/truncate.ts` | keep | H | `parity.test.ts` |
 | B7 | Tool results are capped at 5,000 tokens in the observer transcript. String argument preview 400 chars, argument JSON 2,000 chars, reasoning 2,000 chars. | `transcript.ts:29-31,167` | keep | H | `units.test.ts:90` |
-| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | **deferred (L3):** no calibration; every model uses a factor of 1, so thresholds apply to OM's local o200k counts as is. Revisit only with real-world measurements from a working system. Pi's fixture-derived factors did not hold up in real use. | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
+| B8 | The thresholds in B1 to B4 are scaled per model so they hold in provider tokens. | `config.ts:85-118`, `docs/token-calibration.md` | **deferred (L3):** no calibration; every model uses a factor of 1, so thresholds apply to OM's local counts as is (D15). Revisit only with real-world measurements from a working system. Pi's fixture-derived factors did not hold up in real use. | H (recalibration allowed), plan §6.5 | `token-calibration-*.test.ts` |
 
 ## Observation lifecycle
 

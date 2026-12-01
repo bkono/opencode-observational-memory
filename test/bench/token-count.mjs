@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { conversationTokens } from "../../src/engine/index.ts";
 import { indexTranscript, transcriptTape } from "../../src/units.ts";
 
 const steps = Array.from({ length: 12 }, (_, i) => {
   const id = `call-${i}`;
   const excerpt = Array.from(
-    { length: 64 },
+    { length: 58 },
     (
       _,
       n,
@@ -41,7 +42,7 @@ for (const label of ["cold", "retry"]) {
   const { units } = indexTranscript(tape, facts, timestamp, markers, counts);
   const ms = performance.now() - started;
   const cpu = process.threadCpuUsage(cpuStart);
-  const tokens = units.reduce((total, unit) => total + unit.tokens, 0);
+  const tokens = conversationTokens(units);
   assert.ok(tokens >= 59_800 && tokens <= 60_200, `unexpected fixture size ${tokens}`);
   assert.equal(units.length, 12);
   samples.push({ label, ms, cpuMs: (cpu.user + cpu.system) / 1_000, tokens });

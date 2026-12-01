@@ -50,8 +50,8 @@ export interface Status {
   readonly observationTokens: number;
 }
 
-function sum(units: readonly Unit[]): number {
-  return units.reduce((total, unit) => total + unit.tokens, 0);
+export function conversationTokens(units: readonly Unit[]): number {
+  return units.length === 0 ? 0 : units.reduce((total, unit) => total + unit.tokens, 24);
 }
 
 export function computeStatus(
@@ -62,10 +62,10 @@ export function computeStatus(
   const unobserved = units.filter((unit) => unit.observable && !state.observedUnitIds.has(unit.id));
   const covered = new Set(liveBufferedChunks(state, units).flatMap((chunk) => chunk.unitIds));
   const unbuffered = unobserved.filter((unit) => !covered.has(unit.id));
-  const pendingTokens = sum(unobserved);
+  const pendingTokens = conversationTokens(unobserved);
   return {
     pendingTokens,
-    unbufferedTokens: sum(unbuffered),
+    unbufferedTokens: conversationTokens(unbuffered),
     unobserved,
     unbuffered,
     shouldObserve: pendingTokens >= t.messageTokens,

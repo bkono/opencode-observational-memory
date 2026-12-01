@@ -21,8 +21,8 @@ describe("B10: pending and unbuffered accounting", () => {
     );
     const state = withState({ observed: ["u1"], buffered: [chunk("c1", ["a1", "u2"], 10_000)] });
     const status = computeStatus(units, state);
-    expect(status.pendingTokens).toBe(2_000 + 8_000 + 16_000);
-    expect(status.unbufferedTokens).toBe(16_000);
+    expect(status.pendingTokens).toBe(24 + 2_000 + 8_000 + 16_000);
+    expect(status.unbufferedTokens).toBe(24 + 16_000);
     expect(ids(status.unbuffered)).toEqual(["a2"]);
   });
 
@@ -32,8 +32,8 @@ describe("B10: pending and unbuffered accounting", () => {
       units,
       withState({ buffered: [chunk("c1", ["u1", "gone"], 1_500)] }),
     );
-    expect(status.pendingTokens).toBe(3_000);
-    expect(status.unbufferedTokens).toBe(3_000);
+    expect(status.pendingTokens).toBe(3_024);
+    expect(status.unbufferedTokens).toBe(3_024);
   });
 });
 

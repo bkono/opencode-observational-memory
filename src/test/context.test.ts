@@ -78,6 +78,23 @@ test("a hung observer leaves every call below 50 ms over 54k tool tokens", async
 
 const pathologicalToolResults = [
   { name: "8,192 x characters", result: () => "x".repeat(8_192) },
+  { name: "8,192 spaces", result: () => " ".repeat(8_192) },
+  { name: "8,192 newlines", result: () => "\n".repeat(8_192) },
+  { name: "32 KiB of one character", result: () => "a".repeat(32_768) },
+  {
+    name: "32 distinct CJK characters repeated 256 times",
+    result: () =>
+      Array.from("天地玄黃宇宙洪荒日月盈昃辰宿列張寒來暑往秋收冬藏閏餘成歲律呂調陽", (char) =>
+        char.repeat(256),
+      ).join(""),
+  },
+  {
+    name: "32,770 unbroken CJK characters",
+    result: () =>
+      "清晨六點菜市場剛剛開門賣豆腐的阿姨把熱氣騰騰的豆漿倒進大桶幾個趕早班的工人站在門廊下喝完才離開"
+        .repeat(1_000)
+        .slice(0, 32_770),
+  },
   {
     name: "64 KiB of base64",
     result: () =>
@@ -92,7 +109,6 @@ const pathologicalToolResults = [
         600,
       ),
   },
-  { name: "32 KiB of one character", result: () => "a".repeat(32_768) },
 ];
 
 test.each(pathologicalToolResults)(
@@ -103,9 +119,6 @@ test.each(pathologicalToolResults)(
     try {
       f.user();
       f.tool(7_000);
-      await f.send();
-      await flushWork();
-      expect(run).toHaveBeenCalledTimes(1);
       f.tool(result());
       const event = requestEvent(f.raw);
       const cpuStart = process.threadCpuUsage();
@@ -114,9 +127,11 @@ test.each(pathologicalToolResults)(
       console.info("Cold tool result:", JSON.stringify({ name, cpuMs }));
       expect(f.lastFailure(SID)).toBeUndefined();
       expect(event.messages).toEqual(f.raw);
-      expect(run).toHaveBeenCalledTimes(1);
+      expect(run).not.toHaveBeenCalled();
       expect(f.store.records(SID)).toEqual([]);
       expect(cpuMs).toBeLessThan(50);
+      await flushWork();
+      expect(run).toHaveBeenCalledTimes(1);
     } finally {
       f.dispose();
     }

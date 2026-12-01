@@ -8,6 +8,7 @@ import {
   BUFFER_WAIT_MS,
   type Chunk,
   continueRunStart,
+  conversationTokens,
   decideReflection,
   decideRunStart,
   decideStep,
@@ -142,7 +143,7 @@ function observationChunk(units: readonly Unit[]) {
     unitIds,
     unitRevisions: Object.fromEntries(units.map(({ id, revision }) => [id, revision])),
     range: `${first}:${last}`,
-    messageTokens: units.reduce((total, unit) => total + unit.tokens, 0),
+    messageTokens: conversationTokens(units),
   };
 }
 

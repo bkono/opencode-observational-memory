@@ -1,29 +1,132 @@
-import { getEncoding } from "js-tiktoken";
+import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
-import { indexTranscript, transcriptTape } from "../units.ts";
+import { computeStatus, EMPTY_STATE } from "../engine/index.ts";
+import { indexTranscript, type RequestMessage, transcriptTape } from "../units.ts";
 import { text } from "./context-fixtures.ts";
 
-test("ordinary text keeps its exact o200k count", () => {
-  const encoder = getEncoding("o200k_base");
-  const samples = [
-    "  Hello, world!\n\nconst value = { id: 42 };\t",
-    "naïve café · 日本語 · مرحبا · 👋🌏",
-    "ordinary words and CRLF\r\n".repeat(200),
-    `<|endoftext|> ${"x".repeat(256)}
-more text`,
-  ];
-  const tape = transcriptTape(
-    samples.map((sample, i) => ({
-      id: `unit-${i}`,
+type ToolResult = Extract<RequestMessage, { role: "tool" }>["content"][number]["result"];
+
+const toolCall = (id: string, input: unknown) => ({
+  type: "tool-call" as const,
+  name: "read_file",
+  id,
+  input,
+});
+const toolResult = (id: string, result: ToolResult) => ({
+  type: "tool-result" as const,
+  name: "read_file",
+  id,
+  result,
+});
+
+function index(messages: RequestMessage[]) {
+  return indexTranscript(
+    transcriptTape(messages),
+    new Map(),
+    new Intl.DateTimeFormat("en-US"),
+    new Map(),
+    {
+      observedUnitIds: new Set(),
+      memo: new Map(),
+    },
+  );
+}
+
+test("unit and conversation counts match Mastra's TokenCounter golden", () => {
+  const { units } = index([
+    {
+      id: "u1",
       role: "user",
-      content: [text(sample)],
-    })),
+      content: [
+        text("  Hello, world!\n\nconst value = { id: 42 };\t"),
+        text("naïve café · 日本語 · مرحبا · 👋🌏"),
+      ],
+    },
+    {
+      id: "a1",
+      role: "assistant",
+      content: [{ type: "reasoning", text: "private thought ".repeat(1_000) }],
+    },
+    { id: "a2", role: "assistant", content: [toolCall("call-only", '{"path":"src/units.ts"}')] },
+    {
+      id: "a3",
+      role: "assistant",
+      content: [
+        text("Read a file."),
+        toolCall("structured", { path: "src/units.ts", start: 100, end: 200 }),
+      ],
+    },
+    {
+      role: "tool",
+      content: [
+        toolResult("structured", {
+          type: "json",
+          value: {
+            lines: ["first line", "second line"],
+            ok: true,
+            encryptedContent: "ciphertext".repeat(30),
+          },
+        }),
+      ],
+    },
+    {
+      id: "a4",
+      role: "assistant",
+      content: [
+        toolCall("plain", "one path"),
+        toolResult("plain", { type: "text", value: "File content with\n  indentation." }),
+        toolCall("empty", "another path"),
+        toolResult("empty", { type: "text", value: "    " }),
+      ],
+    },
+    {
+      id: "a5",
+      role: "assistant",
+      content: [toolCall("error-data", "one path"), toolCall("error-empty", "another path")],
+    },
+    {
+      role: "tool",
+      content: [
+        toolResult("error-data", {
+          type: "error",
+          value: { error: "file missing", content: [text("A path hint.")] },
+        }),
+        toolResult("error-empty", { type: "error", value: "" }),
+      ],
+    },
+    {
+      id: "a6",
+      role: "assistant",
+      content: [
+        toolCall("chunks", "chunks"),
+        toolResult("chunks", {
+          type: "content",
+          value: [text("first chunk"), text("second chunk")],
+        }),
+      ],
+    },
+  ]);
+  const golden = JSON.parse(
+    readFileSync(new URL("./fixtures/mastra-token-counts.json", import.meta.url), "utf8"),
   );
-  const { units } = indexTranscript(tape, new Map(), new Intl.DateTimeFormat("en-US"), new Map(), {
-    observedUnitIds: new Set(),
-    memo: new Map(),
-  });
-  expect(units.map(({ tokens }) => tokens)).toEqual(
-    samples.map((sample) => encoder.encode(sample, [], []).length),
-  );
+  expect(units.map(({ tokens }) => tokens)).toEqual(golden.messageTokens);
+  expect(computeStatus(units, EMPTY_STATE).pendingTokens).toBe(golden.conversationTokens);
+  expect(computeStatus([], EMPTY_STATE).pendingTokens).toBe(golden.emptyConversationTokens);
+});
+
+test("the unit revision includes provider metadata but excludes host metadata", () => {
+  const base = {
+    id: "a1",
+    role: "assistant",
+    content: [text("same answer")],
+    providerMetadata: { openresponses: { itemId: "msg_first" } },
+    metadata: { source: "host" },
+  } satisfies RequestMessage;
+  const revision = (message: RequestMessage) => index([message]).units[0]?.revision;
+
+  expect(revision(base)).toBeDefined();
+  expect(revision({ ...base, metadata: { source: "other host data" } })).toBe(revision(base));
+  expect(
+    revision({ ...base, providerMetadata: { openresponses: { itemId: "msg_second" } } }),
+  ).not.toBe(revision(base));
 });

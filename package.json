@@ -23,7 +23,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "js-tiktoken": "^1.0.21"
+    "tokenx": "1.6.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

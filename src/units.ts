@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { SessionContext } from "@opencode/plugin/promise/session";
-import { getEncoding } from "js-tiktoken";
+import { estimateTokenCount } from "tokenx";
 import { applyReadRule, type Unit } from "./engine/index.ts";
 import type { RowFact } from "./host.ts";
 import { formatTemporalGap } from "./upstream/date-utils.ts";
@@ -111,75 +111,90 @@ export async function refreshRowFacts(
   return next;
 }
 
-const encoder = getEncoding("o200k_base");
 const MEDIA_TOKENS = 256;
-const TOKEN_RUN_CAP = 256;
-const TOKEN_RUN_SPLIT = new RegExp(`\\S{${TOKEN_RUN_CAP}}(?=\\S)`, "gu");
-
-function countTextTokens(text: string): number {
-  let start = 0;
-  let tokens = 0;
-  let counts: Map<string, number> | undefined;
-  for (const match of text.matchAll(TOKEN_RUN_SPLIT)) {
-    const end = match.index + match[0].length;
-    const segment = text.slice(start, end);
-    counts ??= new Map();
-    let count = counts.get(segment);
-    if (count === undefined) {
-      count = encoder.encode(segment, [], []).length;
-      counts.set(segment, count);
-    }
-    tokens += count;
-    start = end;
-  }
-  const tail = text.slice(start);
-  return tokens + (counts?.get(tail) ?? encoder.encode(tail, [], []).length);
-}
 
 function valueText(value: unknown): string {
   return typeof value === "string" ? value : (JSON.stringify(value) ?? "");
 }
 
-function countPart(part: Part): number {
-  switch (part.type) {
-    case "text":
-    case "reasoning":
-      return countTextTokens(part.text);
-    case "tool-call":
-      return countTextTokens(part.name) + countTextTokens(valueText(part.input));
-    case "tool-result":
-      if (part.result.type === "content") {
-        return part.result.value.reduce(
-          (count, item) =>
-            count + (item.type === "text" ? countTextTokens(item.text) : MEDIA_TOKENS),
-          0,
-        );
-      }
-      return countTextTokens(valueText(part.result.value));
-    case "media":
-      return MEDIA_TOKENS;
-    case "compaction":
-      return part.text ? countTextTokens(part.text) : 0;
-    case "effort":
-      return 0;
-  }
+function resultText(value: unknown): string {
+  if (typeof value === "string") return value;
+  return (
+    JSON.stringify(
+      value,
+      (key, item: unknown) =>
+        key === "encryptedContent" && typeof item === "string" && item.length > 256
+          ? `[stripped encryptedContent: ${item.length} characters]`
+          : item,
+      2,
+    ) ?? ""
+  );
 }
 
+// Mastra Code's thresholds are tokenx estimates. Exact BPE is superlinear on long pre-tokens.
 function countUnit(head: UnitHead): number {
-  let tokens = 0;
-  for (const part of head.message.content) tokens += countPart(part);
-  if (head.role === "assistant") {
-    for (const message of head.tools) {
-      for (const part of message.content) tokens += countPart(part);
+  const parts =
+    head.role === "assistant" && head.tools.length > 0
+      ? [...head.message.content, ...head.tools.flatMap(({ content }) => content)]
+      : head.message.content;
+  let payload = estimateTokenCount(head.role);
+  let extra = 0;
+  let jsonAdjustments = 0;
+  for (const part of parts) {
+    switch (part.type) {
+      case "text":
+        payload += estimateTokenCount(part.text);
+        break;
+      case "tool-call":
+        payload += estimateTokenCount(part.name);
+        if (part.input !== undefined) {
+          payload += estimateTokenCount(valueText(part.input));
+          if (typeof part.input !== "string") jsonAdjustments++;
+        }
+        break;
+      case "tool-result": {
+        const { type, value } = part.result;
+        extra++;
+        if (type === "error") {
+          const text = value == null ? "" : resultText(value);
+          payload += estimateTokenCount(text.trim() ? text : "Tool execution failed");
+        } else if (type === "content" && value.some((item) => item.type !== "text")) {
+          for (const item of value) {
+            payload += item.type === "text" ? estimateTokenCount(item.text) : MEDIA_TOKENS;
+          }
+          jsonAdjustments++;
+        } else if (value === undefined || (typeof value === "string" && !value.trim())) {
+          payload += estimateTokenCount("[empty result]");
+        } else {
+          payload += estimateTokenCount(resultText(value));
+          if (typeof value !== "string") jsonAdjustments++;
+        }
+        break;
+      }
+      case "media":
+        payload += MEDIA_TOKENS;
+        break;
+      case "compaction":
+        payload += estimateTokenCount(part.text ?? "");
+        break;
+      case "reasoning":
+        break;
     }
   }
-  return tokens;
+  return Math.round(payload + 3.8 * (1 + extra) - 12 * jsonAdjustments);
 }
 
 export function unitRevision(head: UnitHead): string {
+  const { role, content, providerMetadata } = head.message;
   return createHash("sha256")
-    .update(JSON.stringify(head.message.content))
-    .update(JSON.stringify(head.role === "assistant" ? head.tools.map((tool) => tool.content) : []))
+    .update(
+      JSON.stringify([
+        { role, content, providerMetadata },
+        ...(head.role === "assistant"
+          ? head.tools.map(({ role, content }) => ({ role, content }))
+          : []),
+      ]),
+    )
     .digest("hex");
 }
 

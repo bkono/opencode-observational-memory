@@ -44,7 +44,7 @@ describe("B9: coverage is by message id", () => {
     );
     const status = computeStatus(units, withState({ observed: ["u1", "a1"] }));
     expect(ids([...status.unobserved])).toEqual(["u2", "a2"]);
-    expect(status.pendingTokens).toBe(1_000);
+    expect(status.pendingTokens).toBe(1_024);
   });
 
   it("an observed id counts as observed wherever it appears", () => {
