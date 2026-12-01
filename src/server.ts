@@ -13,17 +13,18 @@ const plugin: Definition = {
   id: PLUGIN_ID,
   async setup(ctx) {
     if (disabled()) return;
-    const [{ attachContext }, { createMemoryStore }] = await Promise.all([
+    const [{ attachProductionContext }, { createMemoryStore }] = await Promise.all([
       import("./plugin.ts"),
       import("./store.ts"),
     ]);
     const file = process.env.OPENCODE_OM_TRACE;
     const timeZone = ctx.options.timeZone;
-    return attachContext(ctx, {
+    const om = await attachProductionContext(ctx, {
       store: createMemoryStore(),
       timeZone: typeof timeZone === "string" ? timeZone : undefined,
       trace: file ? (entry) => appendFileSync(file, `${JSON.stringify(entry)}\n`) : undefined,
     });
+    return om.dispose;
   },
 };
 

@@ -1,6 +1,6 @@
 # Observational Memory for OpenCode v2: rebuild plan
 
-**Status:** Phase 0 complete 2026-11-30 (reset, scaffold, lock, spikes S1 to S6, D9 measured). Decisions D1 to D12 recorded.
+**Status:** Phases 0 to 2 complete. Phase 3 implementation and live lanes pass. Phase 3 review and verifier verdict are pending.
 **Repo:** `bkono/opencode-observational-memory` (to be reset, D1).
 **Behavioral reference:** `bkono/sbd-pi-extensions` `packages/pi-om-extension` (Pi OM v2), itself a port of `@mastra/memory@1.41.0`.
 **Target host:** OpenCode v2.4.3 (installed binary; source at tag `v2.4.3`, commit `4e517ca498`).
@@ -12,18 +12,24 @@ This file is the canonical plan; `docs/lock.md` is the behavior lock it builds t
 
 Phase 0 is done (2026-11-30): repo reset (D1), scaffold (D2), lock L2, `sqlite_fts` on both machines (D10), spikes S1 to S6 with results in §7.1 and D9 decided in §7.2.
 
-Phase 1 (engine core) is written: `src/engine/` (pure, no host APIs) plus `src/upstream/thresholds.ts`, vendored from `@mastra/memory@1.41.3`. Each lock row it implements has a test named with the row id, under `src/test/engine/`. It awaits the phase-1 review and verifier verdict.
+Phases 1 and 2 are done. The engine decisions run in `src/engine/`, and the `context` hook projects memory without waiting for observation below the backstop. The phase-2 live smoke checks append-only projection and unchanged subagent requests.
 
-Next: phase 2 (projection and the `context` hook, §8). Phase-2 inputs from phase 1:
-- `units.ts` sets `injected` on host-added user rows (fork notices, inbox, background results, synthetic) so they never become the protected request (B33).
-- Every prefix change (activation, reflection, compaction) re-pins the exempt request (`applyPrefixChange`). Its record stores the exempt unit (§6.2), and replay takes the latest one, so omission is deterministic across restarts.
-- Run start is two calls: `decideRunStart` (activate, reflect), then `continueRunStart` on the state and gates as they are after reflection (block or buffer).
-- B12 "never awaited" and B44 "a failure never fails the user's turn" are runtime properties; phase 2 tests them in the hook (the hung-observer test).
+Phase 3 is implemented and live-tested on v2.4.3. The shipped plugin observes and reflects through `ctx.experimental.generate.text` when the chain has an available candidate. The `test/live/real/run.mjs` lanes use the existing OpenCode subscription and leave three archived fixture sessions.
+
+| Lane | Evidence in `run-vnhULK/summary.json` and per-lane `trace.jsonl` |
+|---|---|
+| L1 | `openai/gpt-6.1-terra#medium` wrote two chunks. The first successful observer call took 4.32 s, and hook call 5 activated memory. |
+| L2 | Terra level 1 reflected the oldest 45 groups of a 40,098-token active seed. The committed 1,628-token reflection retains their span. Hook call 2 published it and changed the prefix once. |
+| L3 | `omfail/broken` returned HTTP 500 exactly three times. The Promise adapter exposed `Generate.ProviderRequestError` with reason `provider`. The failover trace and chunk both name Terra. |
+
+The longest non-blocking hook took 7.19 ms across the 11 measured hook calls. This is one run of the fixture, not a general hook latency estimate. The seed came from the S5 real observer responses, with dates shifted to fill the reflection band. No lane saw the cold-call `ModelNotFoundError` (F29).
+
+Next: phase 3 review and an independent verdict at the branch head. Then phase 4 starts with anchored storage, revert, fork, and recall (§8).
 
 Open items for Bryan: none. L4a (keeping the triggering request raw on a compaction turn) returns only if spike S7 forces a tradeoff.
 
 Carried checks:
-- The rule over-application risk (§11) is a named probe in phase 2.
+- Phase 7 measures rule over-application against the no-OM baseline (§11).
 - B51 and B52 are gated on phase-4 plugin-only tests (§6.8).
 - S1 mechanics criteria not yet exercised are deferred to phases 2 and 7 (§7.1).
 
@@ -101,6 +107,7 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F34 | `ctx.storage`: p95 set 0.10 to 0.17 ms at 20 KiB, 0.44 to 0.50 ms at 200 KiB, round trips to 64 MiB, survives restart; scans page at 100 (max 1,000) with an exclusive `after` cursor. | L S3 (`spike/s3-storage/README.md`) |
 | F35 | Tool completion to the next `context` hook grows from about 3 ms (200k stored tokens) to 7 to 10 ms p50, 13 ms p95 (2M); `ctx.session.context` 0.9 to 5.5 ms. | L S6 (`spike/s6-load/README.md`) |
 | F36 | OpenCode v2.4.3 assigns each step a new assistant id and settles tool results before the step ends. In-place replacement of settled assistant content is replay-only for older releases. Revert deletes rows and fork copies them under new ids (F11, F12). Pruning is disabled. Rendering a settled row can still change with the request model. The host replays `providerMetadata` for text, reasoning, tool calls, and local tool results only on the original provider and model. Hosted tool-result metadata needs only the original provider. | R `core/src/session/runner/llm.ts:245`, `core/src/session/runner/step.ts:185-192,290-320`, `schema/src/session-event.ts:147-158`, `core/src/config/normalize.ts:396`, `core/src/session/runner/to-llm-message.ts:148-222` |
+| F37 | B20 uses stored row kinds, not inbox item kinds or `<background-result>` tags. No `inbox` or `background-result` row kind reaches the hook. A shell or subagent completion is `synthetic`. OM labels synthetic rows with the description or, if absent, `metadata.source`. Skill rows use the skill name. Location changes, user shell rows, and compactions have their own transcript labels. | R `schema/src/session-message.ts`, `core/src/session/runner/to-llm-message.ts:247-331`, `core/src/session/subagent-completion.ts:84-94`, `core/src/shell/result.ts:76-97` |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -287,9 +294,11 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 ### 6.10 Models (D7)
 
-- Chain: plugin option `model` first (D6), then the default chain, filtered by availability (`ctx.model.list`).
+- Chain: plugin option `model` first (D6), then the default chain. Match both model and provider in `ctx.model.list({types: ["chat"]})`. An explicit non-default variant must also appear in the list. Refresh at setup, on `model.updated`, and before each observation or reflection job.
 - Prompt: system text plus transcript folded into one `prompt` string (F13). Quality gate in phase 7 (h).
-- Same-model retries 1 s and 4 s on transient errors, then the next candidate, then per-kind backoff. 120 s timeout through the call's abort signal. `ModelNotFoundError` from `generate.text` counts as transient (F29): retry before failing over, never mark the model gone.
+- Same-model retries after 1 s and 4 s on transient errors, then the next candidate, then per-kind backoff. `ModelNotFoundError` counts as transient (F29). It does not remove the model from the chain.
+- `generate.text` folds the host stream and may retry up to three times inside one OM attempt. The host retries rate limits, HTTP 503 or 529, and supported transport failures before send. OM keeps its own retry schedule for Pi parity and for errors the host does not retry. The L3 HTTP 500 triggered three OM attempts and no host retries.
+- OM passes a combined owner and 120 s deadline signal to `generate.text`. The deadline starts anew for each attempt and bounds the host retries within that attempt. An OM timeout moves to the next candidate. Owner cancellation stops the job without a failure or backoff. OM reads its own signals instead of interpreting the error the host throws on interruption.
 - Observer prompt placement measured in S5 (openai observers only): folded `generate.text` matched or beat the Effect system path on mean facts (terra 16.25 against 15.67, luna 14.42 against 12.83 of 17). Both placements have low outliers. The system path needs an Effect plugin plus a hook that undoes OpenCode's system rewrite. The `claude-agent/haiku` system arm was not validly measured (the prompt likely never reached Haiku), so Haiku has folded-only evidence. D7 stands.
 - No available model: stop new observer work, keep injecting existing memory, show the reason in status.
 
@@ -367,8 +376,10 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 
 ## 11. Risks
 
-- **OM changes primary-model behavior on openai in either placement** (D9 A/B): it over-applies remembered standing rules (summary footer on non-summary answers: up to 24/30) and, in some seeds, shifts how often the model re-verifies remembered facts. This may come from how observations phrase standing rules, or from the OM context instructions. It is a named check in phase 2 (rule over-generalization probe) and phase 7, with the no-OM baseline as reference.
+- **OM changes primary-model behavior on openai in either placement** (D9 A/B): it over-applies remembered standing rules (summary footer on non-summary answers: up to 24/30) and, in some seeds, shifts how often the model re-verifies remembered facts. Phase 7 checks the rule over-application against the no-OM baseline.
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
+- **Reflection can broaden recall ranges.** When the reflector returns no group headings, reconciliation keeps one range spanning the folded groups. L2 preserved all 45 groups' endpoints in that span, not the 45 separate intervals. Phase 4 verifies recall on reflected ranges.
+- The phase 3 live run did not force a timeout or interrupt a provider request. Signal propagation and OM's timeout policy are covered by fake-clock tests. Provider-side cancellation is not measured.
 - `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Inferred from source; the native transition across an activation is deferred to phase 2 (S1 did not exercise it).
 - Per-step history load grows with raw size (F5). Measured in S6.
 - **Row-fact reads add hook latency in sessions with large attachments.** For a new id, OM calls `ctx.session.context`. OpenCode v2.4.3 selects and decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). With 32 attachments of 2 MiB each, hook calls took about 100 to 182 ms (`~/.local/state/opencode-om/phase2/run-lMXl5r`). The cost scales with attachment bytes in the visible history. OpenCode's own request build reads the same rows through the same history function (inferred from source). This does not block phase 2. The 50 ms hung-observer budget tests whether the hook waits for the observer, not the cost of the host read. Measure on real sessions in phase 7. If the cost matters, build row facts from session events with a cold-start context read. Keep retryable misses and frozen markers.

@@ -325,12 +325,19 @@ async function run(mode, plugin = repo) {
   }
   assert.doesNotMatch(output, /\[opencode-om\]/);
   if (mode === "enabled") {
-    assert.deepEqual(traces, [
-      { sessionID: sessions[0].id, lane: "primary" },
-      { sessionID: sessions[1].id, lane: "child" },
-      { sessionID: sessions[0].id, lane: "primary" },
-    ]);
-  } else if (!scripted) assert.deepEqual(traces, []);
+    assert.deepEqual(
+      traces.filter(({ lane }) => lane),
+      [
+        { sessionID: sessions[0].id, lane: "primary" },
+        { sessionID: sessions[1].id, lane: "child" },
+        { sessionID: sessions[0].id, lane: "primary" },
+      ],
+    );
+    assert.deepEqual(
+      traces.filter(({ event }) => event === "chain").map(({ available }) => available),
+      [[]],
+    );
+  } else if (mode === "disabled") assert.deepEqual(traces, []);
   writeFileSync(path.join(dir, "provider.json"), JSON.stringify(bodies, null, 2));
   return { wire: wire.map(({ body }) => body), bodies, traces };
 }
@@ -342,7 +349,13 @@ const parent = execFileSync("git", ["rev-parse", "origin/main"], {
 const parentPlugin = path.join(evidence, "parent-plugin");
 mkdirSync(parentPlugin);
 execFileSync("tar", ["-xf", "-", "-C", parentPlugin], {
-  input: execFileSync("git", ["archive", parent, "package.json", "src/server.ts"], { cwd: repo }),
+  input: execFileSync("git", ["archive", parent, "package.json", "pnpm-lock.yaml", "src"], {
+    cwd: repo,
+  }),
+});
+execFileSync("pnpm", ["install", "--frozen-lockfile", "--offline"], {
+  cwd: parentPlugin,
+  stdio: "inherit",
 });
 
 const enabled = (await run("enabled")).wire;

@@ -87,7 +87,7 @@ export default {
         },
         options,
       );
-    return attachContext(
+    const om = await attachContext(
       { session: { ...ctx.session, hook }, model: ctx.model },
       {
         store,
@@ -98,10 +98,16 @@ export default {
             observerCalls.push(mode);
             return lane === "hung"
               ? new Promise(() => {})
-              : Promise.resolve({ observations: OBSERVATIONS, observationTokens: 10 });
+              : Promise.resolve({
+                  observations: OBSERVATIONS,
+                  observationTokens: 10,
+                  model: "fixture/observer",
+                  attempts: [],
+                });
           },
         },
       },
     );
+    return om.dispose;
   },
 } satisfies Plugin.Plugin;

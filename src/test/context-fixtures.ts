@@ -39,9 +39,22 @@ export function requestEvent(messages: RequestMessage[], overrides: Partial<Sess
   } satisfies SessionContext;
 }
 
-type HarnessOptions = Partial<Omit<Parameters<typeof createContext>[0], "host" | "store">> & {
+type ContextOptions = Parameters<typeof createContext>[0];
+type FixturePort<P extends "observer" | "reflector"> =
+  NonNullable<ContextOptions[P]> extends {
+    run: (input: infer Input) => Promise<infer Output>;
+  }
+    ? {
+        available(): boolean;
+        run(input: Input): Promise<ObservationText & Partial<Output>>;
+      }
+    : never;
+
+type HarnessOptions = Partial<Omit<ContextOptions, "host" | "store" | "observer" | "reflector">> & {
   host?: Partial<ContextHost>;
   store?: (store: ReturnType<typeof createMemoryStore>) => MemoryStore;
+  observer?: FixturePort<"observer">;
+  reflector?: FixturePort<"reflector">;
 };
 
 export function fixture(options: HarnessOptions = {}) {
@@ -50,11 +63,30 @@ export function fixture(options: HarnessOptions = {}) {
   const rows = new Map<string, RowFact>();
   const raw: RequestMessage[] = [];
   const store = createMemoryStore();
+  const { observer, reflector } = options;
   const om = createContext({
     ...options,
+    observer: observer && {
+      available: () => observer.available(),
+      run: async (input) => ({
+        model: "fixture/observer",
+        attempts: [],
+        ...(await observer.run(input)),
+      }),
+    },
+    reflector: reflector && {
+      available: () => reflector.available(),
+      run: async (input) => ({
+        model: "fixture/reflector",
+        level: 1,
+        attempts: [],
+        ...(await reflector.run(input)),
+      }),
+    },
     host: {
       rows: async () => rows,
       parentOf: async (id) => (id === CHILD ? SID : undefined),
+      titleOf: async () => "Fixture session title",
       cacheTtlMs: async () => 10 * MINUTE,
       ...options.host,
     },
@@ -76,7 +108,12 @@ export function fixture(options: HarnessOptions = {}) {
     user(content = "ask", kind: "request" | "injected" = "request", goal = false) {
       const id = `u${++seq}`;
       raw.push({ id, role: "user", content: [text(content)] });
-      rows.set(id, { kind, goal, createdAt: now });
+      rows.set(
+        id,
+        kind === "request"
+          ? { kind, goal, createdAt: now }
+          : { kind, type: "synthetic", goal, createdAt: now },
+      );
       return id;
     },
     assistant(content = "answer", provider = MODEL.providerID) {

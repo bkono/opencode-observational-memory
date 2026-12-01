@@ -24,6 +24,7 @@ interface DayKey {
 
 export function timeFormats(zone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
   return {
+    zone,
     day: new Intl.DateTimeFormat("sv-SE", {
       timeZone: zone,
       year: "numeric",

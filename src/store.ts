@@ -29,6 +29,8 @@ interface RecordBoundary {
 export interface ChunkRecord extends Chunk, ObservationText, RecordBoundary {
   readonly kind: "chunk";
   readonly range: string;
+  readonly model?: string;
+  readonly title?: string;
 }
 
 interface Discard {
@@ -40,14 +42,19 @@ interface DiscardRecord extends Discard {
   readonly at: number;
 }
 
-interface ActivationRecord extends RecordBoundary, TaskFields {
+interface ActivationRecord extends RecordBoundary {
   readonly kind: "activation";
   readonly chunkIds: readonly string[];
   readonly trigger: ActivationTrigger;
   readonly exempt: readonly string[];
 }
 
-export interface ReflectionCandidate extends ObservationText {
+interface ReflectionModel {
+  readonly model?: string;
+  readonly level?: 1 | 2 | 3 | 4;
+}
+
+export interface ReflectionCandidate extends ObservationText, ReflectionModel {
   readonly id: string;
   readonly basis: {
     readonly reflectionId?: string;
@@ -55,7 +62,7 @@ export interface ReflectionCandidate extends ObservationText {
   };
 }
 
-interface ReflectionRecord extends ObservationText, RecordBoundary {
+interface ReflectionRecord extends ObservationText, ReflectionModel, RecordBoundary {
   readonly kind: "reflection";
   readonly id: string;
   readonly foldedChunkIds: readonly string[];
@@ -71,27 +78,33 @@ export interface SectionInputs extends TaskFields {
 
 export interface MemorySnapshot {
   readonly engine: EngineState<ChunkRecord>;
+  readonly hint: TaskFields;
   readonly section?: SectionInputs;
 }
 
-const EMPTY: MemorySnapshot = { engine: { ...EMPTY_STATE, buffered: [] } };
+const EMPTY: MemorySnapshot = { engine: { ...EMPTY_STATE, buffered: [] }, hint: {} };
 
 function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
-  const { engine, section } = state;
+  const { engine, hint, section } = state;
   switch (record.kind) {
     case "chunk":
-      return { ...state, engine: applyBuffer(engine, record) };
+      return {
+        ...state,
+        engine: applyBuffer(engine, record),
+        hint: { task: record.task || hint.task, suggestion: record.suggestion || hint.suggestion },
+      };
     case "discard":
       return { ...state, engine: applyDiscard(engine, record.chunkIds) };
     case "activation": {
       const chunks = findChunks(engine.buffered, record.chunkIds);
       return {
         engine: applyActivation(engine, chunks, new Set(record.exempt)),
+        hint,
         section: {
           chunks: [...(section?.chunks ?? []), ...chunks],
           reflection: section?.reflection,
-          task: record.task,
-          suggestion: record.suggestion,
+          task: hint.task ?? section?.task,
+          suggestion: hint.suggestion ?? section?.suggestion,
         },
       };
     }
@@ -99,6 +112,7 @@ function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
       const folded = new Set(record.foldedChunkIds);
       const chunks = section?.chunks.filter(({ id }) => !folded.has(id)) ?? [];
       return {
+        hint: { task: record.task || hint.task, suggestion: record.suggestion || hint.suggestion },
         engine: {
           ...applyPrefixChange(engine, new Set(record.exempt)),
           observationTokens:
@@ -173,16 +187,11 @@ function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | un
       return { ...change.chunk, kind: "chunk", ...boundary };
     case "activate": {
       if (change.chunkIds.length === 0) return;
-      const chunks = findChunks(snapshot.engine.buffered, change.chunkIds);
-      const reflection = snapshot.section?.reflection;
       return {
         kind: "activation",
         chunkIds: change.chunkIds,
         trigger: change.trigger,
         exempt: [...exemptUnitIds(change.visibleUnits)],
-        task: chunks.findLast(({ task }) => task)?.task || reflection?.task,
-        suggestion:
-          chunks.findLast(({ suggestion }) => suggestion)?.suggestion || reflection?.suggestion,
         ...boundary,
       };
     }
