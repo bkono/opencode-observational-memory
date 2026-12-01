@@ -119,6 +119,16 @@ test("B55/P5-4: a read-only log leaves the host result unset", async () => {
   expect((await storage.scan({ prefix: `om/v1/${SID}/r/` })).entries).toHaveLength(1);
 });
 
+test("B55/P5-4: ready chunks below the backstop do not require an observer", async () => {
+  const f = fixture();
+  const old = f.user(bulk(61_000));
+  const answer = f.assistant();
+  const keep = f.user(bulk(2_100));
+  await f.buffer("ready", [old, answer], 61_000);
+  expect((await f.compact("check"))?.metadata?.keepID).toBe(keep);
+  expect((await f.store.read(SID)).preparation?.chunkIds).toEqual(["ready"]);
+});
+
 test("B55/B52: a fork prepares with its visible copy of the first uncovered unit", async () => {
   const f = fixture();
   const keepID = "msg_00000000000000000000000000_7";

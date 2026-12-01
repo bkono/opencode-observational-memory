@@ -4,6 +4,7 @@ import { chooseKeep, OM_POINTER, planCompaction } from "./compaction.ts";
 import {
   type ActivationTrigger,
   activatableChunks,
+  applyActivation,
   type Backoff,
   type BackoffKind,
   BLOCKING_CONCURRENCY,
@@ -670,9 +671,12 @@ export class Session {
             windowTokens,
             unretainable,
           });
-          if (input.running && !canObserve && computeStatus(units, snapshot.engine).mustBlock) {
-            this.deps.fail(this.id, "compaction");
-            return;
+          if (input.running && !canObserve) {
+            const ready = applyActivation(snapshot.engine, activate, snapshot.engine.exemptUnitIds);
+            if (computeStatus(units, ready).mustBlock) {
+              this.deps.fail(this.id, "compaction");
+              return;
+            }
           }
           const prior = matchingPreparation({ ...snapshot, aliases: input.aliases }, input.rows);
           return { snapshot, transcript, batches, activate, prior, unretainable };
