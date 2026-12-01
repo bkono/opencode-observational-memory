@@ -10,9 +10,19 @@ import {
 
 export const OM_POINTER = "Earlier conversation is recorded in Observational Memory.";
 
+export type CompactionFallback = "native-checkpoint" | "retained-tail-over-cap";
+
 export function chooseKeep<T extends Unit>(units: readonly T[], covered: ReadonlySet<string>) {
   const protectedId = protectedRequestId(units);
   return units.find(({ id }) => id === protectedId || !covered.has(id)) ?? units.at(-1);
+}
+
+export function retainedTailFits(units: readonly Unit[], cap: number): boolean {
+  const protectedId = protectedRequestId(units);
+  return (
+    (protectedId !== undefined && units[0]?.id === protectedId) ||
+    units.reduce((total, unit) => total + unit.tokens, 0) <= cap
+  );
 }
 
 export function planCompaction(
@@ -57,5 +67,5 @@ export function planCompaction(
         selectSafePrefix(prefix.filter((u) => u.observable && u.read && !covered.has(u.id))),
       )
     : [];
-  return { activate, batches };
+  return { activate, batches, cap };
 }

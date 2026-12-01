@@ -201,6 +201,7 @@ export function fixture(options: HarnessOptions = {}) {
         createdAt,
         checkpoint: {
           status: "completed",
+          native: false,
           preparation:
             typeof metadata.omPreparation === "string" ? metadata.omPreparation : undefined,
           keepID: typeof metadata.keepID === "string" ? metadata.keepID : undefined,

@@ -69,7 +69,7 @@ const checkpoint = {
   id: "check",
   type: "compaction",
   created: START + 2,
-  checkpoint: { status: "completed" as const, preparation: "prep" },
+  checkpoint: { status: "completed" as const, native: false, preparation: "prep" },
 };
 
 test("A5: a phase-4 reader skips preparation and applies the publishing activation", async () => {
@@ -177,7 +177,7 @@ test("§6.7: only a new matching checkpoint can settle a live preparation for pu
       matchingPreparation(snapshot, [
         {
           ...checkpoint,
-          checkpoint: { status: "completed", preparation },
+          checkpoint: { status: "completed", native: false, preparation },
         },
       ]),
     ).toBeUndefined();

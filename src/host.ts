@@ -79,6 +79,7 @@ function rowFact(row: SessionRow): RowFact {
           row.status === "completed"
             ? {
                 status: row.status,
+                native: row.native?.messages !== undefined,
                 preparation:
                   typeof metadata?.omPreparation === "string" ? metadata.omPreparation : undefined,
                 keepID: typeof metadata?.keepID === "string" ? metadata.keepID : undefined,

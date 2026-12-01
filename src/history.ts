@@ -6,6 +6,7 @@ export type Checkpoint =
   | { readonly status: "running" | "failed"; readonly reason: CompactionReason }
   | {
       readonly status: "completed";
+      readonly native: boolean;
       readonly preparation?: string;
       readonly keepID?: string;
     };

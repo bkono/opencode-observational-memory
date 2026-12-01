@@ -4,6 +4,7 @@ import type {
   SessionContext,
   SessionGenerate,
 } from "@opencode/plugin/promise/session";
+import type { CompactionFallback } from "./compaction.ts";
 import type { Backoff, BackoffKind } from "./engine/index.ts";
 import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
@@ -29,6 +30,7 @@ interface ModelError {
   readonly code: (typeof FAILURE_CODE)[FailureStage];
   readonly at: number;
   readonly attempts: readonly AttemptStatus[];
+  readonly reason?: CompactionFallback;
 }
 
 interface Failover {
@@ -106,9 +108,9 @@ export function createContext(options: ContextOptions) {
     ...options,
     time: timeFormats(options.timeZone),
     clock,
-    fail(sessionID, kind, attempts = []) {
+    fail(sessionID, kind, { attempts = [], reason } = {}) {
       const code = FAILURE_CODE[kind];
-      const failure = { kind, code, at: clock(), attempts: summaries(attempts) };
+      const failure = { kind, code, at: clock(), attempts: summaries(attempts), reason };
       errors.set(sessionID, failure);
       emit({ event: "model-error", sessionID, ...failure });
       process.stderr.write(`[opencode-om] ${kind}: ${code}\n`);
@@ -303,7 +305,8 @@ export function createContext(options: ContextOptions) {
     },
     lastFailure(sessionID: SessionID) {
       const failure = errors.get(sessionID);
-      if (failure) return { stage: failure.kind, code: failure.code, at: failure.at };
+      if (failure)
+        return { stage: failure.kind, code: failure.code, at: failure.at, reason: failure.reason };
     },
     dispose() {
       if (cleanup) return cleanup;

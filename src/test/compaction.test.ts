@@ -1,6 +1,9 @@
+import { ProviderID } from "@opencode/ai";
 import { expect, test, vi } from "vitest";
+import { hostFrom } from "../host.ts";
 import { memoryStorage, type ObservationText } from "../store.ts";
-import { bulk, CHILD, fixture, flushWork, SID } from "./context-fixtures.ts";
+import type { RequestMessage } from "../units.ts";
+import { bulk, CHILD, fixture, flushWork, MODEL, SID } from "./context-fixtures.ts";
 
 const observed = { observations: "Observer receipt", observationTokens: 10 };
 const activations = (f: ReturnType<typeof fixture>) =>
@@ -332,4 +335,71 @@ test("B55/P5-4: the host takes over if an older checkpoint cannot be observed or
   f.assistant("Short answer");
   expect(await f.compact("new-checkpoint")).toBeUndefined();
   expect(f.store.records(SID)).toEqual([]);
+});
+
+test("B55/P5-4: an id-less native checkpoint leaves compaction to the host", async () => {
+  const trace = vi.fn();
+  const f = fixture({ trace, observer: { available: () => true, run: async () => observed } });
+  const encrypted = {
+    role: "assistant",
+    content: [
+      { type: "compaction", provider: ProviderID.make(MODEL.providerID), encrypted: "opaque" },
+    ],
+  } satisfies RequestMessage;
+  const unused = () => {
+    throw new Error("Not a row dependency");
+  };
+  const host = hostFrom({
+    session: {
+      context: async () => [
+        {
+          id: "msg_native",
+          type: "compaction",
+          status: "completed",
+          reason: "auto",
+          time: { created: f.now },
+          model: MODEL,
+          summary: "",
+          native: { messages: [encrypted] },
+        },
+      ],
+      get: unused,
+    },
+    model: { list: unused },
+  });
+  for (const [id, fact] of await host.rows(SID)) f.rows.set(id, fact);
+  f.raw.push(encrypted);
+  f.user("Short next request");
+  f.assistant("Short answer");
+  expect(await f.compact("check")).toBeUndefined();
+  expect(f.store.records(SID)).toEqual([]);
+  expect(f.status(SID).lastError).toMatchObject({
+    kind: "compaction",
+    reason: "native-checkpoint",
+  });
+  expect(trace).toHaveBeenCalledWith(
+    expect.objectContaining({
+      event: "model-error",
+      reason: "native-checkpoint",
+    }),
+  );
+});
+
+test("B55/P5-4: uncovered older rows over the window cap leave compaction to the host below the backstop", async () => {
+  const f = fixture({ host: { inputWindow: async () => 8_000 } });
+  f.user(bulk(10_000));
+  f.assistant("Short answer");
+  f.user("Short newest request");
+  expect(await f.compact("check")).toBeUndefined();
+  expect(f.store.records(SID)).toEqual([]);
+  expect(f.status(SID).lastError).toMatchObject({
+    kind: "compaction",
+    reason: "retained-tail-over-cap",
+  });
+});
+
+test("B55: the window cap does not cut an oversized protected request", async () => {
+  const f = fixture({ host: { inputWindow: async () => 8_000 } });
+  const keepID = f.user(bulk(4_000));
+  expect((await f.compact("check"))?.metadata?.keepID).toBe(keepID);
 });

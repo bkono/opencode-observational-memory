@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { SessionCompactionResult } from "@opencode/plugin/promise/session";
-import { chooseKeep, OM_POINTER, planCompaction } from "./compaction.ts";
+import {
+  type CompactionFallback,
+  chooseKeep,
+  OM_POINTER,
+  planCompaction,
+  retainedTailFits,
+} from "./compaction.ts";
 import {
   type ActivationTrigger,
   activatableChunks,
@@ -95,7 +101,11 @@ export interface SessionDeps {
   readonly time: ReturnType<typeof timeFormats>;
   readonly observer?: ModelPort<ObserveInput, Observed>;
   readonly reflector?: ModelPort<ReflectInput, Reflected>;
-  readonly fail: (sessionID: SessionID, stage: FailureStage, attempts?: readonly Attempt[]) => void;
+  readonly fail: (
+    sessionID: SessionID,
+    stage: FailureStage,
+    details?: { attempts?: readonly Attempt[]; reason?: CompactionFallback },
+  ) => void;
   readonly served: (sessionID: SessionID, kind: BackoffKind, result: ModelText) => void;
   readonly rewound: (sessionID: SessionID, to: string, source: RewindSource) => void;
   readonly forked: (sessionID: SessionID, counts: ForkCounts) => void;
@@ -618,6 +628,11 @@ export class Session {
             this.invalidateWork();
           }
           if (hasResult || signal.aborted) return;
+          const latest = rows.findLast(({ checkpoint }) => checkpoint?.status === "completed");
+          if (latest?.checkpoint?.status === "completed" && latest.checkpoint.native) {
+            this.deps.fail(this.id, "compaction", { reason: "native-checkpoint" });
+            return;
+          }
           const reason =
             running?.checkpoint?.status === "running" ? running.checkpoint.reason : "background";
           this.deps.traced(this.id, { event: "prepare-start", reason, checkpoint: running?.id });
@@ -646,9 +661,7 @@ export class Session {
         }
         if (signal.aborted) return;
         const port = input.running ? this.deps.observer : undefined;
-        const windowTokens = input.running
-          ? await this.deps.host.inputWindow(model, this.id)
-          : undefined;
+        const windowTokens = await this.deps.host.inputWindow(model, this.id);
         const plan = await this.lock.run(async () => {
           const snapshot = await this.readLatest();
           if (signal.aborted || snapshot.readOnly || input.epoch !== this.epoch) return;
@@ -658,7 +671,7 @@ export class Session {
             this.deps.time.timestamp,
             this.markers,
             {
-              observedUnitIds: snapshot.engine.observedUnitIds,
+              observedUnitIds: new Set(),
               memo: new Map(),
             },
           );
@@ -670,7 +683,7 @@ export class Session {
               .map(({ id }) => input.aliases.get(id) ?? id)
               .filter((id) => transcript.unitsById.has(id)),
           );
-          const { batches, activate } = planCompaction(units, snapshot.engine, {
+          const { batches, activate, cap } = planCompaction(units, snapshot.engine, {
             canObserve,
             background: !input.running,
             windowTokens,
@@ -684,7 +697,7 @@ export class Session {
             }
           }
           const prior = matchingPreparation({ ...snapshot, aliases: input.aliases }, input.rows);
-          return { snapshot, transcript, batches, activate, prior, unretainable };
+          return { snapshot, transcript, batches, activate, prior, unretainable, cap };
         });
         if (!plan) return;
         const chunks: ChunkDraft[] = [];
@@ -738,6 +751,11 @@ export class Session {
           }
           const keep = chooseKeep(units, covered);
           if (!keep || !input.facts.has(keep.visibleId)) return;
+          const tail = units.slice(units.indexOf(keep));
+          if (!retainedTailFits(tail, plan.cap)) {
+            this.deps.fail(this.id, "compaction", { reason: "retained-tail-over-cap" });
+            return;
+          }
           if (work.checkpoint && chunks.length) {
             const fact = (await this.deps.host.rows(this.id)).get(work.checkpoint);
             if (
@@ -757,7 +775,7 @@ export class Session {
             ? [[input.running.id, input.running.type, input.running.created]]
             : [];
           const first = input.rows[0]?.id;
-          const kept = units.slice(units.indexOf(keep)).flatMap(({ id, visibleId }) => {
+          const kept = tail.flatMap(({ id, visibleId }) => {
             const fact = input.facts.get(visibleId);
             if (!fact) return [];
             const { type, created } = historyRow(visibleId, fact);
@@ -994,7 +1012,7 @@ export class Session {
 
   private modelFailed(kind: BackoffKind, attempts: readonly Attempt[]) {
     this.backoff = recordFailure(this.backoff, kind, this.deps.clock());
-    this.deps.fail(this.id, kind, attempts);
+    this.deps.fail(this.id, kind, { attempts });
   }
 
   private modelServed(kind: BackoffKind, text: ModelText) {
