@@ -1,5 +1,10 @@
 import type { Plugin } from "@opencode/plugin";
-import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session";
+import type {
+  SessionCompaction,
+  SessionContext,
+  SessionGenerate,
+} from "@opencode/plugin/promise/session";
+import type { CompactionFallback } from "./compaction.ts";
 import type { Backoff, BackoffKind } from "./engine/index.ts";
 import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
@@ -25,6 +30,7 @@ interface ModelError {
   readonly code: (typeof FAILURE_CODE)[FailureStage];
   readonly at: number;
   readonly attempts: readonly AttemptStatus[];
+  readonly reason?: CompactionFallback;
 }
 
 interface Failover {
@@ -45,6 +51,7 @@ interface StatusBoard {
 const FAILURE_CODE = {
   gate: "PARENT_LOOKUP_FAILED",
   context: "CONTEXT_SHAPING_FAILED",
+  compaction: "COMPACTION_PREPARATION_FAILED",
   revert: "REWIND_FAILED",
   fork: "FORK_SEED_FAILED",
   buffer: "OBSERVER_CALL_FAILED",
@@ -62,13 +69,14 @@ type Trace = (
     | ({ event: "fork" } & Parameters<SessionDeps["forked"]>[1])
     | { event: "cleanup"; drained: true }
     | { event: "recall"; bytes: number }
+    | Parameters<SessionDeps["traced"]>[1]
   ),
 ) => void;
 
 interface ContextOptions
   extends Omit<
     SessionDeps,
-    "time" | "clock" | "fail" | "served" | "rewound" | "forked" | "forkSource"
+    "time" | "clock" | "fail" | "served" | "rewound" | "forked" | "forkSource" | "traced"
   > {
   readonly timeZone?: string;
   readonly clock?: () => number;
@@ -100,9 +108,9 @@ export function createContext(options: ContextOptions) {
     ...options,
     time: timeFormats(options.timeZone),
     clock,
-    fail(sessionID, kind, attempts = []) {
+    fail(sessionID, kind, { attempts = [], reason } = {}) {
       const code = FAILURE_CODE[kind];
-      const failure = { kind, code, at: clock(), attempts: summaries(attempts) };
+      const failure = { kind, code, at: clock(), attempts: summaries(attempts), reason };
       errors.set(sessionID, failure);
       emit({ event: "model-error", sessionID, ...failure });
       process.stderr.write(`[opencode-om] ${kind}: ${code}\n`);
@@ -123,6 +131,7 @@ export function createContext(options: ContextOptions) {
       emit({ event: "fork", sessionID, ...counts });
     },
     forkSource: (sessionID) => sessionFor(sessionID).readForFork(),
+    traced: (sessionID, entry) => emit({ sessionID, ...entry }),
   };
 
   function childOf(sessionID: SessionID): Promise<boolean> {
@@ -187,13 +196,51 @@ export function createContext(options: ContextOptions) {
         deps.fail(sessionID, stage);
       }
     },
-    async compaction({ sessionID }: SessionCompaction): Promise<void> {
+    async compaction(event: SessionCompaction): Promise<void> {
       if (disposed) return;
+      const { sessionID } = event;
       try {
         if ((await childOf(sessionID)) || disposed) return;
-        await sessionFor(sessionID).reconcileCompaction();
+        const result = await sessionFor(sessionID).prepareCompaction(
+          event.messages,
+          event.model,
+          event.result !== undefined,
+        );
+        if (!disposed && result) event.result = result;
       } catch {
-        deps.fail(sessionID, "revert");
+        deps.fail(sessionID, "compaction");
+      }
+    },
+    async generate(event: SessionGenerate): Promise<void> {
+      if (disposed) return;
+      const { sessionID } = event;
+      let stage: FailureStage = "gate";
+      try {
+        const child = await childOf(sessionID);
+        if (disposed) return;
+        if (child) {
+          delete event.tools[RECALL_TOOL];
+          return;
+        }
+        stage = "context";
+        const shaped = await sessionFor(sessionID).shapeGenerate(event.messages, event.model);
+        if (!disposed) event.messages = shaped;
+      } catch {
+        deps.fail(sessionID, stage);
+      }
+    },
+    async compactionFailed(
+      sessionID: SessionID,
+      inputID?: string,
+      location?: Parameters<ContextHost["owns"]>[1],
+    ): Promise<void> {
+      const session = sessions.get(sessionID);
+      if (!session || disposed) return;
+      try {
+        if ((await options.host.owns(sessionID, location)) && !disposed)
+          await session.abortCompaction(inputID);
+      } catch {
+        deps.fail(sessionID, "compaction");
       }
     },
     async revert(
@@ -258,7 +305,8 @@ export function createContext(options: ContextOptions) {
     },
     lastFailure(sessionID: SessionID) {
       const failure = errors.get(sessionID);
-      if (failure) return { stage: failure.kind, code: failure.code, at: failure.at };
+      if (failure)
+        return { stage: failure.kind, code: failure.code, at: failure.at, reason: failure.reason };
     },
     dispose() {
       if (cleanup) return cleanup;
@@ -289,6 +337,7 @@ export async function attachContext(
   if (ctx.tool) await attachRecall(ctx.tool, om.recall);
   await ctx.session.hook("context", om.context);
   await ctx.session.hook("compaction", om.compaction);
+  await ctx.session.hook("generate", om.generate);
   await ctx.session.hook("fork", ({ sessionID }) => om.fork(sessionID));
   return om;
 }
@@ -321,6 +370,10 @@ export async function attachProductionContext(
     void watchReverts(ctx.event, om.revert, events.signal).catch(() => {
       if (!events.signal.aborted) process.stderr.write("[opencode-om] revert events stopped\n");
     });
+    void watchFailedCompactions(ctx.event, om.compactionFailed, events.signal).catch(() => {
+      if (!events.signal.aborted)
+        process.stderr.write("[opencode-om] compaction failure events stopped\n");
+    });
     return {
       status: om.status,
       dispose() {
@@ -331,6 +384,20 @@ export async function attachProductionContext(
   } catch (error) {
     events.abort();
     throw error;
+  }
+}
+
+async function watchFailedCompactions(
+  event: Plugin.Context["event"],
+  failed: ReturnType<typeof createContext>["compactionFailed"],
+  signal: AbortSignal,
+): Promise<void> {
+  for await (const { data, location } of event.subscribe({
+    types: ["session.compaction.failed"],
+    signal,
+  })) {
+    if (signal.aborted) return;
+    if (isSessionID(data.sessionID)) await failed(data.sessionID, data.inputID, location);
   }
 }
 

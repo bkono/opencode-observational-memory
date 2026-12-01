@@ -39,6 +39,30 @@ const seedSchema = z.array(
 );
 
 const sha = (input: unknown) => createHash("sha256").update(JSON.stringify(input)).digest("hex");
+const phase5Lanes = new Set(["L10", "L11", "L12", "L13", "L14", "L15"]);
+const summarizer =
+  /summarize the conversation above into a structured summary|Update the existing checkpoint in the conversation above/;
+const purpose = (body: string) => {
+  if (body.includes("You are now the reviewer for the session's goal")) return "goal";
+  switch (body.match(/\bP5_(WARM|GOAL|DIRECT)\b/g)?.at(-1)) {
+    case "P5_WARM":
+      return "warm";
+    case "P5_GOAL":
+      return "goal";
+    case "P5_DIRECT":
+      return "direct";
+  }
+};
+const observePrefix = (messages: readonly RequestMessage[]) => {
+  const memory = messages[0]?.content[0];
+  return {
+    prefix:
+      memory?.type === "text" && memory.text.startsWith("<observational-memory>")
+        ? createHash("sha256").update(memory.text).digest("hex")
+        : undefined,
+    historyPrefix: sha(messages.slice(0, -1)),
+  };
+};
 
 const fixtureReceipt = (messages: readonly RequestMessage[]) =>
   messages.some(
@@ -71,8 +95,64 @@ export default {
     const seedPath = process.env.OPENCODE_OM_LIVE_SEED;
     const seed = seedPath ? seedSchema.parse(JSON.parse(readFileSync(seedPath, "utf8"))) : [];
     const lane = process.env.OPENCODE_OM_LIVE_LANE;
+    const phase5 = lane !== undefined && phase5Lanes.has(lane);
     const emit = (entry: unknown) => appendFileSync(file, `${JSON.stringify(entry)}\n`);
     emit({ event: "setup", lane, pid: process.pid });
+    const events = new AbortController();
+    if (phase5) {
+      void (async () => {
+        for await (const event of ctx.event.subscribe({
+          types: [
+            "session.compaction.started",
+            "session.compaction.ended",
+            "session.compaction.failed",
+            "session.compaction.delta",
+          ],
+          signal: events.signal,
+        })) {
+          emit({
+            event: "compaction-event",
+            type: event.type,
+            sessionID: event.data.sessionID,
+            location: event.location !== undefined,
+          });
+        }
+      })().catch(() => {
+        if (!events.signal.aborted) emit({ event: "compaction-feed-error" });
+      });
+      const purposes = new WeakMap<Request, ReturnType<typeof purpose>>();
+      await ctx.session.hook("http.request", async ({ sessionID, kind, request, model }) => {
+        const body = await request.clone().text();
+        purposes.set(request, purpose(body));
+        emit({
+          event: "wire",
+          sessionID,
+          kind,
+          model,
+          transport: "http",
+          summarize: summarizer.test(body),
+        });
+      });
+      await ctx.session.hook("http.response", ({ sessionID, kind, request, response }) => {
+        emit({
+          event: "wire-response",
+          sessionID,
+          kind,
+          status: response.status,
+          purpose: purposes.get(request),
+        });
+      });
+      await ctx.session.hook("experimental.ws.send", ({ sessionID, kind, model, frame }) => {
+        emit({
+          event: "wire",
+          sessionID,
+          kind,
+          model,
+          transport: "ws",
+          summarize: summarizer.test(frame),
+        });
+      });
+    }
     const hookScans = new AsyncLocalStorage<{ active: boolean; count: number; ms: number }>();
     const store = createStore({
       ...ctx.storage,
@@ -179,7 +259,28 @@ export default {
       ctx.session.hook(
         name,
         async (event) => {
-          if (name !== "context" || !("tools" in event)) return handler(event);
+          if (!("tools" in event)) return handler(event);
+          if (phase5 && name === "generate") {
+            const { sessionID, messages } = event;
+            const source = purpose(JSON.stringify(messages.at(-1)));
+            const prefix = `om/v1/${sessionID}/r/`;
+            const keysBefore = (await ctx.storage.scan({ prefix, limit: 1000 })).entries.length;
+            const start = performance.now();
+            await handler(event);
+            const hookMs = performance.now() - start;
+            const keysAfter = (await ctx.storage.scan({ prefix, limit: 1000 })).entries.length;
+            emit({
+              event: "generate-hook",
+              sessionID,
+              purpose: source,
+              keysBefore,
+              keysAfter,
+              hookMs,
+              ...observePrefix(event.messages),
+            });
+            return;
+          }
+          if (name !== "context") return handler(event);
           const { sessionID } = event;
           const raw = event.messages;
           const info = await ctx.session.get({ sessionID });
@@ -276,11 +377,6 @@ export default {
             observedUnitIds: engine.observedUnitIds,
             memo: tokenMemo,
           });
-          const memory = event.messages[0]?.content[0];
-          const prefix =
-            memory?.type === "text" && memory.text.startsWith("<observational-memory>")
-              ? createHash("sha256").update(memory.text).digest("hex")
-              : undefined;
           const { engine: projected } = await store.read(sessionID);
           if (isChild && lane === "L9-off") emit({ sessionID, lane: "child" });
           emit({
@@ -290,7 +386,12 @@ export default {
             hookMs,
             cursorScans: scans.count,
             cursorScanMs: scans.ms,
-            prefix,
+            ...observePrefix(event.messages),
+            checkpoint: raw.some(({ content }) =>
+              content.some(
+                (part) => part.type === "text" && part.text.includes("<conversation-checkpoint>"),
+              ),
+            ),
             pendingTokens: computeStatus(units, engine).pendingTokens,
             activeTokens: engine.observationTokens,
             buffered: projected.buffered.length,
@@ -367,6 +468,9 @@ export default {
         },
       },
     );
-    return om.dispose;
+    return () => {
+      events.abort();
+      return om.dispose();
+    };
   },
 } satisfies Plugin.Plugin;

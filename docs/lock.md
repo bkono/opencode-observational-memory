@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L8** (2026-11-30). L4a stays proposed until spike S7 (see Revisions). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L10** (2026-11-30). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -69,7 +69,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B30 | Memory is rendered as one OM block: context prompt, instructions, recall instructions, `<observations>` with groups and relative time, `<current-task>` and `<suggested-response>`. | `context.ts`, `runtime.ts:279-356` | keep content. change placement: the block goes in the first user message of the kept tail, with the continuation reminder (Pi used a system section). | D9 (behavioral A/B, plan §7.2) | `parity.test.ts:43,65` |
 | B31 | A continuation reminder goes immediately after the OM block whenever memory exists. | `runtime.ts:352-355` | keep | H | `parity.test.ts` |
 | B32 | Units covered by activations are omitted from the request. | `runtime.ts:305-323` | change: the omission is request-local, recomputed every call from stored state, instead of Pi `context_edit` entries. An activation applies only after its record is stored. | D3, plan §6.2 | regression 6 |
-| B33 | The newest user request stays raw even after it is observed. Its omission waits until a newer request exists. | `runtime.ts:156-164`, `281e9c4` | keep | H | regression `:316` |
+| B33 | The newest user request stays raw even after it is observed. Its omission waits until a newer request exists. | `runtime.ts:156-164`, `281e9c4` | keep except on a compaction turn. OpenCode renders the newest request as text inside the checkpoint. OM always returns a text `summary` with `metadata.keepID`, never `result.native`. | H, L10 | regression `:316`, S7 |
 | B34 | The prompt prefix changes only on activation, reflection, or a day rollover while memory exists. Between them every request is an append-only extension of the one before. | `runtime.ts:587-604,1106-1156` | keep | H | `prefix-signal.test.ts:96` (property) |
 | B35 | One run-start activation plus deferred edits changes the prefix on one request, not two. | `c5c0ffc`, `fb6d528` | keep | H | regression A2 |
 | B36 | At run start, activate on a provider change, on idle ≥ the cache TTL, or at ≥ B1, in that order. | `runtime.ts:617-673` | keep | H | `runtime.test.ts` P5, "provider change" |
@@ -112,7 +112,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
 | B55 | OM owns compaction. Memory is brought up to date first, the kept tail starts at the first unobserved unit, the summary is a pointer to memory, and no second summarizer runs. | `index.ts`, `runtime.ts` (`session_before_compact`) | keep through the `compaction` hook `result` with `metadata.keepID`. Manual `/compact` included. The install docs require `compaction.background: false`, so the hook runs at commit time (L5, from proposed L4b). | D5, Bryan (L5) | regression 6, R2 |
-| B56 | A cancelled compaction commits nothing. | `runtime.ts` (signal) | keep | H | regression 6 |
+| B56 | A cancelled compaction writes no activation. Its observations stay buffered under B15. | `runtime.ts:411-414,425-426,878,1135-1143` | keep | L9, P5-3 | regression 6 |
 
 ## State
 
@@ -154,7 +154,9 @@ Every kept or changed row gets a behavior test in this repo that names the row (
   - **B52.** Full parity through fingerprints. The partial fallback applies only if they collide.
   - **B50.** Recall reads the last hook transcript through the observer's renderer. The older-history pointer names `opencode.session.read`, which is Code Mode only and returns at most 50 messages per call.
   - **B48.** Comma-segment ranges are accepted.
-- **L4, proposed: two separate decisions.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
+- **L9** (2026-11-30, phase 5 lead): B56 prohibits activation on cancel, not buffering. Pi keeps completed observations in the buffer without publishing them under the cancelled compaction (P5-3).
+- **L10** (2026-11-30, phase 5 lead): L4a resolved. Use text checkpoints everywhere (P5-11). In [S7](../spike/s7-native/README.md), C1 to C3 and C5b replayed native windows on the writing model. C4 lost rows when OpenCode reused a background result. C6 showed Claude Agent flattening the request, and C7 looped with a different compaction model. In C5a, the destination provider could not replay the window and loaded the original raw history. Text avoids re-exposing raw history on provider switches.
+- **L4, original proposal.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.
     - **Its limit, from source:** a native window only replays on the provider and model that wrote it. On any other model, history skips it and falls back to the previous compaction (`session/history.ts:47-53`). So a checkpoint written before a provider switch cannot carry the tail across it. Whether the switch can trigger a *new* checkpoint written on the new model, which would replay there, is open. Its behavior with background reuse is also unknown.
@@ -165,4 +167,4 @@ Every kept or changed row gets a behavior test in this repo that names the row (
     - Option 2: keep B55 unchanged, and require `compaction.background: false` in the install docs (a plugin cannot set it).
     - Recommendation: option 2, because it keeps the row whole at a small, rare cost.
 
-  `compaction.auto: false` is not offered. It does not help B33 (manual compaction still flattens the tail) and it disables overflow recovery (D5). Until Bryan decides, B33 and B55 stand unchanged and the compaction path waits on these decisions.
+  `compaction.auto: false` is not offered. It does not help B33 (manual compaction still flattens the tail) and it disables overflow recovery (D5). L5 and L10 resolve L4b and L4a, respectively.

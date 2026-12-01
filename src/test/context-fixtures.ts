@@ -1,5 +1,5 @@
 import { setImmediate } from "node:timers/promises";
-import type { SessionContext } from "@opencode/plugin/promise/session";
+import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session";
 import { type ContextHost, historyRows, type ModelRef, type RowFact } from "../host.ts";
 import { createContext } from "../plugin.ts";
 import {
@@ -98,6 +98,7 @@ export function fixture(options: HarnessOptions = {}) {
       parentOf: async (id) => (id === CHILD ? SID : undefined),
       titleOf: async () => "Fixture session title",
       cacheTtlMs: async () => 10 * MINUTE,
+      inputWindow: async () => 200_000,
       ...options.host,
     },
     store: options.store?.(store) ?? store,
@@ -167,6 +168,50 @@ export function fixture(options: HarnessOptions = {}) {
       const event: SessionContext = requestEvent(raw, overrides);
       await om.context(event);
       return event;
+    },
+    async compact(checkpoint?: string, overrides: Partial<SessionContext> = {}) {
+      if (checkpoint) {
+        rows.set(checkpoint, {
+          kind: "injected",
+          type: "compaction",
+          goal: false,
+          createdAt: now,
+          checkpoint: { status: "running", reason: "manual" },
+        });
+      }
+      const event: SessionCompaction = requestEvent(raw, overrides);
+      await om.compaction(event);
+      return event.result;
+    },
+    finishCompaction(checkpoint: string, metadata?: Record<string, unknown>) {
+      const running = rows.get(checkpoint);
+      const fields = { kind: "injected", type: "compaction", goal: false } as const;
+      const createdAt = running?.createdAt ?? now;
+      if (metadata === undefined) {
+        rows.set(checkpoint, {
+          ...fields,
+          createdAt,
+          checkpoint: { status: "failed", reason: "manual" },
+        });
+        return;
+      }
+      rows.clear();
+      rows.set(checkpoint, {
+        ...fields,
+        createdAt,
+        checkpoint: {
+          status: "completed",
+          native: false,
+          preparation:
+            typeof metadata.omPreparation === "string" ? metadata.omPreparation : undefined,
+          keepID: typeof metadata.keepID === "string" ? metadata.keepID : undefined,
+        },
+      });
+      raw.splice(0, raw.length, {
+        id: checkpoint,
+        role: "user",
+        content: [text("Host checkpoint")],
+      });
     },
     buffer(
       id: string,

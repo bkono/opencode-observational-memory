@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
-import type { Row } from "./history.ts";
+import type { Checkpoint, Row } from "./history.ts";
 import type { ForkBoundary } from "./records.ts";
 import { resolveAutoActivationTTL } from "./upstream/activation-ttl.ts";
 
@@ -11,7 +11,7 @@ export interface ForkInfo {
   readonly boundary: ForkBoundary;
 }
 type SessionRow = Awaited<ReturnType<Plugin.Context["session"]["context"]>>[number];
-type InjectedType = "synthetic" | "skill" | "shell" | "location-switched" | "compaction";
+type InjectedType = "synthetic" | "skill" | "shell" | "location-switched";
 
 interface UserFact {
   readonly createdAt: number;
@@ -22,6 +22,12 @@ export type RowFact =
   | { readonly kind: "system"; readonly type: string; readonly createdAt: number }
   | ({ readonly kind: "request" } & UserFact)
   | ({ readonly kind: "injected"; readonly type: InjectedType; readonly label?: string } & UserFact)
+  | ({
+      readonly kind: "injected";
+      readonly type: "compaction";
+      readonly checkpoint?: Checkpoint;
+      readonly label?: string;
+    } & UserFact)
   | {
       readonly kind: "assistant";
       readonly createdAt: number;
@@ -38,6 +44,7 @@ export interface ContextHost {
   forkOf(sessionID: SessionID): Promise<ForkInfo | undefined>;
   hasTool(name: string): Promise<boolean>;
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
+  inputWindow(model: ModelRef, sessionID: SessionID): Promise<number | undefined>;
 }
 
 export function isSessionID(id: string): id is SessionID {
@@ -55,7 +62,6 @@ function rowFact(row: SessionRow): RowFact {
     case "skill":
     case "shell":
     case "location-switched":
-    case "compaction":
       return {
         kind: "injected",
         type,
@@ -63,6 +69,22 @@ function rowFact(row: SessionRow): RowFact {
           (type === "synthetic" ? row.description : type === "skill" ? row.name : undefined) ||
           source,
         ...user,
+      };
+    case "compaction":
+      return {
+        kind: "injected",
+        type,
+        ...user,
+        checkpoint:
+          row.status === "completed"
+            ? {
+                status: row.status,
+                native: row.native?.messages !== undefined,
+                preparation:
+                  typeof metadata?.omPreparation === "string" ? metadata.omPreparation : undefined,
+                keepID: typeof metadata?.keepID === "string" ? metadata.keepID : undefined,
+              }
+            : { status: row.status, reason: row.reason },
       };
     case "assistant":
       return {
@@ -82,7 +104,12 @@ function rowFact(row: SessionRow): RowFact {
 
 export function historyRow(id: string, fact: RowFact): Row {
   const type = "type" in fact ? fact.type : fact.kind === "request" ? "user" : fact.kind;
-  return { id, type, created: fact.createdAt };
+  return {
+    id,
+    type,
+    created: fact.createdAt,
+    checkpoint: "checkpoint" in fact ? fact.checkpoint : undefined,
+  };
 }
 
 export function historyRows(facts: ReadonlyMap<string, RowFact>): Row[] {
@@ -111,6 +138,14 @@ export function hostFrom(ctx: {
   location?: Plugin.Context["location"];
   tool?: Pick<Plugin.Context["tool"], "list">;
 }): ContextHost {
+  async function lookup(ref: ModelRef) {
+    const { data } = await ctx.model.list({ types: ["chat"] });
+    return data.find(({ id, providerID }) => id === ref.id && providerID === ref.providerID);
+  }
+  function inputWindow(limit: NonNullable<Awaited<ReturnType<typeof lookup>>>["limit"]) {
+    const { input, context } = limit;
+    return (input && context ? Math.min(input, context) : input || context) || Infinity;
+  }
   return {
     parentOf: async (sessionID) => (await ctx.session.get({ sessionID })).parentID ?? undefined,
     titleOf: async (sessionID) => (await ctx.session.get({ sessionID })).title ?? undefined,
@@ -137,14 +172,27 @@ export function hostFrom(ctx: {
       return (await ctx.tool?.list())?.some(({ id }) => id === name) ?? false;
     },
     cacheTtlMs: async (ref) => {
-      const { data } = await ctx.model.list({ types: ["chat"] });
-      const model = data.find(
-        ({ id, providerID }) => id === ref.id && providerID === ref.providerID,
-      );
+      const model = await lookup(ref);
       return (
         parseTtl(model?.settings?.cache?.ttl) ??
         resolveAutoActivationTTL({ provider: ref.providerID, modelId: ref.id })
       );
+    },
+    async inputWindow(ref, sessionID) {
+      const [selected, { data }] = await Promise.all([
+        ctx.session.get({ sessionID }),
+        ctx.model.list({ types: ["chat"] }),
+      ]);
+      const window = Math.min(
+        ...data
+          .filter(
+            ({ providerID, id }) =>
+              (providerID === ref.providerID && id === ref.id) ||
+              (providerID === selected.model?.providerID && id === selected.model.id),
+          )
+          .map(({ limit }) => inputWindow(limit)),
+      );
+      return Number.isFinite(window) ? window : undefined;
     },
   };
 }

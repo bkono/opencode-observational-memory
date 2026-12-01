@@ -21,6 +21,7 @@ import { estimateTokenCount } from "tokenx";
 import { parseObservationGroups } from "../../../src/upstream/observation-groups.ts";
 import { parseObserverOutput } from "../../../src/upstream/observer-agent.ts";
 import { phase4, seeds } from "./phase4.mjs";
+import { laneModel, PHASE5, phase5, phase5Fixture, phase5Seed } from "./phase5.mjs";
 
 const PRIMARY = { providerID: "openai", id: "gpt-6.1-sol" };
 const TERRA = "openai/gpt-6.1-terra#medium";
@@ -40,6 +41,7 @@ const ALL_LANES = [
   "L8",
   "L8b",
   "L9",
+  ...PHASE5,
 ];
 const { values } = parseArgs({
   options: {
@@ -54,7 +56,7 @@ const hostAtStart = hostLoad();
 const version = execFileSync("opencode", ["--version"], { encoding: "utf8" }).trim();
 assert.equal(version, "opencode v2.4.3");
 const base = path.join(homedir(), ".local/state/opencode-om");
-const root = path.join(base, "phase4");
+const root = path.join(base, "phase5");
 mkdirSync(root, { recursive: true });
 const out = mkdtempSync(path.join(root, "run-"));
 console.log(`Evidence: ${out}`);
@@ -137,28 +139,34 @@ async function stub(dir) {
 async function startServer({ dir, project, config, traceFile, seedFile, lane, failing }) {
   const password = randomBytes(24).toString("base64url");
   const log = createWriteStream(path.join(dir, "server.log"), { mode: 0o600, flags: "a" });
-  const child = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
-    cwd: project,
-    env: {
-      PATH: process.env.PATH,
-      HOME: homedir(),
-      XDG_DATA_HOME: process.env.XDG_DATA_HOME,
-      XDG_CONFIG_HOME: path.join(dir, "xdg-config"),
-      XDG_CACHE_HOME: path.join(dir, "cache"),
-      XDG_STATE_HOME: path.join(dir, "state"),
-      OPENCODE_CONFIG_DIR: config,
-      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
-      OPENCODE_DISABLE_CLAUDE_CODE: "1",
-      OPENCODE_DISABLE_FILEWATCHER: "1",
-      OPENCODE_DISABLE_AUTOUPDATE: "1",
-      OPENCODE_SERVER_PASSWORD: password,
-      OPENCODE_OM_TRACE: traceFile,
-      OPENCODE_OM_LIVE_SEED: seedFile,
-      OPENCODE_OM_LIVE_LANE: lane,
-      OM_FIXTURE_KEY: failing ? "local-test-key" : undefined,
+  const child = spawn(
+    "opencode",
+    ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs", "--log-level", "info"],
+    {
+      cwd: project,
+      env: {
+        PATH: process.env.PATH,
+        HOME: homedir(),
+        USER: process.env.USER,
+        LOGNAME: process.env.LOGNAME,
+        XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+        XDG_CONFIG_HOME: path.join(dir, "xdg-config"),
+        XDG_CACHE_HOME: path.join(dir, "cache"),
+        XDG_STATE_HOME: path.join(dir, "state"),
+        OPENCODE_CONFIG_DIR: config,
+        OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+        OPENCODE_DISABLE_CLAUDE_CODE: "1",
+        OPENCODE_DISABLE_FILEWATCHER: "1",
+        OPENCODE_DISABLE_AUTOUPDATE: "1",
+        OPENCODE_SERVER_PASSWORD: password,
+        OPENCODE_OM_TRACE: traceFile,
+        OPENCODE_OM_LIVE_SEED: seedFile,
+        OPENCODE_OM_LIVE_LANE: lane,
+        OM_FIXTURE_KEY: failing ? "local-test-key" : undefined,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
     },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  );
   const closed = once(child, "close");
   const ready = Promise.withResolvers();
   let startup = "";
@@ -229,6 +237,8 @@ async function run(lane) {
   mkdirSync(project, { recursive: true, mode: 0o700 });
   mkdirSync(config, { mode: 0o700 });
   writeFileSync(traceFile, "", { mode: 0o600 });
+  const phaseFive = PHASE5.includes(lane);
+  const model = laneModel(lane, PRIMARY);
   const steps =
     lane === "L2"
       ? [
@@ -237,14 +247,18 @@ async function run(lane) {
             synthetic: true,
           },
         ]
-      : seeds(lane);
+      : phaseFive
+        ? phase5Seed(lane)
+        : seeds(lane);
   const seedFile = steps.length ? path.join(dir, "seed.json") : undefined;
   if (seedFile) writeJson(seedFile, steps);
   const failing = lane === "L3" ? await stub(dir) : undefined;
+  const compactionFixture = phaseFive ? await phase5Fixture(lane, dir, readTrace) : undefined;
   writeJson(path.join(config, "opencode.json"), {
-    model: `${PRIMARY.providerID}/${PRIMARY.id}`,
+    model: `${model.providerID}/${model.id}`,
     snapshots: false,
-    compaction: { auto: false, background: false },
+    compaction: compactionFixture?.compaction ?? { auto: false, background: false },
+    warming: compactionFixture?.warming ?? false,
     experimental: { full_codemode: false, ...(lane === "L8b" && { sqlite_fts: true }) },
     tool_output: { max_bytes: 80_000, max_lines: 1_000 },
     permissions: [
@@ -252,7 +266,14 @@ async function run(lane) {
       { action: "om_recall", resource: "*", effect: "allow" },
       { action: "subagent", resource: "*", effect: "allow" },
     ],
-    plugins: [{ package: import.meta.dirname, ...(failing && { options: { model: BROKEN } }) }],
+    plugins: [
+      {
+        package: import.meta.dirname,
+        ...(failing && { options: { model: BROKEN } }),
+        ...(compactionFixture?.options && { options: compactionFixture.options }),
+      },
+    ],
+    ...(compactionFixture?.providers && { providers: compactionFixture.providers }),
     ...(failing && {
       providers: {
         omfail: {
@@ -271,7 +292,16 @@ async function run(lane) {
       },
     }),
   });
-  const start = (lane) => startServer({ dir, project, config, traceFile, seedFile, lane, failing });
+  const start = (lane) =>
+    startServer({
+      dir,
+      project,
+      config,
+      traceFile,
+      seedFile,
+      lane,
+      failing: failing ?? compactionFixture?.providers,
+    });
   let host;
   const api = (...args) => host.api(...args);
   const owned = new Set();
@@ -285,13 +315,13 @@ async function run(lane) {
     api("POST", "/api/session", {
       title: `Observational Memory live ${lane}`,
       agent: "build",
-      model: PRIMARY,
+      model,
       location: { directory: project },
     }).then(own);
   try {
     host = await start(lane);
     const sessionID = await create();
-    const send = async (id, text) => {
+    const send = async (id, text, expected = model) => {
       const admission = await api("POST", `/api/session/${id}/prompt`, { text });
       await archive(id);
       await api("POST", `/api/experimental/session/${id}/wait`);
@@ -306,8 +336,8 @@ async function run(lane) {
       writeJson(path.join(dir, "plugin.json"), plugin ?? null);
       assert.equal(plugin?.state.status, "active", JSON.stringify(plugin?.state));
       assert.equal(settled.outcome, "succeeded", `Primary ${lane} ${settled.outcome}`);
-      assert.equal(settled.model?.providerID, PRIMARY.providerID);
-      assert.equal(settled.model?.id, PRIMARY.id);
+      assert.equal(settled.model?.providerID, expected.providerID);
+      assert.equal(settled.model?.id, expected.id);
       assert.ok(settled.time.archived, `Session ${lane} was not archived`);
       return admission;
     };
@@ -423,6 +453,18 @@ async function run(lane) {
         stubRequests: requests.length,
         attempts,
       };
+    } else if (compactionFixture) {
+      result = await phase5(lane, {
+        api,
+        send,
+        sessionID,
+        traces,
+        until,
+        fixture: compactionFixture,
+        dir,
+        archive,
+        save: (name, value) => writeJson(path.join(dir, `${name}.json`), value),
+      });
     } else {
       result = await phase4(lane, {
         api,
@@ -447,11 +489,15 @@ async function run(lane) {
       tokens.length &&
         tokens.every(
           ([pending, active]) =>
-            pending < (phase3 ? 60_000 : 6_000) && active < (phase3 ? 44_000 : 20_000),
+            pending < (phase3 || phaseFive ? 60_000 : 6_000) && active < (phase3 ? 44_000 : 20_000),
         ),
       `A non-blocking fixture crossed a threshold: ${JSON.stringify(tokens)}`,
     );
-    const maxNonBlockingHookMs = Math.max(...hooks.map(({ hookMs }) => hookMs));
+    const maxNonBlockingHookMs = Math.max(
+      ...entries
+        .filter(({ event }) => event === "hook" || event === "generate-hook")
+        .map(({ hookMs }) => hookMs),
+    );
     assert.ok(maxNonBlockingHookMs < 50, `Non-block hook exceeded 50ms: ${maxNonBlockingHookMs}`);
     assert.ok(!entries.some(({ event }) => event === "model-error"));
     const cursorScans = hooks.reduce((total, { cursorScans }) => total + cursorScans, 0);
@@ -481,19 +527,35 @@ async function run(lane) {
     } finally {
       await host?.stop();
       await failing?.close();
+      await compactionFixture?.close();
     }
   }
 }
 
 const outcomes = new Array(lanes.length);
 const pending = lanes.entries();
+let failedPhase5 = false;
 await Promise.all(
   Array.from({ length: Math.min(MAX_CONCURRENT_LANES, lanes.length) }, async () => {
     for (const [i, lane] of pending) {
+      if (failedPhase5) {
+        outcomes[i] = {
+          ok: false,
+          lane,
+          error: "Not started after a required Phase 5 lane failed",
+        };
+        continue;
+      }
       try {
-        outcomes[i] = { ok: true, ...(await run(lane)) };
+        outcomes[i] = { ok: true, ...(lane === "L14" && { probe: true }), ...(await run(lane)) };
       } catch (error) {
-        outcomes[i] = { ok: false, lane, error: String(error) };
+        outcomes[i] = {
+          ok: false,
+          lane,
+          ...(lane === "L14" && { probe: true }),
+          error: String(error),
+        };
+        if (PHASE5.includes(lane) && lane !== "L14") failedPhase5 = true;
       }
     }
   }),
@@ -510,4 +572,4 @@ const summary = {
 };
 writeJson(path.join(out, "summary.json"), summary);
 console.log(JSON.stringify(summary, null, 2));
-process.exitCode = outcomes.every(({ ok }) => ok) ? 0 : 1;
+process.exitCode = outcomes.every(({ ok, probe }) => ok || probe) ? 0 : 1;

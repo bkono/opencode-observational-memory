@@ -1,7 +1,9 @@
 import { expect, test } from "vitest";
+import { matchingPreparation, seedFork } from "../history.ts";
 import { createProjection, timeFormats } from "../projection.ts";
 import { createStore, type IndexEntry, memoryStorage, replay } from "../store.ts";
 import { rng, START } from "./context-fixtures.ts";
+import { recordJson as jsonPhase4, parseRecord as parsePhase4 } from "./fixtures/phase4-records.ts";
 
 const SID = "ses_records";
 const PREFIX = `om/v1/${SID}/r/`;
@@ -41,6 +43,168 @@ const activate = (id: string) => ({
   },
 });
 const fingerprint = (id: string): IndexEntry => [id, "user", START];
+
+const prepared = {
+  ...envelope(1, "keep"),
+  kind: "preparation",
+  id: "prep",
+  keep: "keep",
+  keepID: "keep",
+  base: "first",
+  checkpoint: "check",
+  chunkIds: ["first"],
+  mode: "text",
+  kept: [fingerprint("kept-assistant")],
+};
+const published = {
+  ...envelope(2, "check"),
+  kind: "activation",
+  trigger: "compaction",
+  preparation: "prep",
+  chunkIds: ["first"],
+  exempt: [],
+};
+const first = { ...envelope(0, "first"), ...chunk("first"), kind: "chunk" };
+const checkpoint = {
+  id: "check",
+  type: "compaction",
+  created: START + 2,
+  checkpoint: { status: "completed" as const, native: false, preparation: "prep" },
+};
+
+test("A5: a phase-4 reader skips preparation and applies the publishing activation", async () => {
+  const storage = memoryStorage();
+  const store = createStore(storage, WRITER);
+  await store.commit(buffer("first"));
+  await store.commit({
+    sessionId: SID,
+    at: START + 1,
+    anchor: "keep",
+    seen: [fingerprint("keep")],
+    change: { ...prepared, kind: "prepare", mode: "text" },
+  });
+  await store.commit({
+    ...activate("first"),
+    at: START + 2,
+    anchor: "check",
+    seen: [["check", "compaction", START + 2]],
+    change: { ...activate("first").change, trigger: "compaction", preparation: "prep" },
+  });
+  const phase4 = (await storage.scan({ prefix: PREFIX })).entries.map(({ value }) =>
+    parsePhase4(value),
+  );
+  expect(phase4.map((record) => record?.kind)).toEqual(["chunk", "unknown", "activation"]);
+  expect(phase4[1]?.seen).toEqual([fingerprint("keep")]);
+  expect(phase4[2]).not.toHaveProperty("preparation");
+  const oldSnapshot = replay(
+    phase4.map((record) =>
+      record?.kind === "unknown"
+        ? { ...record, kind: "_phase4_unknown" }
+        : record && jsonPhase4(record),
+    ),
+  );
+  expect(oldSnapshot.preparation).toBeUndefined();
+  expect(oldSnapshot.section?.chunks.map(({ id }) => id)).toEqual(["first"]);
+  expect((await store.read(SID)).preparation?.published).toBe(true);
+});
+
+test("B51: rewind removes publication at the checkpoint but preserves an earlier preparation", () => {
+  const before = replay([first, prepared, published]);
+  expect(before.preparation?.published).toBe(true);
+  expect([...before.index.pos.keys()]).toEqual(["first", "keep", "kept-assistant", "check"]);
+  const rewound = replay([
+    first,
+    prepared,
+    published,
+    {
+      ...envelope(3, "kept-assistant"),
+      seen: [],
+      anchor: undefined,
+      kind: "rewind",
+      to: "check",
+      source: "history",
+    },
+  ]);
+  expect(rewound.preparation?.published).toBe(false);
+  expect(rewound.section).toBeUndefined();
+  expect(rewound.engine.buffered.map(({ id }) => id)).toEqual(["first"]);
+  expect(matchingPreparation(rewound, [])).toBeUndefined();
+  expect(
+    replay([
+      first,
+      prepared,
+      published,
+      {
+        ...envelope(3),
+        seen: [],
+        anchor: undefined,
+        kind: "rewind",
+        to: "keep",
+        source: "history",
+      },
+    ]).preparation,
+  ).toBeUndefined();
+});
+
+test("B52: a fork inherits a preparation and matches its copied checkpoint before publication", () => {
+  const source = replay([
+    first,
+    {
+      ...prepared,
+      seen: [...prepared.seen, ["check", "compaction", checkpoint.created]],
+    },
+  ]);
+  const copy = { ...checkpoint, id: "copy" };
+  const { change, ...seed } = seedFork(
+    source,
+    SID,
+    { type: "through", messageID: "check" },
+    [copy],
+    checkpoint,
+  );
+  const forked = replay([{ ...envelope(0), ...seed, ...change }]);
+  expect(forked.aliases.get("copy")).toBe("check");
+  expect(matchingPreparation(forked, [copy])?.id).toBe("prep");
+  expect(matchingPreparation(forked, [{ ...copy, id: "wrong" }])).toBeUndefined();
+});
+
+test("§6.7: only a new matching checkpoint can settle a live preparation for publication", () => {
+  const snapshot = replay([first, prepared]);
+  expect(matchingPreparation(snapshot, [checkpoint])?.id).toBe("prep");
+  expect(matchingPreparation(snapshot, [{ ...checkpoint, id: "first" }])).toBeUndefined();
+  for (const preparation of [undefined, "different"]) {
+    expect(
+      matchingPreparation(snapshot, [
+        {
+          ...checkpoint,
+          checkpoint: { status: "completed", native: false, preparation },
+        },
+      ]),
+    ).toBeUndefined();
+  }
+  expect(
+    matchingPreparation(snapshot, [
+      {
+        ...checkpoint,
+        checkpoint: { status: "failed", reason: "manual" },
+      },
+    ]),
+  ).toBeUndefined();
+  expect(
+    matchingPreparation(
+      replay([
+        first,
+        prepared,
+        {
+          ...prepared,
+          seq: 2,
+          id: "new",
+        },
+      ]),
+      [checkpoint],
+    ),
+  ).toBeUndefined();
+});
 
 test("B57: replay folds 2,500 records across storage pages in key order", async () => {
   const storage = memoryStorage();
@@ -178,6 +342,20 @@ test("B57: moving A to B and back advances the still-live writer without a confl
     key(1, "89abcdef"),
     key(2),
   ]);
+});
+
+test("B39/A6: a read-only inspection sees fresh keys without adopting the writer's cache", async () => {
+  const storage = memoryStorage();
+  const writer = createStore(storage, WRITER);
+  const reader = createStore(storage, "89abcdef");
+  await writer.commit(buffer("u1"));
+  await reader.read(SID);
+  await writer.commit(buffer("u2"));
+  expect((await reader.inspect(SID)).nextSeq).toBe(2);
+  expect((await reader.read(SID)).nextSeq).toBe(1);
+  const reloads: string[] = [];
+  expect((await reader.refresh(SID, () => reloads.push(SID))).nextSeq).toBe(2);
+  expect(reloads).toEqual([SID]);
 });
 
 test("B57: replay(scan) equals the cached snapshot after every commit", async () => {

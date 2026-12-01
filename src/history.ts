@@ -1,10 +1,31 @@
 import { type ForkBoundary, type ForkData, recordJson } from "./records.ts";
 import type { HistoryIndex, IndexEntry, MemorySnapshot } from "./store.ts";
 
+type CompactionReason = "manual" | "auto";
+export type Checkpoint =
+  | { readonly status: "running" | "failed"; readonly reason: CompactionReason }
+  | {
+      readonly status: "completed";
+      readonly native: boolean;
+      readonly preparation?: string;
+      readonly keepID?: string;
+    };
+
 export interface Row {
   readonly id: string;
   readonly type: string;
   readonly created: number;
+  readonly checkpoint?: Checkpoint;
+}
+
+export function matchingPreparation(snapshot: MemorySnapshot, rows: readonly Row[]) {
+  const { preparation, aliases } = snapshot;
+  const first = rows[0];
+  if (!preparation || preparation.published || first?.checkpoint?.status !== "completed") return;
+  const id = aliases.get(first.id) ?? first.id;
+  if (id === preparation.base || first.checkpoint.preparation !== preparation.id) return;
+  if (preparation.checkpoint !== undefined && id !== preparation.checkpoint) return;
+  return preparation;
 }
 
 const fingerprint = (type: string, created: number) => `${type}:${created}`;

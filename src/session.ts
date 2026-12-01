@@ -1,12 +1,22 @@
 import { randomUUID } from "node:crypto";
+import type { SessionCompactionResult } from "@opencode/plugin/promise/session";
+import {
+  type CompactionFallback,
+  chooseKeep,
+  OM_POINTER,
+  planCompaction,
+  retainedTailFits,
+} from "./compaction.ts";
 import {
   type ActivationTrigger,
   activatableChunks,
+  applyActivation,
   type Backoff,
   type BackoffKind,
   BLOCKING_CONCURRENCY,
   BUFFER_WAIT_MS,
   type Chunk,
+  computeStatus,
   continueRunStart,
   conversationTokens,
   decideReflection,
@@ -14,6 +24,7 @@ import {
   decideStep,
   isBackedOff,
   planBlocking,
+  protectedRequestId,
   recordFailure,
   recordSuccess,
   runAnchorId,
@@ -22,7 +33,7 @@ import {
   THRESHOLDS,
   type Unit,
 } from "./engine/index.ts";
-import { bindAliases, firstDeleted, type Row, seedFork } from "./history.ts";
+import { bindAliases, firstDeleted, matchingPreparation, type Row, seedFork } from "./history.ts";
 import {
   type ContextHost,
   type ForkInfo,
@@ -42,9 +53,11 @@ import {
   type IndexEntry,
   type MemorySnapshot,
   type MemoryStore,
+  publicationChange,
   type ReflectionCandidate,
   reflectionIsLive,
   type SectionInputs,
+  withPublication,
 } from "./store.ts";
 import { renderTranscript } from "./transcript.ts";
 import {
@@ -66,7 +79,20 @@ type RewindSource = "history" | "event";
 type Anchor = { readonly anchor?: string; readonly seen: readonly IndexEntry[] };
 type ForkCounts = { readonly bound: number; readonly unbound: number; readonly copied: number };
 type ForkSource = { readonly snapshot: MemorySnapshot; readonly rows: readonly Row[] };
-export type FailureStage = "gate" | "context" | "revert" | "fork" | BackoffKind;
+export type FailureStage = "gate" | "context" | "compaction" | "revert" | "fork" | BackoffKind;
+
+type SessionTrace =
+  | { event: "prepare-start"; checkpoint?: string; reason: "manual" | "auto" | "background" }
+  | {
+      event: "prepared";
+      id: string;
+      keepID: string;
+      checkpoint?: string;
+      units: readonly { id: string; visibleId: string; covered: boolean; protected: boolean }[];
+    }
+  | { event: "published"; id: string; checkpoint: string; chunkIds: readonly string[] }
+  | { event: "generate-raw"; reason: "fork" | "rewind" | "read-only" }
+  | ({ event: "generate-shaped"; at: number } & ModelRef);
 
 export interface SessionDeps {
   readonly host: ContextHost;
@@ -75,14 +101,20 @@ export interface SessionDeps {
   readonly time: ReturnType<typeof timeFormats>;
   readonly observer?: ModelPort<ObserveInput, Observed>;
   readonly reflector?: ModelPort<ReflectInput, Reflected>;
-  readonly fail: (sessionID: SessionID, stage: FailureStage, attempts?: readonly Attempt[]) => void;
+  readonly fail: (
+    sessionID: SessionID,
+    stage: FailureStage,
+    details?: { attempts?: readonly Attempt[]; reason?: CompactionFallback },
+  ) => void;
   readonly served: (sessionID: SessionID, kind: BackoffKind, result: ModelText) => void;
   readonly rewound: (sessionID: SessionID, to: string, source: RewindSource) => void;
   readonly forked: (sessionID: SessionID, counts: ForkCounts) => void;
   readonly forkSource: (sessionID: SessionID) => Promise<ForkSource>;
+  readonly traced: (sessionID: SessionID, entry: SessionTrace) => void;
 }
 
 type Work = { readonly epoch: number; readonly abort: AbortController };
+type Preparing = { readonly abort: AbortController; checkpoint?: string | null };
 type BufferWork = Work & {
   readonly kind: "buffer";
   readonly committed: Promise<void>;
@@ -166,18 +198,22 @@ async function invoke<Input, Output extends ModelText>(
   }
 }
 
-async function waitFor(work: BufferWork | undefined): Promise<void> {
-  if (!work) return;
+async function waitFor(work: BufferWork | undefined, signal?: AbortSignal): Promise<void> {
+  if (!work || signal?.aborted) return;
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let stop: (() => void) | undefined;
   try {
     await Promise.race([
       work.committed,
       new Promise<void>((resolve) => {
+        stop = resolve;
+        signal?.addEventListener("abort", stop, { once: true });
         timeout = setTimeout(resolve, BUFFER_WAIT_MS);
       }),
     ]);
   } finally {
     clearTimeout(timeout);
+    if (stop) signal?.removeEventListener("abort", stop);
   }
 }
 
@@ -236,6 +272,7 @@ export class Session {
   private visibleIds = new Set<string>();
   private checkedAnchor?: string;
   private lastRunStart?: string;
+  private lastShapedGenerate?: ModelRef & { at: number };
   private boundary: Anchor = { seen: [] };
   private aliases?: MemorySnapshot["aliases"];
   private forkInfo?: ForkInfo | null;
@@ -246,6 +283,7 @@ export class Session {
   private disposed = false;
   private observation: Slot = IDLE;
   private reflection: Slot = IDLE;
+  private preparing?: Preparing;
   private reflected?: ReflectionCandidate;
   private backoff: Backoff = {};
 
@@ -258,6 +296,46 @@ export class Session {
 
   shape(messages: readonly RequestMessage[], model: ModelRef, access?: RecallAccess) {
     return this.turns.run(() => this.shapeTurn(messages, model, access));
+  }
+
+  shapeGenerate(messages: RequestMessage[], model: ModelRef): Promise<RequestMessage[]> {
+    return this.lock.run(async () => {
+      if (this.disposed || !messages.some((m) => m.role !== "system" && m.role !== "tool" && m.id))
+        return messages;
+      let snapshot = await this.deps.store.inspect(this.id);
+      const raw = (reason: "fork" | "rewind" | "read-only") => {
+        this.deps.traced(this.id, { event: "generate-raw", reason });
+        return messages;
+      };
+      if (snapshot.readOnly) return raw("read-only");
+      if (
+        !snapshot.nextSeq &&
+        (this.forkInfo === undefined ? await this.deps.host.forkOf(this.id) : this.forkInfo)
+      )
+        return raw("fork");
+      const facts = await this.deps.host.rows(this.id);
+      if (this.disposed) return messages;
+      const rows = historyRows(facts);
+      const aliases = snapshot.ancestry.length
+        ? bindAliases(snapshot.index, snapshot.aliases, rows, isCopied)
+        : snapshot.aliases;
+      if (firstDeleted(snapshot, rows, aliases)) return raw("rewind");
+      snapshot = { ...snapshot, aliases };
+      const tape = transcriptTape(messages, aliases);
+      const transcript = indexTranscript(tape, facts, this.deps.time.timestamp, this.markers, {
+        observedUnitIds: snapshot.engine.observedUnitIds,
+        memo: new Map(this.tokens),
+      });
+      const match = matchingPreparation(snapshot, rows);
+      const first = rows[0];
+      if (match && first && transcript.units[0]?.visibleId === first.id)
+        snapshot = withPublication(snapshot, match, transcript.units);
+      const at = this.deps.clock();
+      const { messages: shaped } = this.project(transcript, snapshot, at);
+      this.lastShapedGenerate = { at, providerID: model.providerID, id: model.id };
+      this.deps.traced(this.id, { event: "generate-shaped", ...this.lastShapedGenerate });
+      return shaped;
+    });
   }
 
   fork() {
@@ -371,15 +449,27 @@ export class Session {
       this.checkedAnchor = snapshot.lastAnchor;
       this.visibleIds = visibleIds;
       if (this.disposed) return;
-      let { engine } = snapshot;
       const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
-        observedUnitIds: engine.observedUnitIds,
+        observedUnitIds: snapshot.engine.observedUnitIds,
         memo: this.tokens,
       });
+      snapshot = await this.publishIfCheckpointed(
+        { ...snapshot, aliases },
+        transcript,
+        boundary,
+        loadRows,
+      );
+      let { engine } = snapshot;
       this.boundary = boundary;
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
       const now = this.deps.clock();
+      const generate = this.lastShapedGenerate;
+      const assistantAt = transcript.lastAssistant?.createdAt;
+      const lastActivityAt =
+        generate?.providerID === model.providerID && generate.id === model.id
+          ? Math.max(assistantAt ?? 0, generate.at)
+          : assistantAt;
       const chunkIds = staleChunkIds(engine, new Set(tape.heads.keys()));
       if (chunkIds.length > 0) {
         ({ engine } = await this.save({
@@ -396,10 +486,9 @@ export class Session {
               now,
               provider: model.providerID,
               lastProvider: transcript.lastAssistant?.provider,
-              lastActivityAt: transcript.lastAssistant?.createdAt,
-              cacheTtlMs: transcript.lastAssistant
-                ? await this.deps.host.cacheTtlMs(model)
-                : undefined,
+              lastActivityAt,
+              cacheTtlMs:
+                lastActivityAt !== undefined ? await this.deps.host.cacheTtlMs(model) : undefined,
             })
           : decideStep(transcript.units, engine, this.gates(now));
       return { transcript, actions, runStart: runStart ? anchor : undefined };
@@ -434,8 +523,42 @@ export class Session {
     });
   }
 
+  private async publishIfCheckpointed(
+    snapshot: MemorySnapshot,
+    transcript: IndexedTranscript,
+    boundary: Anchor,
+    loadRows: () => Promise<RowFactIndex>,
+  ) {
+    const { preparation } = snapshot;
+    if (
+      !preparation ||
+      preparation.published ||
+      transcript.units[0]?.id === preparation.base ||
+      this.disposed
+    )
+      return snapshot;
+    const rows = historyRows(await loadRows());
+    const match = matchingPreparation(snapshot, rows);
+    const checkpoint = rows[0];
+    if (!match || !checkpoint || transcript.units[0]?.visibleId !== checkpoint.id || this.disposed)
+      return snapshot;
+    const saved = await this.commit(publicationChange(match, transcript.units), {
+      ...boundary,
+      anchor: snapshot.aliases.get(checkpoint.id) ?? checkpoint.id,
+    });
+    if (saved.preparation?.published)
+      this.deps.traced(this.id, {
+        event: "published",
+        id: match.id,
+        checkpoint: checkpoint.id,
+        chunkIds: match.chunkIds,
+      });
+    return saved;
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.preparing?.abort.abort();
     this.invalidateWork();
   }
 
@@ -472,18 +595,243 @@ export class Session {
     );
   }
 
-  reconcileCompaction() {
-    return this.turns.run(() =>
-      this.lock.run(async () => {
-        if (this.disposed) return;
-        this.invalidateWork();
-        const snapshot = await this.readLatest();
-        if (!snapshot.lastAnchor || snapshot.readOnly || this.disposed) return;
-        const rows = historyRows(await this.deps.host.rows(this.id));
-        const to = firstDeleted(snapshot, rows, this.bindForkRows(snapshot, rows));
-        if (to !== undefined && !this.disposed) await this.rewind(to, "history", { seen: [] });
-      }),
-    );
+  prepareCompaction(
+    messages: readonly RequestMessage[],
+    model: ModelRef,
+    hasResult: boolean,
+  ): Promise<SessionCompactionResult | undefined> {
+    return this.turns.run(async () => {
+      if (this.disposed) return;
+      const work: Preparing = { abort: new AbortController() };
+      this.preparing = work;
+      const { signal } = work.abort;
+      try {
+        const input = await this.lock.run(async () => {
+          const loadRows = () => this.deps.host.rows(this.id);
+          const facts = await loadRows();
+          const rows = historyRows(facts);
+          const running = rows.findLast(({ checkpoint }) => checkpoint?.status === "running");
+          work.checkpoint = running?.id ?? null;
+          let snapshot = await this.bootstrapFork(await this.readLatest(), async () => facts);
+          this.readOnly = snapshot.readOnly;
+          if (snapshot.readOnly || signal.aborted) return;
+          const aliases = this.bindForkRows(snapshot, rows);
+          const tape = transcriptTape(messages, aliases);
+          const to = firstDeleted(snapshot, rows, aliases);
+          if (to !== undefined) {
+            snapshot = await this.rewind(to, "history", { seen: [] });
+          } else if (
+            [...this.visibleIds].some(
+              (id) => !facts.has(id) || (running && !tape.heads.has(aliases.get(id) ?? id)),
+            )
+          ) {
+            this.invalidateWork();
+          }
+          if (hasResult || signal.aborted) return;
+          const latest = rows.findLast(({ checkpoint }) => checkpoint?.status === "completed");
+          if (latest?.checkpoint?.status === "completed" && latest.checkpoint.native) {
+            this.deps.fail(this.id, "compaction", { reason: "native-checkpoint" });
+            return;
+          }
+          const reason =
+            running?.checkpoint?.status === "running" ? running.checkpoint.reason : "background";
+          this.deps.traced(this.id, { event: "prepare-start", reason, checkpoint: running?.id });
+          const boundary = latestUnits(
+            tape,
+            { visible: facts, ordered: facts },
+            { ...snapshot, aliases },
+          );
+          return {
+            facts,
+            rows,
+            aliases,
+            tape,
+            boundary,
+            running,
+            epoch: this.epoch,
+            pending: running && this.observation.kind === "buffer" ? this.observation : undefined,
+          };
+        });
+        if (!input) return;
+        await waitFor(input.pending, signal);
+        if (input.pending) {
+          await this.lock.run(() => {
+            if (!signal.aborted && this.observation === input.pending) this.retire("observation");
+          });
+        }
+        if (signal.aborted) return;
+        const port = input.running ? this.deps.observer : undefined;
+        const windowTokens = await this.deps.host.inputWindow(model, this.id);
+        const plan = await this.lock.run(async () => {
+          const snapshot = await this.readLatest();
+          if (signal.aborted || snapshot.readOnly || input.epoch !== this.epoch) return;
+          const transcript = indexTranscript(
+            input.tape,
+            input.facts,
+            this.deps.time.timestamp,
+            this.markers,
+            {
+              observedUnitIds: new Set(),
+              memo: new Map(),
+            },
+          );
+          const canObserve = port?.available() ?? false;
+          const { units } = transcript;
+          const unretainable = new Set(
+            input.rows
+              .filter(({ checkpoint }) => checkpoint?.status === "completed")
+              .map(({ id }) => input.aliases.get(id) ?? id)
+              .filter((id) => transcript.unitsById.has(id)),
+          );
+          const { batches, activate, cap } = planCompaction(units, snapshot.engine, {
+            canObserve,
+            background: !input.running,
+            windowTokens,
+            unretainable,
+          });
+          if (input.running && !canObserve) {
+            const ready = applyActivation(snapshot.engine, activate, snapshot.engine.exemptUnitIds);
+            if (computeStatus(units, ready).mustBlock) {
+              this.deps.fail(this.id, "compaction");
+              return;
+            }
+          }
+          const prior = matchingPreparation({ ...snapshot, aliases: input.aliases }, input.rows);
+          return { snapshot, transcript, batches, activate, prior, unretainable, cap };
+        });
+        if (!plan) return;
+        const chunks: ChunkDraft[] = [];
+        if (port && plan.batches.length) {
+          const priorTitle = await this.title();
+          const memory = observerMemory(plan.snapshot, "block");
+          for (let i = 0; i < plan.batches.length; i += BLOCKING_CONCURRENCY) {
+            if (signal.aborted) return;
+            const results = await Promise.all(
+              plan.batches.slice(i, i + BLOCKING_CONCURRENCY).map(async (units) => ({
+                chunk: observationChunk(units),
+                outcome: await invoke(
+                  port,
+                  {
+                    ...memory,
+                    priorTitle,
+                    transcript: renderTranscript(
+                      plan.transcript,
+                      units,
+                      input.facts,
+                      this.deps.time.zone,
+                    ),
+                  },
+                  signal,
+                ),
+              })),
+            );
+            if (signal.aborted) return;
+            for (const { chunk, outcome } of results) {
+              if (!outcome.ok) {
+                this.modelFailed("block", outcome.attempts);
+                return;
+              }
+              chunks.push({ ...forRecord(outcome.text), ...chunk });
+              this.modelServed("block", outcome.text);
+            }
+          }
+        }
+        return await this.lock.run(async () => {
+          const { anchor, seen } = input.boundary;
+          if (!anchor || signal.aborted || input.epoch !== this.epoch) return;
+          const { units } = plan.transcript;
+          const prospective = [...plan.activate, ...chunks];
+          const covered = new Set([
+            ...plan.snapshot.engine.observedUnitIds,
+            ...prospective.flatMap(({ unitIds }) => unitIds),
+          ]);
+          if ([...plan.unretainable].some((id) => !covered.has(id))) {
+            this.deps.fail(this.id, "compaction");
+            return;
+          }
+          const keep = chooseKeep(units, covered);
+          if (!keep || !input.facts.has(keep.visibleId)) return;
+          const tail = units.slice(units.indexOf(keep));
+          if (!retainedTailFits(tail, plan.cap)) {
+            this.deps.fail(this.id, "compaction", { reason: "retained-tail-over-cap" });
+            return;
+          }
+          if (work.checkpoint && chunks.length) {
+            const fact = (await this.deps.host.rows(this.id)).get(work.checkpoint);
+            if (
+              fact?.kind !== "injected" ||
+              fact.type !== "compaction" ||
+              fact.checkpoint?.status !== "running"
+            )
+              return;
+          }
+          for (const chunk of chunks) {
+            if (signal.aborted) return;
+            await this.commit({ kind: "buffer", chunk }, { anchor, seen });
+          }
+          if (signal.aborted) return;
+          const id = randomUUID();
+          const indexed: IndexEntry[] = input.running
+            ? [[input.running.id, input.running.type, input.running.created]]
+            : [];
+          const first = input.rows[0]?.id;
+          const kept = tail.flatMap(({ id, visibleId }) => {
+            const fact = input.facts.get(visibleId);
+            if (!fact) return [];
+            const { type, created } = historyRow(visibleId, fact);
+            return [[id, type, created] satisfies IndexEntry];
+          });
+          await this.commit(
+            {
+              kind: "prepare",
+              id,
+              keep: keep.id,
+              keepID: keep.visibleId,
+              chunkIds: [
+                ...new Set([...(plan.prior?.chunkIds ?? []), ...prospective.map(({ id }) => id)]),
+              ],
+              checkpoint: input.running?.id,
+              base: first && (input.aliases.get(first) ?? first),
+              mode: "text",
+              kept,
+            },
+            { anchor, seen: [...seen, ...indexed] },
+          );
+          if (signal.aborted) return;
+          const protectedId = protectedRequestId(units);
+          this.deps.traced(this.id, {
+            event: "prepared",
+            id,
+            keepID: keep.visibleId,
+            checkpoint: input.running?.id,
+            units: units.map(({ id, visibleId }) => ({
+              id,
+              visibleId,
+              covered: covered.has(id),
+              protected: id === protectedId,
+            })),
+          });
+          return { summary: OM_POINTER, metadata: { keepID: keep.visibleId, omPreparation: id } };
+        });
+      } finally {
+        this.preparing = undefined;
+      }
+    });
+  }
+
+  async abortCompaction(inputID?: string) {
+    const work = this.preparing;
+    if (!work || work.checkpoint === null) return;
+    if (inputID !== undefined && work.checkpoint !== undefined) {
+      if (work.checkpoint === inputID) work.abort.abort();
+      return;
+    }
+    const rows = historyRows(await this.deps.host.rows(this.id));
+    const row = work.checkpoint
+      ? rows.find(({ id }) => id === work.checkpoint)
+      : rows.findLast(({ checkpoint }) => checkpoint !== undefined);
+    if (row?.checkpoint?.status === "failed" && (inputID === undefined || inputID === row.id))
+      work.abort.abort();
   }
 
   modelBackoff(): Backoff {
@@ -519,6 +867,7 @@ export class Session {
     this.invalidateWork();
     this.boundary = { seen: [] };
     this.lastRunStart = undefined;
+    this.lastShapedGenerate = undefined;
     this.checkedAnchor = undefined;
     this.lastTranscript = undefined;
   }
@@ -579,8 +928,7 @@ export class Session {
     }
   }
 
-  private commit(change: AnchoredMemoryChange) {
-    const { anchor, seen } = this.boundary;
+  private commit(change: AnchoredMemoryChange, { anchor, seen } = this.boundary) {
     if (!anchor) throw new Error("No visible unit for a memory record");
     if (this.disposed) throw new Error("OM session is disposed");
     return this.save({
@@ -664,7 +1012,7 @@ export class Session {
 
   private modelFailed(kind: BackoffKind, attempts: readonly Attempt[]) {
     this.backoff = recordFailure(this.backoff, kind, this.deps.clock());
-    this.deps.fail(this.id, kind, attempts);
+    this.deps.fail(this.id, kind, { attempts });
   }
 
   private modelServed(kind: BackoffKind, text: ModelText) {

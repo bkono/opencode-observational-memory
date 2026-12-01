@@ -18,6 +18,7 @@ import {
   type ForkData,
   type IndexEntry,
   type OmRecord,
+  type PreparationRecord,
   parseRecord,
   RECORD_VERSION,
   type ReflectionRecord,
@@ -59,6 +60,7 @@ interface Projection {
   readonly engine: EngineState<ChunkRecord>;
   readonly hint: TaskFields;
   readonly section?: SectionInputs;
+  readonly preparation?: PreparationRecord & { readonly published: boolean };
 }
 
 export interface HistoryIndex {
@@ -82,6 +84,7 @@ const EMPTY_PROJECTION: Projection = {
   engine: { ...EMPTY_STATE, buffered: [] },
   hint: {},
   section: undefined,
+  preparation: undefined,
 };
 const EMPTY: MemorySnapshot = {
   ...EMPTY_PROJECTION,
@@ -97,6 +100,8 @@ function foldData(state: Projection, record: DataRecord): Projection {
   switch (record.kind) {
     case "unknown":
       return state;
+    case "preparation":
+      return { ...state, preparation: { ...record, published: false } };
     case "chunk": {
       const covered = new Set([
         ...engine.observedUnitIds,
@@ -122,6 +127,11 @@ function foldData(state: Projection, record: DataRecord): Projection {
       const chunks = [...new Set(record.chunkIds)].flatMap((id) => buffered.get(id) ?? []);
       if (!chunks.length) return state;
       return {
+        ...state,
+        preparation:
+          state.preparation && state.preparation.id === record.preparation
+            ? { ...state.preparation, published: true }
+            : state.preparation,
         engine: applyActivation(engine, chunks, new Set(record.exempt)),
         hint,
         section: {
@@ -136,6 +146,7 @@ function foldData(state: Projection, record: DataRecord): Projection {
       const folded = new Set(record.foldedChunkIds);
       const chunks = section?.chunks.filter(({ id }) => !folded.has(id)) ?? [];
       return {
+        ...state,
         hint: { task: record.task || hint.task, suggestion: record.suggestion || hint.suggestion },
         engine: {
           ...applyPrefixChange(engine, new Set(record.exempt)),
@@ -235,10 +246,11 @@ function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
       nextSeq,
     };
   }
+  const index = extendIndex(state.index, record.seen);
   return {
     ...state,
     ...foldData(state, record),
-    index: extendIndex(state.index, record.seen),
+    index: record.kind === "preparation" ? extendIndex(index, record.kept) : index,
     lastAnchor: record.anchor ?? state.lastAnchor,
     live: [...state.live, record],
     nextSeq,
@@ -257,13 +269,16 @@ export function replay(values: readonly unknown[]): MemorySnapshot {
 }
 
 export type ChunkDraft = Omit<ChunkRecord, keyof Envelope | "kind">;
+type PreparationDraft = Omit<PreparationRecord, keyof Envelope | "kind">;
 export type AnchoredMemoryChange =
   | { readonly kind: "buffer"; readonly chunk: ChunkDraft }
+  | ({ readonly kind: "prepare" } & PreparationDraft)
   | {
       readonly kind: "activate";
       readonly chunkIds: readonly string[];
       readonly trigger: ActivationTrigger;
       readonly visibleUnits: readonly UnitInput[];
+      readonly preparation?: string;
     }
   | {
       readonly kind: "reflect";
@@ -288,8 +303,35 @@ type CommitInput = {
 
 export interface MemoryStore {
   read(sessionId: string): Promise<MemorySnapshot>;
+  inspect(sessionId: string): Promise<MemorySnapshot>;
   refresh(sessionId: string, onReload?: () => void): Promise<MemorySnapshot>;
   commit(input: CommitInput, onReload?: () => void): Promise<MemorySnapshot>;
+}
+
+export function publicationChange(
+  preparation: PreparationRecord,
+  visibleUnits: readonly UnitInput[],
+) {
+  return {
+    kind: "activate",
+    trigger: "compaction",
+    preparation: preparation.id,
+    chunkIds: preparation.chunkIds,
+    visibleUnits,
+  } satisfies AnchoredMemoryChange;
+}
+
+export function withPublication(
+  snapshot: MemorySnapshot,
+  preparation: PreparationRecord,
+  units: readonly UnitInput[],
+): MemorySnapshot {
+  const record = nextRecord(snapshot, {
+    at: preparation.at,
+    anchor: preparation.keep,
+    change: publicationChange(preparation, units),
+  });
+  return record?.kind === "activation" ? { ...snapshot, ...foldData(snapshot, record) } : snapshot;
 }
 
 export function reflectionIsLive(
@@ -303,7 +345,10 @@ export function reflectionIsLive(
   );
 }
 
-function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | undefined {
+function nextRecord(
+  snapshot: MemorySnapshot,
+  input: Pick<CommitInput, "anchor" | "at" | "change" | "seen">,
+): OmRecord | undefined {
   const { change, anchor, at } = input;
   const { nextSeq: seq, index } = snapshot;
   const end = change.kind === "rewind" ? index.pos.get(change.to) : index.entries.length;
@@ -321,13 +366,21 @@ function nextRecord(snapshot: MemorySnapshot, input: CommitInput): OmRecord | un
     case "buffer":
       if (snapshot.live.some((r) => r.kind === "chunk" && r.id === change.chunk.id)) return;
       return { ...change.chunk, kind: "chunk", ...base };
+    case "prepare":
+      return { ...change, kind: "preparation", ...base };
     case "activate":
+      if (
+        change.preparation !== undefined &&
+        (snapshot.preparation?.id !== change.preparation || snapshot.preparation.published)
+      )
+        return;
       if (!change.chunkIds.some((id) => snapshot.engine.buffered.some((chunk) => chunk.id === id)))
         return;
       return {
         kind: "activation",
         chunkIds: change.chunkIds,
         trigger: change.trigger,
+        preparation: change.preparation,
         exempt: [...exemptUnitIds(change.visibleUnits)],
         ...base,
       };
@@ -417,18 +470,22 @@ export function createStore(
     return logs.get(sessionId) ?? loadLog(sessionId);
   }
 
-  async function latestLog(sessionId: string, onReload?: () => void): Promise<Log> {
-    const cached = logs.get(sessionId);
-    if (!cached) return loadLog(sessionId);
-    const log = await cached;
-    if (log.state.readOnly) return log;
+  async function changed(sessionId: string, log: Log): Promise<boolean> {
+    if (log.state.readOnly) return false;
     const prefix = prefixFor(sessionId);
     const { entries } = await storage.scan({
       prefix,
       after: log.lastKey?.slice(0, prefix.length + 10),
       limit: 2,
     });
-    if (!entries.some(({ key }) => key !== log.lastKey)) return log;
+    return entries.some(({ key }) => key !== log.lastKey);
+  }
+
+  async function latestLog(sessionId: string, onReload?: () => void): Promise<Log> {
+    const cached = logs.get(sessionId);
+    if (!cached) return loadLog(sessionId);
+    const log = await cached;
+    if (!(await changed(sessionId, log))) return log;
     onReload?.();
     return loadLog(sessionId);
   }
@@ -445,6 +502,12 @@ export function createStore(
 
   return {
     read: async (sessionId) => (await readLog(sessionId)).state,
+    inspect: (sessionId) =>
+      serialize(sessionId, async () => {
+        const log = await logs.get(sessionId);
+        if (log && !(await changed(sessionId, log))) return log.state;
+        return (await scan(sessionId)).state;
+      }),
     refresh: (sessionId, onReload) =>
       serialize(sessionId, async () => (await latestLog(sessionId, onReload)).state),
     commit(input, onReload) {
