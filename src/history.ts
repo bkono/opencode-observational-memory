@@ -81,6 +81,7 @@ export function bindAliases(
   index: HistoryIndex,
   known: ReadonlyMap<string, string>,
   rows: readonly Row[],
+  canMatch: (row: Row) => boolean = () => true,
 ): Map<string, string> {
   const fixed = rows.flatMap(({ id }, r) => {
     const i = index.pos.get(known.get(id) ?? id);
@@ -91,13 +92,17 @@ export function bindAliases(
   let firstRow = 0;
   let firstPosition = 0;
   for (const { id, r, i } of fixed) {
-    bindSpan(index.entries.slice(firstPosition, i), rows.slice(firstRow, r), aliases);
+    bindSpan(
+      index.entries.slice(firstPosition, i),
+      rows.slice(firstRow, r).filter(canMatch),
+      aliases,
+    );
     const canon = index.entries[i]?.[0];
     if (canon && canon !== id) aliases.set(id, canon);
     firstRow = r + 1;
     firstPosition = i + 1;
   }
-  bindSpan(index.entries.slice(firstPosition), rows.slice(firstRow), aliases);
+  bindSpan(index.entries.slice(firstPosition), rows.slice(firstRow).filter(canMatch), aliases);
   return aliases;
 }
 
@@ -162,16 +167,14 @@ export function seedFork(
   );
   const zeroBindingTip =
     !anyCandidate && checkpoint && (position !== undefined || boundaryRow) ? end : hidden;
-  const inherited = eligible.entries.slice(0, Math.max(lastBound + 1, zeroBindingTip));
+  const inherited = eligible.entries
+    .slice(0, Math.max(lastBound + 1, zeroBindingTip))
+    .filter(([id], i) => bound.has(id) || i < zeroBindingTip);
+  const kept = new Set(inherited.map(([id]) => id));
   const records = source.live
-    .filter(({ anchor }) => {
-      if (!anchor) return false;
-      const i = index.pos.get(anchor);
-      return i !== undefined && i < inherited.length && (bound.has(anchor) || i < zeroBindingTip);
-    })
+    .filter(({ anchor }) => anchor !== undefined && kept.has(anchor))
     .map(recordJson);
 
-  const kept = new Set(inherited.map(([id]) => id));
   const sourceAliases = new Map([...source.aliases].filter(([, canon]) => kept.has(canon)));
   const inheritedIds = new Set(source.ancestry.flatMap(({ aliases }) => [...aliases.values()]));
   for (const [id] of inherited) if (!inheritedIds.has(id)) sourceAliases.set(id, id);

@@ -138,8 +138,8 @@ export function renderTranscript(
   for (const entry of transcript.entries) {
     if (entry.kind === "passthrough" || !selected.has(entry.owner.id)) continue;
     const { owner } = entry;
-    const fact = facts.get(owner.id);
-    const at = fact && "createdAt" in fact ? fact.createdAt : undefined;
+    const fact = facts.get(owner.visibleId);
+    const at = fact?.kind === "system" ? undefined : fact?.createdAt;
     const toolTime = fact?.kind === "assistant" ? (fact.completedAt ?? at) : at;
     if (entry.kind === "head") {
       const marker = transcript.unitsById.get(owner.id)?.marker;

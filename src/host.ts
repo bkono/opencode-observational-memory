@@ -1,10 +1,15 @@
 import type { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import type { Row } from "./history.ts";
+import type { ForkBoundary } from "./records.ts";
 import { resolveAutoActivationTTL } from "./upstream/activation-ttl.ts";
 
 export type SessionID = SessionContext["sessionID"];
 export type ModelRef = SessionContext["model"];
+export interface ForkInfo {
+  readonly source: SessionID;
+  readonly boundary: ForkBoundary;
+}
 type SessionRow = Awaited<ReturnType<Plugin.Context["session"]["context"]>>[number];
 type InjectedType = "synthetic" | "skill" | "shell" | "location-switched" | "compaction";
 
@@ -30,6 +35,7 @@ export interface ContextHost {
   titleOf(sessionID: SessionID): Promise<string | undefined>;
   rows(sessionID: SessionID): Promise<ReadonlyMap<string, RowFact>>;
   owns(sessionID: SessionID, from?: { directory: string; workspaceID?: string }): Promise<boolean>;
+  forkOf(sessionID: SessionID): Promise<ForkInfo | undefined>;
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
 }
 
@@ -118,6 +124,12 @@ export function hostFrom(ctx: {
         return false;
       const { location } = await ctx.session.get({ sessionID });
       return ctx.location.directory === location.directory;
+    },
+    async forkOf(sessionID) {
+      const { fork } = await ctx.session.get({ sessionID });
+      if (fork && isSessionID(fork.sessionID)) {
+        return { source: fork.sessionID, boundary: fork.boundary };
+      }
     },
     cacheTtlMs: async (ref) => {
       const { data } = await ctx.model.list({ types: ["chat"] });

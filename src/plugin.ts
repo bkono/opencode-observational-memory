@@ -37,6 +37,7 @@ const FAILURE_CODE = {
   gate: "PARENT_LOOKUP_FAILED",
   context: "CONTEXT_SHAPING_FAILED",
   revert: "REWIND_FAILED",
+  fork: "FORK_SEED_FAILED",
   buffer: "OBSERVER_CALL_FAILED",
   block: "OBSERVER_CALL_FAILED",
   reflect: "REFLECTOR_CALL_FAILED",
@@ -49,12 +50,16 @@ type Trace = (
     | ({ event: "failover" } & Failover)
     | ({ event: "model-error" } & ModelError)
     | { event: "rewind"; to: string; source: "history" | "event" }
+    | ({ event: "fork" } & Parameters<SessionDeps["forked"]>[1])
     | { event: "cleanup"; drained: true }
   ),
 ) => void;
 
 interface ContextOptions
-  extends Omit<SessionDeps, "time" | "clock" | "fail" | "served" | "rewound"> {
+  extends Omit<
+    SessionDeps,
+    "time" | "clock" | "fail" | "served" | "rewound" | "forked" | "forkSource"
+  > {
   readonly timeZone?: string;
   readonly clock?: () => number;
   readonly trace?: Trace;
@@ -104,6 +109,10 @@ export function createContext(options: ContextOptions) {
     rewound(sessionID, to, source) {
       emit({ event: "rewind", sessionID, to, source });
     },
+    forked(sessionID, counts) {
+      emit({ event: "fork", sessionID, ...counts });
+    },
+    forkSource: (sessionID) => sessionFor(sessionID).readForFork(),
   };
 
   function childOf(sessionID: SessionID): Promise<boolean> {
@@ -181,6 +190,15 @@ export function createContext(options: ContextOptions) {
         deps.fail(sessionID, "revert");
       }
     },
+    async fork(sessionID: SessionID): Promise<void> {
+      if (disposed) return;
+      try {
+        if ((await childOf(sessionID)) || disposed) return;
+        await sessionFor(sessionID).fork();
+      } catch {
+        deps.fail(sessionID, "fork");
+      }
+    },
     status(sessionID: SessionID): StatusBoard {
       return {
         models: options.models?.() ?? { chain: [], available: [], reason: undefined },
@@ -220,6 +238,7 @@ export async function attachContext(
 ) {
   const om = createContext({ ...options, host: hostFrom(ctx) });
   await ctx.session.hook("context", om.context);
+  await ctx.session.hook("fork", ({ sessionID }) => om.fork(sessionID));
   return om;
 }
 

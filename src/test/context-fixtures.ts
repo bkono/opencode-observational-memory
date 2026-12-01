@@ -93,6 +93,7 @@ export function fixture(options: HarnessOptions = {}) {
     host: {
       rows: async () => rows,
       owns: async () => true,
+      forkOf: async () => undefined,
       parentOf: async (id) => (id === CHILD ? SID : undefined),
       titleOf: async () => "Fixture session title",
       cacheTtlMs: async () => 10 * MINUTE,
