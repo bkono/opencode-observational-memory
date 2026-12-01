@@ -4,10 +4,10 @@ import { createRequire } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { expect, test, vi } from "vitest";
-import { BUFFER_WAIT_MS, omittedUnitIds } from "../engine/index.ts";
+import { BUFFER_WAIT_MS, liveBufferedChunks, omittedUnitIds } from "../engine/index.ts";
 import type { ObservationText } from "../store.ts";
 import { replay } from "../store.ts";
-import type { RequestMessage } from "../units.ts";
+import { indexTranscript, type RequestMessage, transcriptTape } from "../units.ts";
 import {
   bulk,
   bytes,
@@ -350,6 +350,106 @@ test("an in-flight observation cannot hide a revised owned tool result", async (
   }
 });
 
+test("revising an activated tool result leaves it omitted and the prefix unchanged", async () => {
+  const f = fixture();
+  f.user();
+  const owner = f.tool(7_000);
+  const resultIndex = f.raw.length - 1;
+  const result = f.raw[resultIndex];
+  if (result?.role !== "tool" || !result.content[0]) throw new Error("Expected a tool result");
+  const reply = f.assistant(bulk(500));
+  f.user("next");
+  await f.buffer("history", [owner], 7_000);
+  await f.buffer("later", [reply], 500);
+  const first = await f.send({ model: OTHER });
+  expect(hasOM(first.messages)).toBe(true);
+  expect(first.messages).not.toContainEqual(result);
+  const records = f.store.records(SID);
+  expect(records.at(-1)).toMatchObject({ kind: "activation", chunkIds: ["history"] });
+  f.raw[resultIndex] = {
+    ...result,
+    content: [{ ...result.content[0], result: { type: "text", value: "shortened result" } }],
+  };
+  expect(bytes((await f.send({ model: OTHER })).messages)).toEqual(bytes(first.messages));
+  expect(f.store.records(SID)).toEqual(records);
+  const { engine } = await f.store.read(SID);
+  const { units } = indexTranscript(
+    transcriptTape(f.raw),
+    f.rows,
+    new Intl.DateTimeFormat("en-US"),
+    new Map(),
+    { observedUnitIds: engine.observedUnitIds, memo: new Map() },
+  );
+  expect(omittedUnitIds(engine)).toContain(owner);
+  expect(liveBufferedChunks(engine, units).map(({ id }) => id)).toEqual(["later"]);
+});
+
+test.each([false, true])(
+  "a replacement without task fields never publishes stale task fields (reflection=%s)",
+  async (reflected) => {
+    const f = fixture();
+    const ask = f.user();
+    const owner = f.assistant(bulk(7_000));
+    const ownerIndex = f.raw.length - 1;
+    const anchor = f.user("next");
+    if (reflected) {
+      await f.buffer("earlier", [ask], 10);
+      await f.store.commit({
+        sessionId: SID,
+        anchor,
+        at: f.now,
+        change: { kind: "activate", chunkIds: ["earlier"], trigger: "threshold", visibleUnits: [] },
+      });
+      await f.store.commit({
+        sessionId: SID,
+        anchor,
+        at: f.now,
+        change: {
+          kind: "reflect",
+          visibleUnits: [],
+          candidate: {
+            id: "reflected",
+            basis: { chunkIds: ["earlier"] },
+            observations: "- Reflected history",
+            observationTokens: 10,
+            task: "reflected task",
+            suggestion: "reflected suggestion",
+          },
+        },
+      });
+    }
+    await f.buffer("stale", [owner], 7_000, 100, {
+      task: "stale task",
+      suggestion: "stale suggestion",
+    });
+    f.raw[ownerIndex] = { id: owner, role: "assistant", content: [text(bulk(7_001))] };
+    await f.buffer("replacement", [owner], 7_001, 100, {});
+
+    const shaped = await f.send({ model: OTHER });
+    const memory = JSON.stringify(shaped.messages[0]);
+    const records = f.store.records(SID);
+    const task = reflected ? "reflected task" : undefined;
+    const suggestion = reflected ? "reflected suggestion" : undefined;
+    expect(records.at(-1)).toMatchObject({
+      kind: "activation",
+      chunkIds: ["replacement"],
+      task,
+      suggestion,
+    });
+    expect(hasOM(shaped.messages)).toBe(true);
+    expect(memory).not.toContain("stale task");
+    expect(memory).not.toContain("stale suggestion");
+    if (task && suggestion) {
+      expect(memory).toContain(task);
+      expect(memory).toContain(suggestion);
+    }
+    const snapshot = await f.store.read(SID);
+    expect(snapshot.section?.task).toBe(task);
+    expect(snapshot.section?.suggestion).toBe(suggestion);
+    expect(replay(JSON.parse(JSON.stringify(records)))).toEqual(snapshot);
+  },
+);
+
 test("the backstop retires its timed-out buffer before blocking and drops late outcomes", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const late = Promise.withResolvers<ObservationText>();
@@ -653,6 +753,36 @@ test.each(["provider_change", "ttl", "threshold"] as const)(
     expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(1);
   },
 );
+
+test("a ready chunk ignores run-start triggers on a same-anchor retry and a later step", async () => {
+  const f = fixture();
+  f.user();
+  const history = f.assistant(bulk(7_000));
+  const first = f.user("start the run");
+  await f.send({ model: OTHER });
+  await f.buffer("ready", [history], 7_000);
+  const records = f.store.records(SID);
+
+  const retry = await f.send({ model: OTHER });
+  expect(hasOM(retry.messages), "a same-anchor retry is not a run start").toBe(false);
+  expect(f.store.records(SID)).toEqual(records);
+
+  f.assistant("one more step", MODEL.providerID);
+  f.advance(10 * MINUTE);
+  const later = await f.send({ model: OTHER });
+  expect(hasOM(later.messages), "a later step is not a run start").toBe(false);
+  expect(later.messages.some(({ id }) => id === first)).toBe(true);
+  expect(f.store.records(SID)).toEqual(records);
+
+  const next = f.user("start a new run");
+  expect(hasOM((await f.send({ model: OTHER })).messages)).toBe(true);
+  expect(f.store.records(SID).at(-1)).toMatchObject({
+    kind: "activation",
+    trigger: "provider_change",
+    anchor: next,
+    chunkIds: ["ready"],
+  });
+});
 
 test("an activation does not reach the request until the store commit returns", async () => {
   const entered = Promise.withResolvers<void>();

@@ -9,11 +9,14 @@ import {
   type UnitInput,
 } from "./engine/index.ts";
 
-export interface ObservationText {
-  readonly observations: string;
-  readonly observationTokens: number;
+interface TaskFields {
   readonly task?: string;
   readonly suggestion?: string;
+}
+
+export interface ObservationText extends TaskFields {
+  readonly observations: string;
+  readonly observationTokens: number;
 }
 
 interface RecordBoundary {
@@ -26,7 +29,7 @@ export interface ChunkRecord extends Chunk, ObservationText, RecordBoundary {
   readonly range: string;
 }
 
-interface ActivationRecord extends RecordBoundary {
+interface ActivationRecord extends RecordBoundary, TaskFields {
   readonly kind: "activation";
   readonly chunkIds: readonly string[];
   readonly trigger: ActivationTrigger;
@@ -50,11 +53,9 @@ interface ReflectionRecord extends ObservationText, RecordBoundary {
 
 export type OmRecord = ChunkRecord | ActivationRecord | ReflectionRecord;
 
-export interface SectionInputs {
+export interface SectionInputs extends TaskFields {
   readonly chunks: readonly ChunkRecord[];
   readonly reflection?: ReflectionRecord;
-  readonly task?: string;
-  readonly suggestion?: string;
 }
 
 export interface MemorySnapshot {
@@ -62,62 +63,43 @@ export interface MemorySnapshot {
   readonly section?: SectionInputs;
 }
 
-interface Fold {
-  readonly view: MemorySnapshot;
-  readonly latestTask?: string;
-  readonly latestSuggestion?: string;
-}
+const EMPTY: MemorySnapshot = { engine: { ...EMPTY_STATE, buffered: [] } };
 
-const EMPTY: Fold = { view: { engine: { ...EMPTY_STATE, buffered: [] } } };
-
-function fold(state: Fold, record: OmRecord): Fold {
-  const { engine, section } = state.view;
+function fold(state: MemorySnapshot, record: OmRecord): MemorySnapshot {
+  const { engine, section } = state;
   switch (record.kind) {
     case "chunk":
       return {
-        view: {
-          ...state.view,
-          engine: { ...engine, buffered: [...engine.buffered, record] },
-        },
-        latestTask: record.task || state.latestTask,
-        latestSuggestion: record.suggestion || state.latestSuggestion,
+        ...state,
+        engine: { ...engine, buffered: [...engine.buffered, record] },
       };
     case "activation": {
       const chunks = findChunks(engine.buffered, record.chunkIds);
       return {
-        ...state,
-        view: {
-          engine: applyActivation(engine, chunks, new Set(record.exempt)),
-          section: {
-            chunks: [...(section?.chunks ?? []), ...chunks],
-            reflection: section?.reflection,
-            task: state.latestTask,
-            suggestion: state.latestSuggestion,
-          },
+        engine: applyActivation(engine, chunks, new Set(record.exempt)),
+        section: {
+          chunks: [...(section?.chunks ?? []), ...chunks],
+          reflection: section?.reflection,
+          task: record.task,
+          suggestion: record.suggestion,
         },
       };
     }
     case "reflection": {
       const folded = new Set(record.foldedChunkIds);
       const chunks = section?.chunks.filter(({ id }) => !folded.has(id)) ?? [];
-      const latestTask = record.task || state.latestTask;
-      const latestSuggestion = record.suggestion || state.latestSuggestion;
       return {
-        latestTask,
-        latestSuggestion,
-        view: {
-          engine: {
-            ...applyPrefixChange(engine, new Set(record.exempt)),
-            observationTokens:
-              record.observationTokens +
-              chunks.reduce((total, chunk) => total + chunk.observationTokens, 0),
-          },
-          section: {
-            chunks,
-            reflection: record,
-            task: record.task || section?.task,
-            suggestion: record.suggestion || section?.suggestion,
-          },
+        engine: {
+          ...applyPrefixChange(engine, new Set(record.exempt)),
+          observationTokens:
+            record.observationTokens +
+            chunks.reduce((total, chunk) => total + chunk.observationTokens, 0),
+        },
+        section: {
+          chunks,
+          reflection: record,
+          task: record.task,
+          suggestion: record.suggestion,
         },
       };
     }
@@ -125,7 +107,7 @@ function fold(state: Fold, record: OmRecord): Fold {
 }
 
 export function replay(records: readonly OmRecord[]): MemorySnapshot {
-  return records.reduce(fold, EMPTY).view;
+  return records.reduce(fold, EMPTY);
 }
 
 function findChunks(buffered: readonly ChunkRecord[], ids: readonly string[]): ChunkRecord[] {
@@ -179,11 +161,16 @@ function nextRecord(
       return { ...change.chunk, kind: "chunk", ...boundary };
     case "activate": {
       if (change.chunkIds.length === 0) return;
+      const chunks = findChunks(snapshot.engine.buffered, change.chunkIds);
+      const reflection = snapshot.section?.reflection;
       return {
         kind: "activation",
         chunkIds: change.chunkIds,
         trigger: change.trigger,
         exempt: [...exemptUnitIds(change.visibleUnits)],
+        task: chunks.findLast(({ task }) => task)?.task || reflection?.task,
+        suggestion:
+          chunks.findLast(({ suggestion }) => suggestion)?.suggestion || reflection?.suggestion,
         ...boundary,
       };
     }
@@ -193,6 +180,8 @@ function nextRecord(
       const { basis, ...text } = candidate;
       return {
         ...text,
+        task: text.task || undefined,
+        suggestion: text.suggestion || undefined,
         kind: "reflection",
         foldedChunkIds: [
           ...(snapshot.section?.reflection?.foldedChunkIds ?? []),
@@ -208,9 +197,9 @@ function nextRecord(
 export function createMemoryStore(): MemoryStore & {
   records(sessionId: string): readonly OmRecord[];
 } {
-  const logs = new Map<string, { records: OmRecord[]; state: Fold }>();
+  const logs = new Map<string, { records: OmRecord[]; state: MemorySnapshot }>();
   return {
-    read: async (sessionId) => (logs.get(sessionId)?.state ?? EMPTY).view,
+    read: async (sessionId) => logs.get(sessionId)?.state ?? EMPTY,
     async commit({ sessionId, anchor, at, change }) {
       const log = logs.get(sessionId) ?? { records: [], state: EMPTY };
       if (
@@ -219,16 +208,16 @@ export function createMemoryStore(): MemoryStore & {
         (change.kind === "reflect" &&
           log.records.some((r) => r.kind === "reflection" && r.id === change.candidate.id))
       ) {
-        return log.state.view;
+        return log.state;
       }
-      const record = nextRecord(log.state.view, change, { anchor, at });
+      const record = nextRecord(log.state, change, { anchor, at });
       if (record) {
         const next = fold(log.state, record);
         log.records.push(record);
         log.state = next;
         logs.set(sessionId, log);
       }
-      return log.state.view;
+      return log.state;
     },
     records: (sessionId) => logs.get(sessionId)?.records.slice() ?? [],
   };

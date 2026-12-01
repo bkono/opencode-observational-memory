@@ -2,7 +2,7 @@ import { setImmediate } from "node:timers/promises";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import type { ContextHost, ModelRef, RowFact } from "../host.ts";
 import { createContext } from "../plugin.ts";
-import { createMemoryStore, type MemoryStore } from "../store.ts";
+import { createMemoryStore, type MemoryStore, type ObservationText } from "../store.ts";
 import { type RequestMessage, transcriptTape, unitRevision } from "../units.ts";
 
 export const SID = "ses_primary" as SessionContext["sessionID"];
@@ -109,7 +109,16 @@ export function fixture(options: HarnessOptions = {}) {
       await om.context(event);
       return event;
     },
-    buffer(id: string, unitIds: readonly string[], messageTokens: number, observationTokens = 100) {
+    buffer(
+      id: string,
+      unitIds: readonly string[],
+      messageTokens: number,
+      observationTokens = 100,
+      fields: Pick<ObservationText, "task" | "suggestion"> = {
+        task: "finish the fixture",
+        suggestion: "check the result",
+      },
+    ) {
       const { heads } = transcriptTape(raw);
       const unitRevisions = Object.fromEntries(
         unitIds.map((id) => {
@@ -132,8 +141,7 @@ export function fixture(options: HarnessOptions = {}) {
             messageTokens,
             observationTokens,
             observations: `Date: November 30, 2026\n- Memory ${id}`,
-            task: "finish the fixture",
-            suggestion: "check the result",
+            ...fields,
           },
         },
       });
