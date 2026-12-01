@@ -196,8 +196,11 @@ export async function watchModels(
   },
   chain: ModelChain,
   signal: AbortSignal,
+  changed?: () => void,
 ): Promise<void> {
   for await (const _ of event.subscribe({ types: ["model.updated"], signal })) {
+    const before = JSON.stringify(chain.status());
     await chain.refresh();
+    if (JSON.stringify(chain.status()) !== before && !signal.aborted) changed?.();
   }
 }

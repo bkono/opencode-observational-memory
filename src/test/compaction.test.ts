@@ -279,6 +279,40 @@ test("§6.7 gate 2/B56/L9: prepare then cancel writes no activation and leaves c
   expect(activations(f)).toMatchObject([{ trigger: "ttl" }]);
 });
 
+test("B60: compacting clears after a cancelled compaction", async () => {
+  const f = fixture({ observer: { available: () => true, run: async () => observed } });
+  f.user(bulk(3_000));
+  f.assistant();
+  f.user(bulk(2_100));
+  const result = await f.compact("cancelled-checkpoint");
+  expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+  f.finishCompaction("cancelled-checkpoint");
+
+  expect.soft((await f.status(SID)).work.compacting).toBe(false);
+  f.user("Continue after cancellation");
+  await f.send();
+  expect((await f.store.read(SID)).preparation).toMatchObject({ published: false });
+  expect((await f.status(SID)).work.compacting).toBe(false);
+});
+
+test("B60: compacting is false after a restart with an unpublished preparation", async () => {
+  const storage = memoryStorage();
+  const first = fixture({
+    storage,
+    observer: { available: () => true, run: async () => observed },
+  });
+  first.user(bulk(3_000));
+  first.assistant();
+  first.user(bulk(2_100));
+  const result = await first.compact("unpublished-checkpoint");
+  expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+  await first.dispose();
+
+  const restarted = fixture({ storage });
+  expect((await restarted.store.read(SID)).preparation).toMatchObject({ published: false });
+  expect((await restarted.status(SID)).work.compacting).toBe(false);
+});
+
 test.each([{}, { omPreparation: "other" }])(
   "§6.7/B55: a new checkpoint with different or absent omPreparation settles without activation (%o)",
   async (metadata) => {
@@ -337,7 +371,7 @@ test("B55/P5-4: the host takes over if an older checkpoint cannot be observed or
   expect(f.store.records(SID)).toEqual([]);
 });
 
-test("B55/P5-4: an id-less native checkpoint leaves compaction to the host", async () => {
+test("B60/B55/P5-4: an id-less native checkpoint leaves compaction to the host", async () => {
   const trace = vi.fn();
   const f = fixture({ trace, observer: { available: () => true, run: async () => observed } });
   const encrypted = {
@@ -373,9 +407,10 @@ test("B55/P5-4: an id-less native checkpoint leaves compaction to the host", asy
   f.assistant("Short answer");
   expect(await f.compact("check")).toBeUndefined();
   expect(f.store.records(SID)).toEqual([]);
-  expect(f.status(SID).lastError).toMatchObject({
-    kind: "compaction",
-    reason: "native-checkpoint",
+  expect((await f.status(SID)).lastFailure).toMatchObject({
+    stage: "compaction",
+    code: "COMPACTION_NATIVE_CHECKPOINT",
+    reason: expect.any(String),
   });
   expect(trace).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -385,16 +420,17 @@ test("B55/P5-4: an id-less native checkpoint leaves compaction to the host", asy
   );
 });
 
-test("B55/P5-4: uncovered older rows over the window cap leave compaction to the host below the backstop", async () => {
+test("B60/B55/P5-4: uncovered older rows over the window cap leave compaction to the host below the backstop", async () => {
   const f = fixture({ host: { inputWindow: async () => 8_000 } });
   f.user(bulk(10_000));
   f.assistant("Short answer");
   f.user("Short newest request");
   expect(await f.compact("check")).toBeUndefined();
   expect(f.store.records(SID)).toEqual([]);
-  expect(f.status(SID).lastError).toMatchObject({
-    kind: "compaction",
-    reason: "retained-tail-over-cap",
+  expect((await f.status(SID)).lastFailure).toMatchObject({
+    stage: "compaction",
+    code: "COMPACTION_RETAINED_TAIL_OVER_CAP",
+    reason: expect.any(String),
   });
 });
 

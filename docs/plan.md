@@ -52,7 +52,16 @@ Phase 5 adds OM-owned text compaction and read-only `generate` projection. L10 r
 
 The longest non-blocking hook took 11.09 ms in this v2.4.3 fixture run. The measurement covers the OM hook body, including its awaited host reads, but not the provider call.
 
-Next: review and independently verify phase 5. Then start phase 6 (§8).
+Phase 6 adds the TUI status footer and `/om`. The status RPC reports stored memory before the first hook, then publishes full snapshots. After a move, a cold read inspects the log without advancing the hook's reload cursor. `/om observations` shows the active text used by request projection. Disabled OM still answers the RPC but registers no OM hooks or tools (L11).
+
+The v2.4.3 run `phase6/run-3kN6bH/summary.json` passed all 21 live lanes at a cap of four on `49622d6`. The smoke run `phase2/run-cCkm1z/` confirmed unchanged provider requests and a `paused: disabled` RPC response.
+
+| Lane | Evidence |
+|---|---|
+| L16 | `L16/rpc.json` records null pending tokens before the first hook. Buffering, Terra fallback, and active memory appear in that order. The last of 10 events equals the final status with 235 active tokens. A child gets `null`, and a different directory gets `wrong_location`. |
+| L17 | `L17/` holds drive captures of the footer before and after live updates, the report, and active observations. The footer starts at `OM –/30.0k`, changes to 36 pending tokens with 13 memory tokens, and truncates the fallback warning at 60 columns. |
+
+Next: independently verify phase 6, then run the phase 7 evaluations (§8).
 
 Open items for Bryan: none.
 
@@ -157,6 +166,9 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F57 | Interrupting a manual compaction while the hook waits for its observer emits a location-bearing failure event. The observer exits before its delayed response, the running row becomes `aborted`, and OM writes no preparation or activation. | L `phase5/run-vLl6p1/L13/trace.jsonl`, `stub.jsonl`, `cancelled-rows.json` |
 | F58 | On v2.4.3, the direct generate route, goal judge, and a 20-second warming interval all reach the OM `generate` hook. After compaction, direct generate shares the next primary request's history prefix without writing memory. The host records warming without a cache-miss stop in the fixture. | L `phase5/run-vLl6p1/L15/summary.json`, `trace.jsonl`, `server.log` |
 | F59 | A host-owned native checkpoint stores a replacement message window in `native.messages`. The host replays that window on the writing model instead of rendering a checkpoint row. A Responses compaction part can replay in an assistant message without a message id, so neither an OM unit nor a text `keepID` can carry that native memory. | R `core/src/session/compaction.ts:606-627`, `core/src/session/history.ts:34-53,242-280`, `core/src/session/runner/to-llm-message.ts:303-307`, `ai/src/protocols/utils/responses-compaction.ts:164-168` |
+| F60 | v2.4.3 routes HTTP RPC calls with `location[directory]`. Its core accepts Zod Standard Schema. The HTTP encoder rejects explicitly `undefined` values inside the result, so OM omits optional keys that have no value. | R `protocol/src/groups/location.ts:6-15`, `core/src/rpc.ts:200-247`; L `phase6/run-LcUlSR/L16/server.log` |
+| F61 | `prompt.footer.status` accepts appended text. `ui.panel.open` selects a `session.panel` contribution by name. Its component registers its own Escape binding. | R `plugin/src/tui/context.ts`, `tui/src/component/prompt/index.tsx`, `tui/src/component/panel-host.tsx` |
+| F62 | On v2.4.3, the goal plugin's startup scan pauses active goals whose `boot` id belongs to another process. The idle hook skips paused goals. Concurrent servers that share one data directory can therefore pause each other's goals. In phase 6, L15's goal kickoff returned HTTP 200, the assistant finished with `OK`, and the session reached idle successfully. Goal storage recorded `paused` with the reason "The server restarted while the goal was active" just after L17 booted its destination location. L15's trace shows direct and warming generation, but no goal judge request. | R `core/src/plugin/goal.ts:322-340,145`; L `phase6/run-zqmXOT/L15/trace.jsonl`, `phase6/run-zqmXOT/L17/server.log`, and the L15 session and goal storage rows |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -441,6 +453,18 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | P5-10 | Keep the prepare, ordinary request, then reuse gate as a fake-host test and a probe-only live lane (L14). It needs background precompute, which D14 forbids. | Drop the gate. | Not applicable. |
 | P5-11 | L4a resolved in L10. Use a text `summary` and `metadata.keepID` on every compaction. On that turn, B33 does not hold. The `preparation.mode` field stays in v1 and OM writes `"text"`. | Use native windows for same-model commit-time hooks except on Claude Agent. Switching providers would reopen raw history and could cause another compaction. | Additive. Native support can use the existing `mode` field without changing the format. |
 
+### Decisions while Bryan was away (phase 6)
+
+| # | Ruling | Rejected alternative | Undo cost |
+|---|---|---|---|
+| P6-1 | RPC v1 is additive-only. `solvedbydev.observational-memory` exposes `status`, `observations`, and a full-status `changed` event. `OmStatus` carries `v: 1` and the server-built `line`. | Have each client format the fields. | Low. The contract is unreleased and OM's TUI is its only client. |
+| P6-2 | L11. Ship the TUI footer and `/om` dialog and observations panel. Defer the desktop pill. iOS gets the RPC only. A disabled plugin still registers the RPC and reports `paused: disabled`. | Ship the desktop pill now. Hide OM when disabled. | A lock revision. |
+| P6-3 | Coalesce full-status `changed` events per session with a 250 ms trailing timer. Fetch status on session changes and on `server.connected`. | Poll or send a payload-less event that requires a refetch. | Small. |
+| P6-4 | Append one truncating text line to `prompt.footer.status`. Use muted text, or warning colors for a pause or warning. | Replace the slot or use `sidebar.footer`. | Small. |
+| P6-5 | Persist nothing new. Before the first hook, pending tokens are `null` and display as `OM –/30.0k`. Read memory from the store. | Compute pending tokens on demand. | Small. |
+| P6-6 | Clear a stage's last failure on that stage's next success. | Follow Pi and clear only after a buffer success. | Small. |
+| P6-7 | Verify rendering live in drive mode, including a resize, in L17. | Add a second test runner for TUI render unit tests. | Small. |
+
 ## 11. Risks
 
 - **OM changes primary-model behavior on openai in either placement** (D9 A/B): it over-applies remembered standing rules (summary footer on non-summary answers: up to 24/30) and, in some seeds, shifts how often the model re-verifies remembered facts. Phase 7 checks the rule over-application against the no-OM baseline.
@@ -452,7 +476,7 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - **Row-fact reads add hook latency in sessions with large attachments.** For a new id, OM calls `ctx.session.context`. OpenCode v2.4.3 selects and decodes every visible row, including attachments (`store.ts:206`, `history.ts:202-218`). With 32 attachments of 2 MiB each, hook calls took about 100 to 182 ms (`~/.local/state/opencode-om/phase2/run-lMXl5r`). The cost scales with attachment bytes in the visible history. OpenCode's own request build reads the same rows through the same history function (inferred from source). This does not block phase 2. The 50 ms hung-observer budget tests whether the hook waits for the observer, not the cost of the host read. Measure on real sessions in phase 7. If the cost matters, build row facts from session events with a cold-start context read. Keep retryable misses and frozen markers.
 - Base64 undercounts by about 3× against o200k in the 64 KiB stress sample (13,439 vs. 44,749 tokens). Base64-heavy results can delay observation.
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
-- iOS cannot show OM status (no plugin UI source; unverified). Behavior is unaffected.
+- iOS can use the OM RPC, but this phase does not ship an iOS renderer. Client behavior is unverified.
 - Bus events reach every location's plugin instance (S4, F32); handlers check ownership first (§6.2).
 - Storage does not offer compare-and-set. A replay detects overlapping writer nonces, but an instance with a loaded cache does not poll for other writers. Plugin cleanup drains admitted writes before it returns.
 - The v1 log and flattened fork payloads grow with retained history. Creation-time placement assumes the stored times order an unindexed checkpoint relative to indexed units. Dense timestamp collisions can force partial inheritance, even though the tested compacted fork had full parity.

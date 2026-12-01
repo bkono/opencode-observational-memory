@@ -55,15 +55,18 @@ export function activeObservations(inputs: SectionInputs): string {
     .join("\n\n");
 }
 
-function renderBlock(inputs: SectionInputs, day: DayKey): string {
+export function renderObservations(inputs: SectionInputs, day: DayKey): string {
   const observations = activeObservations(inputs);
   const rendered =
     renderObservationGroupsForReflection(observations, { includeReflectionKind: true }) ??
     optimizeObservationsForContext(observations);
-  const dated = addRelativeTimeToObservations(rendered, new Date(`${day.iso}T12:00:00Z`), "UTC");
+  return addRelativeTimeToObservations(rendered, new Date(`${day.iso}T12:00:00Z`), "UTC").trim();
+}
+
+function renderBlock(inputs: SectionInputs, day: DayKey): string {
   const parts = [
     `${OBSERVATION_CONTEXT_PROMPT_THREAD}\n\n${OBSERVATION_CONTEXT_INSTRUCTIONS}\n\n${RECALL_INSTRUCTIONS}`,
-    `<observations>\n${dated.trim()}\n</observations>`,
+    `<observations>\n${renderObservations(inputs, day)}\n</observations>`,
   ];
   if (inputs.task) parts.push(`<current-task>\n${inputs.task}\n</current-task>`);
   if (inputs.suggestion)

@@ -44,9 +44,15 @@ import {
 } from "./host.ts";
 import { type Attempt, ChainError, type ModelText } from "./models.ts";
 import type { Observed, ObserveInput } from "./observer.ts";
-import { activeObservations, createProjection, type timeFormats } from "./projection.ts";
+import {
+  activeObservations,
+  createProjection,
+  renderObservations,
+  type timeFormats,
+} from "./projection.ts";
 import type { RecallAccess, RecallSource } from "./recall.ts";
 import type { Reflected, ReflectInput } from "./reflector.ts";
+import type { OmStatus } from "./status.ts";
 import {
   type AnchoredMemoryChange,
   type ChunkDraft,
@@ -107,6 +113,8 @@ export interface SessionDeps {
     details?: { attempts?: readonly Attempt[]; reason?: CompactionFallback },
   ) => void;
   readonly served: (sessionID: SessionID, kind: BackoffKind, result: ModelText) => void;
+  readonly succeeded: (sessionID: SessionID, stage: FailureStage) => void;
+  readonly changed: (sessionID: SessionID, event?: string) => void;
   readonly rewound: (sessionID: SessionID, to: string, source: RewindSource) => void;
   readonly forked: (sessionID: SessionID, counts: ForkCounts) => void;
   readonly forkSource: (sessionID: SessionID) => Promise<ForkSource>;
@@ -120,7 +128,7 @@ type BufferWork = Work & {
   readonly committed: Promise<void>;
   readonly settle: () => void;
 };
-type BlockWork = Work & { readonly kind: "block" };
+type BlockWork = Work & { readonly kind: "block"; readonly tokens?: number };
 type Idle = { readonly kind: "idle" };
 type Slot = Idle | BufferWork | BlockWork;
 type Candidate = Pick<ReflectionCandidate, "id" | "basis">;
@@ -276,16 +284,19 @@ export class Session {
   private boundary: Anchor = { seen: [] };
   private aliases?: MemorySnapshot["aliases"];
   private forkInfo?: ForkInfo | null;
-  private readOnly?: MemorySnapshot["readOnly"];
   private lastTranscript?: Pick<RecallSource, "transcript" | "facts" | "access">;
   private compacted = false;
   private epoch = 0;
   private disposed = false;
   private observation: Slot = IDLE;
+  private waitingFor?: BufferWork;
   private reflection: Slot = IDLE;
   private preparing?: Preparing;
   private reflected?: ReflectionCandidate;
   private backoff: Backoff = {};
+  private statusSnapshot?: MemorySnapshot;
+  private counts?: Pick<OmStatus, "pendingTokens" | "unbufferedTokens">;
+  private cacheTtlMs?: number;
 
   constructor(
     private readonly id: SessionID,
@@ -410,8 +421,11 @@ export class Session {
           return facts;
         }));
       let snapshot = await this.bootstrapFork(await this.readLatest(), loadRows);
-      this.readOnly = snapshot.readOnly;
-      if (snapshot.readOnly || this.disposed) return;
+      if (this.disposed) return;
+      if (snapshot.readOnly) {
+        this.setStatus(snapshot);
+        return;
+      }
 
       let aliases = this.aliases ?? snapshot.aliases;
       let tape = transcriptTape(messages, aliases);
@@ -470,6 +484,9 @@ export class Session {
         generate?.providerID === model.providerID && generate.id === model.id
           ? Math.max(assistantAt ?? 0, generate.at)
           : assistantAt;
+      if (runStart)
+        this.cacheTtlMs =
+          lastActivityAt !== undefined ? await this.deps.host.cacheTtlMs(model) : undefined;
       const chunkIds = staleChunkIds(engine, new Set(tape.heads.keys()));
       if (chunkIds.length > 0) {
         ({ engine } = await this.save({
@@ -487,8 +504,7 @@ export class Session {
               provider: model.providerID,
               lastProvider: transcript.lastAssistant?.provider,
               lastActivityAt,
-              cacheTtlMs:
-                lastActivityAt !== undefined ? await this.deps.host.cacheTtlMs(model) : undefined,
+              cacheTtlMs: this.cacheTtlMs,
             })
           : decideStep(transcript.units, engine, this.gates(now));
       return { transcript, actions, runStart: runStart ? anchor : undefined };
@@ -511,7 +527,10 @@ export class Session {
       if (runStart !== undefined) this.lastRunStart = runStart;
       const snapshot = await this.deps.store.read(this.id);
       const output = this.project(transcript, snapshot, this.deps.clock());
-      if (!this.disposed) this.lastTranscript = { transcript, facts: this.facts, access };
+      if (!this.disposed) {
+        this.lastTranscript = { transcript, facts: this.facts, access };
+        this.setStatus(snapshot);
+      }
       return {
         messages: output.messages,
         markEmitted: () => {
@@ -604,6 +623,7 @@ export class Session {
       if (this.disposed) return;
       const work: Preparing = { abort: new AbortController() };
       this.preparing = work;
+      this.deps.changed(this.id);
       const { signal } = work.abort;
       try {
         const input = await this.lock.run(async () => {
@@ -613,8 +633,10 @@ export class Session {
           const running = rows.findLast(({ checkpoint }) => checkpoint?.status === "running");
           work.checkpoint = running?.id ?? null;
           let snapshot = await this.bootstrapFork(await this.readLatest(), async () => facts);
-          this.readOnly = snapshot.readOnly;
-          if (snapshot.readOnly || signal.aborted) return;
+          if (snapshot.readOnly || signal.aborted) {
+            if (!this.disposed && snapshot.readOnly) this.setStatus(snapshot);
+            return;
+          }
           const aliases = this.bindForkRows(snapshot, rows);
           const tape = transcriptTape(messages, aliases);
           const to = firstDeleted(snapshot, rows, aliases);
@@ -798,6 +820,7 @@ export class Session {
             { anchor, seen: [...seen, ...indexed] },
           );
           if (signal.aborted) return;
+          this.deps.succeeded(this.id, "compaction");
           const protectedId = protectedRequestId(units);
           this.deps.traced(this.id, {
             event: "prepared",
@@ -815,6 +838,7 @@ export class Session {
         });
       } finally {
         this.preparing = undefined;
+        this.deps.changed(this.id);
       }
     });
   }
@@ -834,12 +858,63 @@ export class Session {
       work.abort.abort();
   }
 
-  modelBackoff(): Backoff {
-    return this.backoff;
+  async statusFacts() {
+    const { engine, readOnly } = await this.readStatusSnapshot();
+    const observation = this.observation;
+    const work: OmStatus["work"] = {
+      ...(observation.kind !== "idle" && {
+        observing: this.waitingFor === observation ? "wait" : observation.kind,
+      }),
+      ...(observation.kind === "block" &&
+        observation.tokens !== undefined && {
+          observingTokens: observation.tokens,
+        }),
+      ...(this.reflection.kind !== "idle" && { reflecting: this.reflection.kind }),
+      compacting: this.preparing !== undefined,
+    };
+    return {
+      pendingTokens: this.counts?.pendingTokens ?? null,
+      unbufferedTokens: this.counts?.unbufferedTokens ?? null,
+      bufferedChunks: engine.buffered.length,
+      memoryTokens: engine.observationTokens,
+      readOnly,
+      work,
+      backoff: this.backoff,
+      ...(this.cacheTtlMs !== undefined && { cacheTtlMs: this.cacheTtlMs }),
+    };
   }
 
-  readOnlyReason(): MemorySnapshot["readOnly"] {
-    return this.readOnly;
+  async observations() {
+    const { engine, section } = await this.readStatusSnapshot();
+    return {
+      text: section
+        ? renderObservations(section, { iso: this.deps.time.day.format(this.deps.clock()) })
+        : "",
+      tokens: engine.observationTokens,
+    };
+  }
+
+  invalidateStatus() {
+    this.statusSnapshot = undefined;
+    this.counts = undefined;
+  }
+
+  private async readStatusSnapshot() {
+    if (this.statusSnapshot) return this.statusSnapshot;
+    const snapshot = await this.deps.store.inspect(this.id);
+    this.statusSnapshot ??= snapshot;
+    return this.statusSnapshot;
+  }
+
+  private setStatus(snapshot: MemorySnapshot, event?: string) {
+    this.statusSnapshot = snapshot;
+    this.counts = undefined;
+    const units = this.lastTranscript?.transcript?.units;
+    if (units && !snapshot.readOnly) {
+      const { pendingTokens, unbufferedTokens } = computeStatus(units, snapshot.engine);
+      this.counts = { pendingTokens, unbufferedTokens };
+    }
+    this.deps.changed(this.id, event);
   }
 
   recallSource(): Promise<RecallSource> {
@@ -870,10 +945,12 @@ export class Session {
     this.lastShapedGenerate = undefined;
     this.checkedAnchor = undefined;
     this.lastTranscript = undefined;
+    this.counts = undefined;
   }
 
   private readonly onStoreReload = () => {
     this.resetHistoryWork();
+    this.invalidateStatus();
     this.aliases = undefined;
     this.facts = new Map();
     this.orderedRows = new Map();
@@ -883,8 +960,10 @@ export class Session {
     return this.deps.store.refresh(this.id, this.onStoreReload);
   }
 
-  private save(input: Parameters<MemoryStore["commit"]>[0]) {
-    return this.deps.store.commit(input, this.onStoreReload);
+  private async save(input: Parameters<MemoryStore["commit"]>[0]) {
+    const snapshot = await this.deps.store.commit(input, this.onStoreReload);
+    if (!this.disposed) this.setStatus(snapshot, input.change.kind);
+    return snapshot;
   }
 
   private async rewind(to: string, source: RewindSource, boundary: Anchor) {
@@ -954,13 +1033,19 @@ export class Session {
     return !this.disposed && slot === work && work.epoch === this.epoch;
   }
 
-  private reserveBlock(): BlockWork {
-    return { kind: "block", epoch: this.epoch, abort: new AbortController() };
+  private reserveBlock(tokens?: number): BlockWork {
+    return { kind: "block", epoch: this.epoch, abort: new AbortController(), tokens };
+  }
+
+  private setSlot(key: "observation" | "reflection", slot: Slot): void {
+    if (this[key] === slot) return;
+    this[key] = slot;
+    this.deps.changed(this.id);
   }
 
   private retire(key: "observation" | "reflection"): void {
     const work = this[key];
-    this[key] = IDLE;
+    this.setSlot(key, IDLE);
     retire(work);
   }
 
@@ -979,7 +1064,7 @@ export class Session {
       committed: promise,
       settle: resolve,
     };
-    this[key] = work;
+    this.setSlot(key, work);
     const finish = (outcome?: ModelOutcome<Output>) =>
       this.lock.run(async () => {
         if (!this.isCurrent(this[key], work)) return;
@@ -995,7 +1080,7 @@ export class Session {
         } catch {
           this.deps.fail(this.id, "context");
         } finally {
-          if (this.isCurrent(this[key], work)) this[key] = IDLE;
+          if (this.isCurrent(this[key], work)) this.setSlot(key, IDLE);
           work.settle();
         }
       });
@@ -1017,6 +1102,7 @@ export class Session {
 
   private modelServed(kind: BackoffKind, text: ModelText) {
     this.backoff = recordSuccess(this.backoff, kind);
+    this.deps.succeeded(this.id, kind);
     this.deps.served(this.id, kind, text);
   }
 
@@ -1046,7 +1132,16 @@ export class Session {
     const pending = await this.lock.run(() =>
       this.observation.kind === "buffer" ? this.observation : undefined,
     );
-    await waitFor(pending);
+    if (pending) {
+      this.waitingFor = pending;
+      this.deps.changed(this.id);
+      try {
+        await waitFor(pending);
+      } finally {
+        this.waitingFor = undefined;
+        this.deps.changed(this.id);
+      }
+    }
     const port = this.deps.observer;
     const plan = await this.lock.run(async () => {
       if (this.disposed || this.observation.kind === "block") return;
@@ -1063,8 +1158,10 @@ export class Session {
           transcript: renderTranscript(transcript, units, this.facts, this.deps.time.zone),
         },
       }));
-      const work = this.reserveBlock();
-      this.observation = work;
+      const work = this.reserveBlock(
+        batches.reduce((sum, { chunk }) => sum + chunk.messageTokens, 0),
+      );
+      this.setSlot("observation", work);
       return { port, work, batches };
     });
     if (!plan) return;
@@ -1104,6 +1201,7 @@ export class Session {
         const { engine } = await this.deps.store.read(this.id);
         await this.activate(activatableChunks(engine, transcript.units), "block", transcript.units);
         this.backoff = recordSuccess(this.backoff, "block");
+        this.deps.succeeded(this.id, "block");
       });
     } finally {
       await this.lock.run(() => {
@@ -1157,7 +1255,7 @@ export class Session {
       if (!section || this.disposed) return;
       const job = this.reflectionJob(section, "sync");
       const work = this.reserveBlock();
-      this.reflection = work;
+      this.setSlot("reflection", work);
       return { ...job, request: { ...job.request, ...priors(snapshot) }, work };
     });
     if (!sync) return;

@@ -22,6 +22,7 @@ import { parseObservationGroups } from "../../../src/upstream/observation-groups
 import { parseObserverOutput } from "../../../src/upstream/observer-agent.ts";
 import { phase4, seeds } from "./phase4.mjs";
 import { laneModel, PHASE5, phase5, phase5Fixture, phase5Seed } from "./phase5.mjs";
+import { PHASE6, phase6, phase6Seed } from "./phase6.mjs";
 
 const PRIMARY = { providerID: "openai", id: "gpt-6.1-sol" };
 const TERRA = "openai/gpt-6.1-terra#medium";
@@ -42,6 +43,7 @@ const ALL_LANES = [
   "L8b",
   "L9",
   ...PHASE5,
+  ...PHASE6,
 ];
 const { values } = parseArgs({
   options: {
@@ -56,7 +58,7 @@ const hostAtStart = hostLoad();
 const version = execFileSync("opencode", ["--version"], { encoding: "utf8" }).trim();
 assert.equal(version, "opencode v2.4.3");
 const base = path.join(homedir(), ".local/state/opencode-om");
-const root = path.join(base, "phase5");
+const root = path.join(base, "phase6");
 mkdirSync(root, { recursive: true });
 const out = mkdtempSync(path.join(root, "run-"));
 console.log(`Evidence: ${out}`);
@@ -207,10 +209,14 @@ async function startServer({ dir, project, config, traceFile, seedFile, lane, fa
         throw new Error("Server startup timed out");
       }),
     ]);
-    const api = async (method, route, body) => {
-      const response = await fetch(`${url}${route}`, {
-        method,
+    const request = (route, options) =>
+      fetch(`${url}${route}`, {
+        ...options,
         headers: { authorization, "content-type": "application/json" },
+      });
+    const api = async (method, route, body) => {
+      const response = await request(route, {
+        method,
         signal: AbortSignal.timeout(240_000),
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
@@ -222,7 +228,7 @@ async function startServer({ dir, project, config, traceFile, seedFile, lane, fa
       const value = await response.json();
       return value.data ?? value;
     };
-    return { api, stop };
+    return { api, request, stop, url, password };
   } catch (error) {
     await stop();
     throw error;
@@ -249,10 +255,12 @@ async function run(lane) {
         ]
       : phaseFive
         ? phase5Seed(lane)
-        : seeds(lane);
+        : PHASE6.includes(lane)
+          ? phase6Seed(lane)
+          : seeds(lane);
   const seedFile = steps.length ? path.join(dir, "seed.json") : undefined;
   if (seedFile) writeJson(seedFile, steps);
-  const failing = lane === "L3" ? await stub(dir) : undefined;
+  const failing = lane === "L3" || PHASE6.includes(lane) ? await stub(dir) : undefined;
   const compactionFixture = phaseFive ? await phase5Fixture(lane, dir, readTrace) : undefined;
   writeJson(path.join(config, "opencode.json"), {
     model: `${model.providerID}/${model.id}`,
@@ -453,6 +461,20 @@ async function run(lane) {
         stubRequests: requests.length,
         attempts,
       };
+    } else if (PHASE6.includes(lane)) {
+      result = await phase6(lane, {
+        host,
+        api,
+        own,
+        project,
+        config,
+        sessionID,
+        prompt,
+        traces,
+        dir,
+        model,
+        terra: TERRA,
+      });
     } else if (compactionFixture) {
       result = await phase5(lane, {
         api,
@@ -489,7 +511,8 @@ async function run(lane) {
       tokens.length &&
         tokens.every(
           ([pending, active]) =>
-            pending < (phase3 || phaseFive ? 60_000 : 6_000) && active < (phase3 ? 44_000 : 20_000),
+            pending < (phase3 || phaseFive || PHASE6.includes(lane) ? 60_000 : 6_000) &&
+            active < (phase3 ? 44_000 : 20_000),
         ),
       `A non-blocking fixture crossed a threshold: ${JSON.stringify(tokens)}`,
     );
@@ -533,36 +556,50 @@ async function run(lane) {
 }
 
 const outcomes = new Array(lanes.length);
-const pending = lanes.entries();
 let failedPhase5 = false;
-await Promise.all(
-  Array.from({ length: Math.min(MAX_CONCURRENT_LANES, lanes.length) }, async () => {
-    for (const [i, lane] of pending) {
-      if (failedPhase5) {
-        outcomes[i] = {
-          ok: false,
-          lane,
-          error: "Not started after a required Phase 5 lane failed",
-        };
-        continue;
+async function runBatch(batch) {
+  const pending = batch.values();
+  await Promise.all(
+    Array.from({ length: Math.min(MAX_CONCURRENT_LANES, batch.length) }, async () => {
+      for (const [i, lane] of pending) {
+        if (failedPhase5) {
+          outcomes[i] = {
+            ok: false,
+            lane,
+            error: "Not started after a required Phase 5 lane failed",
+          };
+          continue;
+        }
+        try {
+          outcomes[i] = { ok: true, ...(lane === "L14" && { probe: true }), ...(await run(lane)) };
+        } catch (error) {
+          outcomes[i] = {
+            ok: false,
+            lane,
+            ...(lane === "L14" && { probe: true }),
+            error: String(error),
+          };
+          if (PHASE5.includes(lane) && lane !== "L14") failedPhase5 = true;
+        }
       }
-      try {
-        outcomes[i] = { ok: true, ...(lane === "L14" && { probe: true }), ...(await run(lane)) };
-      } catch (error) {
-        outcomes[i] = {
-          ok: false,
-          lane,
-          ...(lane === "L14" && { probe: true }),
-          error: String(error),
-        };
-        if (PHASE5.includes(lane) && lane !== "L14") failedPhase5 = true;
-      }
-    }
-  }),
-);
+    }),
+  );
+}
+const indexedLanes = [...lanes.entries()];
+const goalLane = lanes.indexOf("L15");
+if (goalLane === -1) {
+  await runBatch(indexedLanes);
+} else {
+  // L15 runs alone because another host on the shared data directory can pause its goal (F62).
+  await runBatch(indexedLanes.slice(0, goalLane));
+  await runBatch(indexedLanes.slice(goalLane, goalLane + 1));
+  await runBatch(indexedLanes.slice(goalLane + 1));
+}
 const hostAtEnd = hostLoad();
 for (const outcome of outcomes) {
-  writeJson(path.join(out, outcome.lane, "summary.json"), { version, ...outcome });
+  const dir = path.join(out, outcome.lane);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeJson(path.join(dir, "summary.json"), { version, ...outcome });
 }
 const summary = {
   version,
