@@ -1,6 +1,6 @@
 # Observational Memory for OpenCode v2: rebuild plan
 
-**Status:** Phases 0 to 2 complete. Phase 3 implementation and live lanes pass. Phase 3 review and verifier verdict are pending.
+**Status:** Phases 0 to 3 complete. Phase 4 implementation and live lanes pass. Phase 4 still needs independent review and a verdict.
 **Repo:** `bkono/opencode-observational-memory` (to be reset, D1).
 **Behavioral reference:** `bkono/sbd-pi-extensions` `packages/pi-om-extension` (Pi OM v2), itself a port of `@mastra/memory@1.41.0`.
 **Target host:** OpenCode v2.4.3 (installed binary; source at tag `v2.4.3`, commit `4e517ca498`).
@@ -14,7 +14,7 @@ Phase 0 is done (2026-11-30): repo reset (D1), scaffold (D2), lock L2, `sqlite_f
 
 Phases 1 and 2 are done. The engine decisions run in `src/engine/`, and the `context` hook projects memory without waiting for observation below the backstop. The phase-2 live smoke checks append-only projection and unchanged subagent requests.
 
-Phase 3 is implemented and live-tested on v2.4.3. The shipped plugin observes and reflects through `ctx.experimental.generate.text` when the chain has an available candidate. The `test/live/real/run.mjs` lanes use the existing OpenCode subscription and leave three archived fixture sessions.
+Phase 3 is done. The plugin observes and reflects through `ctx.experimental.generate.text` when the chain has an available candidate. The phase 3 live lanes on v2.4.3 left three archived fixture sessions.
 
 | Lane | Evidence in `run-vnhULK/summary.json` and per-lane `trace.jsonl` |
 |---|---|
@@ -24,13 +24,26 @@ Phase 3 is implemented and live-tested on v2.4.3. The shipped plugin observes an
 
 The longest non-blocking hook took 7.19 ms across the 11 measured hook calls. This is one run of the fixture, not a general hook latency estimate. The seed came from the S5 real observer responses, with dates shifted to fill the reflection band. No lane saw the cold-call `ModelNotFoundError` (F29).
 
-Next: phase 3 review and an independent verdict at the branch head. Then phase 4 starts with anchored storage, revert, fork, and recall (§8).
+Phase 4 adds durable anchored memory, history-first rewind, fork remapping, and `om_recall`. The v2.4.3 run `phase4/run-6t1gal` passed L1 to L9 and all three follow-up lanes. Each lane has a `summary.json`.
+
+| Lane | Evidence |
+|---|---|
+| L4 | The same session projected the same block SHA across two server processes. Both reads had one buffered chunk. |
+| L5 and L5b | The first block returned after revert. L5 wrote one event rewind. L5b wrote one history rewind before the delayed event, which then made no change. |
+| L5c | The review-fix lane withholds the revert event and calls `/compact` before the next prompt. It expects the compaction hook to write one history rewind and the next prompt to use the first block. The lane failed on `2dc7f2b` in `phase4/run-B0kndB` and passed with the fix in `phase4/run-sNXFnb`. |
+| L6 | The `before` fork matched the first source block and the full fork matched the second. The source block was unchanged. |
+| L7 and L7b | B52 passed with full parity on both compacted forks. Each bound two units, retained one hidden indexed unit, and copied four records. L7b restored the earlier block with one rewind to the canonical checkpoint id. |
+| L8 and L8b | Both replies returned receipt `5389` without rerunning the fixture. L8 recalled the omitted result in 5,916 bytes. L8b returned a 378-byte pointer and read the older history through Code Mode. |
+| L9 | The enabled child request matched its raw request and had the same tool list as the OM-off child. Neither offered `om_recall`. |
+
+The longest non-blocking hook in this run took 13.50 ms across 49 hooks. This is a fixture maximum, not an estimate for other sessions.
+
+Next: review and verify phase 4. Then start phase 5 at S7 (§7).
 
 Open items for Bryan: none. L4a (keeping the triggering request raw on a compaction turn) returns only if spike S7 forces a tradeoff.
 
 Carried checks:
 - Phase 7 measures rule over-application against the no-OM baseline (§11).
-- B51 and B52 are gated on phase-4 plugin-only tests (§6.8).
 - S1 mechanics criteria not yet exercised are deferred to phases 2 and 7 (§7.1).
 
 ## 1. Goal and done-predicate
@@ -108,6 +121,19 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F35 | Tool completion to the next `context` hook grows from about 3 ms (200k stored tokens) to 7 to 10 ms p50, 13 ms p95 (2M); `ctx.session.context` 0.9 to 5.5 ms. | L S6 (`spike/s6-load/README.md`) |
 | F36 | OpenCode v2.4.3 assigns each step a new assistant id and settles tool results before the step ends. In-place replacement of settled assistant content is replay-only for older releases. Revert deletes rows and fork copies them under new ids (F11, F12). Pruning is disabled. Rendering a settled row can still change with the request model. The host replays `providerMetadata` for text, reasoning, tool calls, and local tool results only on the original provider and model. Hosted tool-result metadata needs only the original provider. | R `core/src/session/runner/llm.ts:245`, `core/src/session/runner/step.ts:185-192,290-320`, `schema/src/session-event.ts:147-158`, `core/src/config/normalize.ts:396`, `core/src/session/runner/to-llm-message.ts:148-222` |
 | F37 | B20 uses stored row kinds, not inbox item kinds or `<background-result>` tags. No `inbox` or `background-result` row kind reaches the hook. A shell or subagent completion is `synthetic`. OM labels synthetic rows with the description or, if absent, `metadata.source`. Skill rows use the skill name. Location changes, user shell rows, and compactions have their own transcript labels. | R `schema/src/session-message.ts`, `core/src/session/runner/to-llm-message.ts:247-331`, `core/src/session/subagent-completion.ts:84-94`, `core/src/shell/result.ts:76-97` |
+| F38 | `prompt` and `compact` commit a staged revert before admitting work. The commit deletes the boundary row and later rows inside the durable event transaction. Promise subscribers receive the event afterward. The next context hook cannot rely on a subscriber having run, but it can use the updated history. | R `core/src/session/session.ts:177-183,275`, `core/src/session/projector.ts:1150-1166`, `core/src/bus.ts:410-418,484-490,510-522` |
+| F39 | The Promise `ctx.session.get` response exposes only `location.directory`, not `workspaceID`. The revert event's data has only the session id and boundary. Its optional envelope `location` can include the workspace id. OM uses the envelope to match the location and then checks the session directory. A commit without an envelope location relies on history reconciliation. | R `protocol/src/groups/session.ts:48-51,277-279`, `client/src/promise/generated/types.ts:1761-1769`, `core/src/plugin.ts:85-89`, `core/src/bus.ts:528-541` |
+| F40 | The host awaits the fork hook after projecting the copied rows and before returning the fork. The hook gets only the new session id. `ctx.session.get` supplies the source session id and the inclusive `through` or exclusive `before` boundary. Copies retain their type and creation time. | R `core/src/session.ts:359-412`, `core/src/session/projector.ts:141-166,199-233`, `plugin/src/promise/session.ts:207-209` |
+| F41 | `experimental.sqlite_fts` registers `opencode.session.read` and `opencode.session.search` in Code Mode. If the agent cannot use `execute`, the registry exposes `opencode_session_read` and `opencode_session_search` as direct tools. `read` includes the anchor with `around`, excludes it with `after`, and returns at most 50 messages. | R `core/src/tool/plugin/session-search.ts:35-89`, `core/src/tool.ts:348-369`, `core/src/tool/runtime.ts:311-319`, `core/src/session/search.ts:334-392` |
+| F42 | The latest history read starts at the checkpoint and does not expose row sequence numbers. Model-visible history can suppress a contentless assistant or replay either retained messages or a checkpoint message. OM uses stored row facts when comparing windows and does not assign fingerprints to replayed messages without a row. | R `core/src/session/store.ts:206`, `core/src/session/history.ts:193-227,282-288`, `core/src/session/runner/to-llm-message.ts:214-226,294-307` |
+| F43 | The Promise adapter awaits function cleanup. It normalizes tool results before `execute.after`, so that hook can receive an array of text parts even when the Promise tool returned a string. | R `plugin/src/promise/adapter.ts:724-728`, `core/src/tool.ts:200-224`, `core/src/tool/runtime.ts` |
+| F44 | The public message list defaults to newest first. The live grader requests `order=asc` before selecting the last assistant response. | R `protocol/src/groups/message.ts:20-43`, `core/src/session/store.ts:110-132` |
+| F45 | On v2.4.3 the normal prompt-after-revert lane used the event. Holding that event for five seconds caused the hook to rewind from history instead. Both restored the earlier block and wrote one rewind. A compacted fork copied memory behind the checkpoint without host row sequences or database access from the plugin. | L `phase4/run-6t1gal/L5/`, `L5b/`, `L7/`, `L7b/` |
+| F46 | Manual `/compact` commits a staged revert, then runs the `compaction` hook without a `context` hook. The next `context` hook sees the new checkpoint and may no longer distinguish deleted rows from hidden rows. | R `core/src/session/session.ts:270-286`, `core/src/session/runner/llm.ts:132-155`, `core/src/session/model-request.ts:457-463`, `core/src/session/history.ts:202-212`; L `phase4/run-B0kndB/L5c/` |
+| F47 | A session move updates location on the same session id. The destination location uses a separate plugin instance with the same plugin storage namespace. Moving back can reuse the original instance and its cached log. | R `core/src/session/projector.ts:908-920`, `core/src/plugin.ts:315-320`, `core/src/plugin/host.ts:683-700` |
+| F48 | A reasoning-only assistant row can disappear from model input when its native metadata is unavailable, then reappear before rows OM has indexed. Fork copies still follow stored row sequence. | R `core/src/session/runner/to-llm-message.ts:184-225`, `core/src/session/projector.ts:199-233` |
+| F49 | Native history search with `sessionID` filters to that exact session. Searching a fork's ancestor cannot find messages added only to the fork. | R `core/src/session/search.ts:214,559-566` |
+| F50 | Under 13 parallel live lanes, first-hook spikes came from awaited OpenCode calls, not OM work. At a one-minute load average of 8 to 16 on 10 CPUs, `ctx.session.get` or `ctx.session.context` took 17 to 46 ms. OM CPU time stayed at or below 15 ms, and OM lock waits stayed below 0.02 ms. | L `~/.local/state/opencode-om/phase4-probe-9f21d2d/summary.json` |
 
 ## 4. Pi behavior baseline (the spec)
 
@@ -197,19 +223,26 @@ Every hook body is wrapped fail-open: on an internal error OM returns the event 
 
 ### 6.2 State (D3)
 
-All state is in `ctx.storage`, key prefix `om/v1/<sessionID>/`.
+Bryan approved record format v1 with amendments A1 through A8, the `om/v1/<sessionID>/r/<seq>.<writer>` key layout, and source ids as the canonical ids on forks. Revert uses the first deleted indexed unit because the event's `to` may be a non-unit row (`session/session.ts:304-313`, `session/revert.ts:83-90`).
 
-| Record | Holds |
+Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v1/<sessionID>/r/<ten-digit seq>.<eight-hex writer>`. Replay scans up to 1,000 keys per page and caches the result per session.
+
+| Kind | Holds |
 |---|---|
-| `chunk/<id>` | observations, token counts, covered unit ids, range `first:last`, model, current task, suggested response, thread title, created at, **anchor** |
-| `activation/<seq>` | chunk ids, trigger (`threshold`, `ttl`, `provider_change`, `block`, `compaction`), message tokens, exempt unit (the request protected when it applied, B33), at, **anchor** |
-| `reflection/<generation>` | observations, tokens, folded chunk ids (cumulative), base reflection id, model, task, suggestion, exempt unit (B33), at, **anchor** |
-| `meta` | schema version, calibration state, backoff, last error, epoch |
+| `chunk` | Covered units, range, observations, token counts, and observer provenance. |
+| `discard` | Buffered chunk ids to drop. |
+| `activation` | Chunk ids, trigger, and units protected from omission. |
+| `reflection` | Reflected observations, token count, merged chunk ids, protected units, and model provenance. |
+| `rewind` | The first deleted canonical unit and whether history or the event detected it. |
+| `fork` | Source, boundary, aliases, ancestry, and a flat list of inherited records. |
 
-- **Anchor** = the id of the newest unit present when the record was written. OM keeps its own unit index (id, order, time; metadata only, no content) for every unit it has seen. A committed revert (`session.revert.committed {to}`, F32) drops every record anchored at or after `to` in that index. Absence from the hook's messages or `ctx.session.context` is **not** deletion: after a compaction both are windowed (S4). This reproduces Pi's branch-relative replay without a branch log.
-- Active memory = latest live reflection plus live activated chunks not folded into it, in activation order (Pi replay rule).
-- Single writer: one plugin instance per location (F26); per-session work is serialized in-process. No CAS needed (F16). Events reach every location's instance (F32), so an event handler first checks that the session belongs to this instance's location (`ctx.session.get` against `ctx.location`) and runs through the same per-session serialization as the hooks.
-- Writes complete before the hook that depends on them returns. An activation is applied to a request only after its record is stored, so activation and omission are atomic by construction (the omission is request-local, recomputed from state every call).
+- The common envelope holds the version, sequence, write time, canonical anchor, and `seen`. Each fingerprint holds a canonical unit id, row kind, and creation time, but no message content.
+- **A8.** `seen` is an ordered run of fingerprints. An already-indexed entry acts as a position marker. Replay inserts each new entry immediately before the next known entry in the run, or appends it in run order if no known entry follows. An unknown marker counts as a new entry. An index of `[B]` followed by a record with `seen: [A, B, C]` becomes `[A, B, C]`.
+- A8 keeps the v1 JSON shape. Bryan rejected adding an explicit "insert after" position to each entry. No reader of the previous meaning shipped, so no compatibility policy is needed.
+- **A4.** A rewind removes records anchored at or after its boundary, then truncates the index at `pos(to)`. Seen entries from removed records still contribute to the prefix before the boundary. The writer excludes markers at or after `pos(to)` from the rewind's own `seen` run, so replay cannot reinsert them after truncation.
+- Active memory is the latest live reflection plus activated chunks not folded into it. A request applies an activation only after its `set` succeeds.
+- Each location serializes writes per session. Before shaping or committing on a warm log, OM scans up to two keys from the start of the latest cached sequence. If the log is empty, OM scans from the start of the prefix. Any key other than the cached last key retires in-flight work and triggers a full replay. If a session prepared a write before that replay, OM drops the stale write. On replay, a sequence shared by two writer nonces, or a newer record version, disables writes and projection for that session. An unknown v1 kind keeps its envelope and has no effect on projection.
+- Buffered chunks persist. The reflection candidate, backoff, failover, last error, epoch, run-start marker, and transcript cache do not. There is no `meta` key and no garbage collection in v1.
 
 ### 6.3 Projection (deterministic)
 
@@ -228,7 +261,7 @@ The block content, the section cache key (activated ids, reflection id, task, su
 ### 6.4 Lifecycle per `context` call
 
 1. Gate: if `parentID` (cached per session), return unchanged.
-2. Build units from `event.messages` and validate anchors. Discard any buffered chunk missing a covered unit (B11). Bump the epoch if history shrank.
+2. Check storage for newer records before shaping. Build units from `event.messages` and validate anchors. Discard any buffered chunk missing a covered unit (B11). Bump the epoch if history shrank.
 3. Status: pending, unbuffered, observation tokens, in band, must block.
 4. Run start (no assistant message after the latest user message): activate on provider change, idle ≥ cache TTL, or pending ≥ threshold.
 5. Mid-run: band activation with a ready chunk; start background buffering when the interval is crossed; at the backstop, bounded wait, activate, then blocking observe.
@@ -249,8 +282,9 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 ### 6.6 Recall (D4)
 
 - Observation groups carry unit-id ranges.
-- `om_recall({range} | {query})` reads `ctx.session.context` (all history since the last compaction, F17) and formats the matching units with Pi's caps.
-- For ranges older than the last compaction, `om_recall` returns the unit ids and instructs the model to read them with `opencode.session.read({sessionID, messageID, direction, full: true})` (F18). That needs `experimental.sqlite_fts: true` in `opencode.json`; recommended in §10.
+- `om_recall({range} | {query})` reads the last raw hook transcript through the observer's renderer. It includes units omitted from the model request, and applies the B49 limits with `tokenx`.
+- A range can contain comma-separated segments. If an endpoint is outside the transcript, recall returns its id and a `session.read` pointer. The pointer uses the owning session's visible ids and pages through older history (F41). If `experimental.sqlite_fts` is missing, recall names the setting.
+- Query matching uses the first 2,000 characters of each reasoning part. A rendered hit can include up to 4,000 characters per part. For older history, the search pointer starts with the current session and falls back to ancestors from nearest to farthest (F49).
 - With D5, compaction is rare (provider switch without an anchor, overflow, manual `/compact`), so the second path is the exception.
 
 ### 6.7 Compaction (D5)
@@ -285,8 +319,9 @@ Fires in practice on a provider switch with no same-provider anchor (F8), on ove
 
 ### 6.8 Fork and revert
 
-- **Revert:** a committed revert (`session.revert.committed {to}`) drops records anchored at or after `to` in OM's unit index (§6.2), and bumps the epoch so in-flight results are discarded. **Unresolved:** S4 did not show that the revert subscriber runs before the next `context` hook. Per-session serialization in arrival order does not guarantee it. Lock B51 is gated on a phase-4 test that commits a revert and prompts immediately after.
-- **Fork:** in `session.hook("fork")`, read `fork.sessionID` and the boundary, and map source unit ids to fork ids by position over the shared eligible prefix of `ctx.session.context` for both sessions, checked by role and content hash. Copy every record whose anchor maps; drop records anchored past the boundary. Fork notices are recognized by type (`synthetic` fork notice), not by id prefix, because nested forks re-id them (F31). **Unresolved:** after a compaction both contexts are windowed, so anchors before the checkpoint cannot be mapped through any released API (S4 read `seq` with direct SQL, F31). Lock B52 is gated on a phase-4 plugin-only test of a compacted fork. If no authoritative mapping exists, a fork after a compaction starts from memory rebuilt from the records that do map, and B52 is reported to Bryan as partial.
+- **Revert.** The context hook reconciles against ordered stored rows before projecting. The compaction hook also reconciles under the session lock before the new checkpoint hides deletions (F46). Phase 4 leaves the hook's `result` unchanged. A checkpoint hides earlier history without deleting it. If no OM write indexed a checkpoint, its creation time places the window. A confirmed rewind invalidates both model work slots, clears the run-start marker, and replays the retained records. A location-checked event can detect the change earlier. A late event does not retire new work.
+- **Fork.** The fork hook aligns visible copies with the source index by row type and creation time. It binds only pairs that all valid ordered alignments agree on. It keeps reachable records behind a copied checkpoint, preserves superseded reflections for rewind, and never nests fork records. A later rewind can bind previously hidden copies. The first context hook retries a failed fork write.
+- A fork with no aligned rows can still inherit memory when its known boundary is a checkpoint. Creation time places an unindexed boundary. Fingerprint collisions use the L8 partial fallback.
 
 ### 6.9 Subagents
 
@@ -350,8 +385,8 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 0. **Reset and spikes.** D1 reset, scaffold (TypeScript, vitest, biome, tsdown; relative imports with `.ts` extensions), S1 to S6.
 1. **Engine core.** Pure decisions over units. Done: §4 numbers and invariants 1 to 5 and 11 pass as unit tests ported as behavior specs from Pi's engine, units and regression suites.
 2. **Projection and `context` hook.** Done: a property test proves the projected request is an append-only extension of the previous one exactly when no activation, reflection or day rollover happened (Pi prefix-signal oracle); a hung observer leaves the hook under 50 ms below the backstop; id-less messages survive; subagents untouched.
-3. **Observer, reflector, models.** Vendor upstream fresh (check for a release newer than 1.41.0), drift script, golden serializer test over every OpenCode part type, chain with retries, failover and backoff (fake model tests).
-4. **Store, revert, fork, recall.** Anchored records, replay, fork remap, `om_recall` with unit tests. Regressions: revert into a folded reflection, fork at a boundary, stale background result after revert.
+3. **Observer, reflector, models.** Done. Upstream drift check, transcript serializer, and retry, failover, and backoff tests pass. L1 to L3 exercised the real model path.
+4. **Store, revert, fork, recall.** Implementation and live gates pass. The unit suite covers revert into a folded reflection, fork at a boundary, and stale background results on both sides of a revert. Live L4 to L9 cover restart, revert, fork, recall, and subagent scope.
 5. **Compaction and `generate` shaping.** Provider switch, manual `/compact`, overflow; goal judge and warming see the projection.
 6. **Status.** `ctx.rpc` plus `./tui` footer: pending/threshold, memory size, in-flight work, failover and errors. Desktop bundle after.
 7. **Live evals.** The §1 done-predicate on the real binary (`opencode --standalone`, scratch data dir), including the Pi 42-page fixture against OM-off and Pi v2 numbers. Measure row-fact read latency against visible attachment bytes in real sessions (§11). Store the evidence with the run.
@@ -373,12 +408,13 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 | D14 | Install docs require `compaction.background: false` (lock L5). Lock rows B24 dropped, B62 deferred to phase 6, B64 kept as `OPENCODE_OM_TRACE`. |
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
 | D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). Measured on 13 real OpenCode and Pi sessions: 30k `tokenx` ≈ 28.8k o200k pooled (crossing median 29.2k); `tokenx` crosses 30k at the same message or up to 8 messages earlier, never later. See [token count evidence](evidence/tokenx-drift.md). Base64 undercounts about 3× (risk, §11). |
+| D16 | Bryan kept the 50 ms non-blocking hook limit and capped the real live runner at four concurrent lanes (F50). The runner records the one-minute host load average and CPU count at the start and end of each run. |
 
 ## 11. Risks
 
 - **OM changes primary-model behavior on openai in either placement** (D9 A/B): it over-applies remembered standing rules (summary footer on non-summary answers: up to 24/30) and, in some seeds, shifts how often the model re-verifies remembered facts. Phase 7 checks the rule over-application against the no-OM baseline.
 - Folding the observer's system prompt into user text: on openai observers it measured no worse than the system path (S5). Haiku was not validly compared. Gate: phase 7 (h).
-- **Reflection can broaden recall ranges.** When the reflector returns no group headings, reconciliation keeps one range spanning the folded groups. L2 preserved all 45 groups' endpoints in that span, not the 45 separate intervals. Phase 4 verifies recall on reflected ranges.
+- **Reflection can broaden recall ranges.** When the reflector returns no group headings, reconciliation keeps one range spanning the folded groups. L2 preserved all 45 groups' endpoints in that span, not the 45 separate intervals. The Phase 4 recall lanes use an activated chunk, not a reflection.
 - The phase 3 live run did not force a timeout or interrupt a provider request. Signal propagation and OM's timeout policy are covered by fake-clock tests. Provider-side cancellation is not measured.
 - `claude-agent` activation replays the kept tail as checkpoint text, flattening tool structure for the ~2k retained tail (F20). Inferred from source; the native transition across an activation is deferred to phase 2 (S1 did not exercise it).
 - Per-step history load grows with raw size (F5). Measured in S6.
@@ -387,9 +423,13 @@ Each phase ends with gates green, a fresh-eyes review and a verifier verdict at 
 - Coupling to OpenCode internals is limited to public plugin APIs (D9 chose message placement, so the `claudeCodeInstructions` option key is not used).
 - iOS cannot show OM status (no plugin UI source; unverified). Behavior is unaffected.
 - Bus events reach every location's plugin instance (S4, F32); handlers check ownership first (§6.2).
+- Storage does not offer compare-and-set. A replay detects overlapping writer nonces, but an instance with a loaded cache does not poll for other writers. Plugin cleanup drains admitted writes before it returns.
+- The v1 log and flattened fork payloads grow with retained history. Creation-time placement assumes the stored times order an unindexed checkpoint relative to indexed units. Dense timestamp collisions can force partial inheritance, even though the tested compacted fork had full parity.
 
 ## 12. Evidence log
 
 - 2026-11-30 source investigation: three read-only investigators (context lifecycle, plugin API, Pi inventory) plus direct reads listed in §3.
 - 2026-11-30 live probes on Bryan's Mac (F14). No files changed.
 - The v2.4.3 source was read from a scratch worktree of `anomalyco/opencode` at tag `v2.4.3` (`4e517ca498`); recreate it from the tag.
+- Phase 4. Run `node test/live/real/run.mjs` to reproduce the all-lane run. It starts v2.4.3 with an isolated configuration and the existing data directory. It archives its test sessions and writes a root summary, one summary per lane, and traces.
+- Phase 4 review fixes. The live traces count freshness scans completed inside each timed `context` hook and record their summed elapsed time. These scans now use `limit: 2` to detect a same-sequence conflict from either writer. The lane summaries report the p95 and maximum per-hook scan time among hooks that ran a scan. These timings describe the fixture, not a before-and-after latency comparison.

@@ -22,14 +22,24 @@ import {
   THRESHOLDS,
   type Unit,
 } from "./engine/index.ts";
-import type { ContextHost, ModelRef, SessionID } from "./host.ts";
+import { bindAliases, firstDeleted, type Row, seedFork } from "./history.ts";
+import {
+  type ContextHost,
+  type ForkInfo,
+  historyRow,
+  historyRows,
+  type ModelRef,
+  type SessionID,
+} from "./host.ts";
 import { type Attempt, ChainError, type ModelText } from "./models.ts";
 import type { Observed, ObserveInput } from "./observer.ts";
 import { activeObservations, createProjection, type timeFormats } from "./projection.ts";
+import type { RecallAccess, RecallSource } from "./recall.ts";
 import type { Reflected, ReflectInput } from "./reflector.ts";
 import {
   type AnchoredMemoryChange,
-  type ChunkRecord,
+  type ChunkDraft,
+  type IndexEntry,
   type MemorySnapshot,
   type MemoryStore,
   type ReflectionCandidate,
@@ -52,7 +62,11 @@ export interface ModelPort<Input, Output = ModelText> {
   run(input: Input & { readonly signal: AbortSignal }): Promise<Output>;
 }
 
-export type FailureStage = "gate" | "context" | BackoffKind;
+type RewindSource = "history" | "event";
+type Anchor = { readonly anchor?: string; readonly seen: readonly IndexEntry[] };
+type ForkCounts = { readonly bound: number; readonly unbound: number; readonly copied: number };
+type ForkSource = { readonly snapshot: MemorySnapshot; readonly rows: readonly Row[] };
+export type FailureStage = "gate" | "context" | "revert" | "fork" | BackoffKind;
 
 export interface SessionDeps {
   readonly host: ContextHost;
@@ -63,6 +77,9 @@ export interface SessionDeps {
   readonly reflector?: ModelPort<ReflectInput, Reflected>;
   readonly fail: (sessionID: SessionID, stage: FailureStage, attempts?: readonly Attempt[]) => void;
   readonly served: (sessionID: SessionID, kind: BackoffKind, result: ModelText) => void;
+  readonly rewound: (sessionID: SessionID, to: string, source: RewindSource) => void;
+  readonly forked: (sessionID: SessionID, counts: ForkCounts) => void;
+  readonly forkSource: (sessionID: SessionID) => Promise<ForkSource>;
 }
 
 type Work = { readonly epoch: number; readonly abort: AbortController };
@@ -81,13 +98,58 @@ type ModelOutcome<Output> =
 
 const IDLE: Idle = { kind: "idle" };
 
+function latestUnits(
+  tape: ReturnType<typeof transcriptTape>,
+  facts: { visible: RowFactIndex; ordered: RowFactIndex },
+  { aliases, index }: Pick<MemorySnapshot, "aliases" | "index">,
+): Anchor {
+  const seen: IndexEntry[] = [];
+  let anchor: string | undefined;
+  for (const { id, visibleId } of tape.heads.values()) {
+    anchor = id;
+    const fact = facts.visible.get(visibleId);
+    if (!fact) continue;
+    const { type, created } = historyRow(visibleId, fact);
+    seen.push([id, type, created]);
+  }
+  if (!seen.some(([id]) => !index.pos.has(id))) return { anchor, seen: [] };
+  const remaining = new Map(seen.map((entry) => [entry[0], entry]));
+  const ordered: IndexEntry[] = [];
+  for (const visibleId of facts.ordered.keys()) {
+    const id = aliases.get(visibleId) ?? visibleId;
+    const position = index.pos.get(id);
+    const entry =
+      remaining.get(id) ?? (position === undefined ? undefined : index.entries[position]);
+    if (!entry) continue;
+    ordered.push(entry);
+    remaining.delete(id);
+  }
+  return { anchor, seen: remaining.size ? seen : ordered };
+}
+
+const isCopied = ({ id }: Pick<Row, "id">) => /^msg_[a-z0-9]{26}_\d+$/i.test(id);
+
 class Lock {
-  private tail: Promise<unknown> = Promise.resolve();
+  private tail?: Promise<void>;
 
   run<T>(work: () => Promise<T> | T): Promise<T> {
-    const result = this.tail.then(work);
-    this.tail = result.catch(() => {});
+    const result = (this.tail ?? Promise.resolve()).then(work);
+    const settled = () => {
+      if (this.tail === tail) this.tail = undefined;
+    };
+    const tail = result.then(settled, settled);
+    this.tail = tail;
     return result;
+  }
+
+  async drain(ms: number, late: () => void) {
+    if (!this.tail) return;
+    const alarm = setTimeout(late, ms);
+    try {
+      await this.tail;
+    } finally {
+      clearTimeout(alarm);
+    }
   }
 }
 
@@ -168,11 +230,18 @@ export class Session {
   private readonly lock = new Lock();
   private readonly project: ReturnType<typeof createProjection>;
   private facts: RowFactIndex = new Map();
+  private orderedRows: RowFactIndex = new Map();
   private readonly markers = new Map<string, string | undefined>();
   private readonly tokens = new Map<string, number>();
   private visibleIds = new Set<string>();
+  private checkedAnchor?: string;
   private lastRunStart?: string;
-  private anchor?: string;
+  private boundary: Anchor = { seen: [] };
+  private aliases?: MemorySnapshot["aliases"];
+  private forkInfo?: ForkInfo | null;
+  private readOnly?: MemorySnapshot["readOnly"];
+  private lastTranscript?: Pick<RecallSource, "transcript" | "facts" | "access">;
+  private compacted = false;
   private epoch = 0;
   private disposed = false;
   private observation: Slot = IDLE;
@@ -187,41 +256,140 @@ export class Session {
     this.project = createProjection(deps.time.day);
   }
 
-  shape(messages: readonly RequestMessage[], model: ModelRef) {
-    return this.turns.run(() => this.shapeTurn(messages, model));
+  shape(messages: readonly RequestMessage[], model: ModelRef, access?: RecallAccess) {
+    return this.turns.run(() => this.shapeTurn(messages, model, access));
   }
 
-  private async shapeTurn(messages: readonly RequestMessage[], model: ModelRef) {
+  fork() {
+    return this.turns.run(() =>
+      this.lock.run(async () => {
+        if (this.disposed) return;
+        await this.bootstrapFork(await this.readLatest(), () => this.deps.host.rows(this.id));
+      }),
+    );
+  }
+
+  readForFork(): Promise<ForkSource> {
+    return this.lock.run(async () => {
+      const facts = await this.deps.host.rows(this.id);
+      const snapshot = await this.bootstrapFork(await this.readLatest(), async () => facts);
+      const rows = historyRows(facts);
+      return { rows, snapshot: { ...snapshot, aliases: this.bindForkRows(snapshot, rows) } };
+    });
+  }
+
+  private async bootstrapFork(snapshot: MemorySnapshot, loadRows: () => Promise<RowFactIndex>) {
+    if (snapshot.nextSeq || snapshot.readOnly || this.disposed) return snapshot;
+    if (this.forkInfo === undefined) this.forkInfo = (await this.deps.host.forkOf(this.id)) ?? null;
+    if (!this.forkInfo || this.disposed) return snapshot;
+    const { source, boundary } = this.forkInfo;
+    const parent = await this.deps.forkSource(source);
+    if (parent.snapshot.readOnly || this.disposed) return snapshot;
+    const forkRows = historyRows(await loadRows()).filter(isCopied);
+    if (this.disposed) return snapshot;
+    const seed = seedFork(
+      parent.snapshot,
+      source,
+      boundary,
+      forkRows,
+      parent.rows.find(({ id }) => id === boundary.messageID),
+    );
+    const saved = await this.save({
+      sessionId: this.id,
+      at: this.deps.clock(),
+      ...seed,
+    });
+    this.deps.forked(this.id, {
+      bound: seed.change.aliases.length,
+      unbound: seed.seen.length - seed.change.aliases.length,
+      copied: seed.change.records.length,
+    });
+    return saved;
+  }
+
+  private bindForkRows(snapshot: MemorySnapshot, rows: readonly Row[]): MemorySnapshot["aliases"] {
+    const known = this.aliases ?? snapshot.aliases;
+    if (!snapshot.ancestry.length) return known;
+    const bound = bindAliases(snapshot.index, known, rows, isCopied);
+    if (bound.size === known.size) return known;
+    this.aliases = bound;
+    return bound;
+  }
+
+  private async shapeTurn(
+    messages: readonly RequestMessage[],
+    model: ModelRef,
+    access?: RecallAccess,
+  ) {
     const prepared = await this.lock.run(async () => {
-      const tape = transcriptTape(messages);
-      const visibleIds = new Set(tape.heads.keys());
+      if (this.disposed) return;
+      let rows: Promise<RowFactIndex> | undefined;
+      const loadRows = () =>
+        (rows ??= this.deps.host.rows(this.id).then((facts) => {
+          this.orderedRows = facts;
+          const first = facts.values().next().value;
+          this.compacted = first?.kind === "injected" && first.type === "compaction";
+          return facts;
+        }));
+      let snapshot = await this.bootstrapFork(await this.readLatest(), loadRows);
+      this.readOnly = snapshot.readOnly;
+      if (snapshot.readOnly || this.disposed) return;
+
+      let aliases = this.aliases ?? snapshot.aliases;
+      let tape = transcriptTape(messages, aliases);
+      const visibleIds = new Set([...tape.heads.values()].map(({ visibleId }) => visibleId));
       let shrank = false;
       for (const id of this.visibleIds) {
         if (visibleIds.has(id)) continue;
-        this.tokens.delete(id);
+        this.tokens.delete(aliases.get(id) ?? id);
         shrank = true;
       }
       if (shrank) this.invalidateWork();
+      const unchanged = !shrank && visibleIds.size === this.visibleIds.size;
+      let to: string | undefined;
+      if (
+        (snapshot.lastAnchor &&
+          !tape.heads.has(snapshot.lastAnchor) &&
+          (!unchanged || this.checkedAnchor !== snapshot.lastAnchor)) ||
+        (snapshot.ancestry.length > 0 &&
+          !unchanged &&
+          [...visibleIds].some((id) => !aliases.has(id) && isCopied({ id })))
+      ) {
+        const history = historyRows(await loadRows());
+        const bound = this.bindForkRows(snapshot, history);
+        if (bound !== aliases) tape = transcriptTape(messages, bound);
+        aliases = bound;
+        to = firstDeleted(snapshot, history, aliases);
+      }
+      this.facts = await refreshRowFacts(tape, this.facts, loadRows);
+      const boundary = latestUnits(
+        tape,
+        { visible: this.facts, ordered: this.orderedRows },
+        { aliases, index: snapshot.index },
+      );
+      if (to !== undefined && !this.disposed) snapshot = await this.rewind(to, "history", boundary);
+      this.checkedAnchor = snapshot.lastAnchor;
       this.visibleIds = visibleIds;
-      this.facts = await refreshRowFacts(tape, this.facts, () => this.deps.host.rows(this.id));
-      let { engine } = await this.deps.store.read(this.id);
+      if (this.disposed) return;
+      let { engine } = snapshot;
       const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
         observedUnitIds: engine.observedUnitIds,
         memo: this.tokens,
       });
-      this.anchor = transcript.units.at(-1)?.id;
+      this.boundary = boundary;
       const anchor = runAnchorId(transcript.units);
       const runStart = anchor !== undefined && anchor !== this.lastRunStart;
       const now = this.deps.clock();
-      const chunkIds = staleChunkIds(engine, visibleIds);
+      const chunkIds = staleChunkIds(engine, new Set(tape.heads.keys()));
       if (chunkIds.length > 0) {
-        ({ engine } = await this.deps.store.commit({
+        ({ engine } = await this.save({
           sessionId: this.id,
+          ...boundary,
           at: now,
           change: { kind: "discard", chunkIds },
         }));
       }
-      const actions = !this.anchor
+      const actions = !boundary.anchor
         ? []
         : runStart
           ? decideRunStart(transcript.units, engine, {
@@ -237,6 +405,7 @@ export class Session {
       return { transcript, actions, runStart: runStart ? anchor : undefined };
     });
 
+    if (!prepared) return { messages: messages.slice(), markEmitted: () => {} };
     const { transcript, actions, runStart } = prepared;
     await this.perform(actions, transcript);
     if (runStart !== undefined) {
@@ -251,11 +420,9 @@ export class Session {
     }
     return this.lock.run(async () => {
       if (runStart !== undefined) this.lastRunStart = runStart;
-      const output = this.project(
-        transcript,
-        await this.deps.store.read(this.id),
-        this.deps.clock(),
-      );
+      const snapshot = await this.deps.store.read(this.id);
+      const output = this.project(transcript, snapshot, this.deps.clock());
+      if (!this.disposed) this.lastTranscript = { transcript, facts: this.facts, access };
       return {
         messages: output.messages,
         markEmitted: () => {
@@ -272,8 +439,73 @@ export class Session {
     this.invalidateWork();
   }
 
+  drain() {
+    return this.lock.drain(5_000, () => {
+      process.stderr.write("[opencode-om] waiting for an admitted storage write\n");
+    });
+  }
+
+  onRevert(messageID: string) {
+    return this.turns.run(() =>
+      this.lock.run(async () => {
+        if (this.disposed) return;
+        const snapshot = await this.readLatest();
+        if (!snapshot.nextSeq || snapshot.readOnly) return;
+        const eventId = (this.aliases ?? snapshot.aliases).get(messageID) ?? messageID;
+        if (!snapshot.index.pos.has(eventId) && !this.visibleIds.has(messageID)) return;
+        const rows = historyRows(await this.deps.host.rows(this.id));
+        if (this.disposed || rows.some(({ id }) => id === messageID)) return;
+        const to = firstDeleted(snapshot, rows, this.bindForkRows(snapshot, rows));
+        const cut = to === undefined ? undefined : snapshot.index.pos.get(to);
+        if (
+          to !== undefined &&
+          cut !== undefined &&
+          snapshot.live.some(
+            ({ anchor }) => anchor && (snapshot.index.pos.get(anchor) ?? -1) >= cut,
+          )
+        ) {
+          await this.rewind(to, "event", { seen: [] });
+        } else if (this.visibleIds.has(messageID)) {
+          this.resetHistoryWork();
+        }
+      }),
+    );
+  }
+
+  reconcileCompaction() {
+    return this.turns.run(() =>
+      this.lock.run(async () => {
+        if (this.disposed) return;
+        this.invalidateWork();
+        const snapshot = await this.readLatest();
+        if (!snapshot.lastAnchor || snapshot.readOnly || this.disposed) return;
+        const rows = historyRows(await this.deps.host.rows(this.id));
+        const to = firstDeleted(snapshot, rows, this.bindForkRows(snapshot, rows));
+        if (to !== undefined && !this.disposed) await this.rewind(to, "history", { seen: [] });
+      }),
+    );
+  }
+
   modelBackoff(): Backoff {
     return this.backoff;
+  }
+
+  readOnlyReason(): MemorySnapshot["readOnly"] {
+    return this.readOnly;
+  }
+
+  recallSource(): Promise<RecallSource> {
+    return this.lock.run(async () => {
+      const snapshot = await this.deps.store.read(this.id);
+      return {
+        facts: this.facts,
+        ...this.lastTranscript,
+        snapshot: { ...snapshot, aliases: this.aliases ?? snapshot.aliases },
+        sessionID: this.id,
+        zone: this.deps.time.zone,
+        compacted: this.compacted,
+      };
+    });
   }
 
   private invalidateWork(): void {
@@ -281,6 +513,41 @@ export class Session {
     this.reflected = undefined;
     this.retire("observation");
     this.retire("reflection");
+  }
+
+  private resetHistoryWork() {
+    this.invalidateWork();
+    this.boundary = { seen: [] };
+    this.lastRunStart = undefined;
+    this.checkedAnchor = undefined;
+    this.lastTranscript = undefined;
+  }
+
+  private readonly onStoreReload = () => {
+    this.resetHistoryWork();
+    this.aliases = undefined;
+    this.facts = new Map();
+    this.orderedRows = new Map();
+  };
+
+  private readLatest() {
+    return this.deps.store.refresh(this.id, this.onStoreReload);
+  }
+
+  private save(input: Parameters<MemoryStore["commit"]>[0]) {
+    return this.deps.store.commit(input, this.onStoreReload);
+  }
+
+  private async rewind(to: string, source: RewindSource, boundary: Anchor) {
+    this.resetHistoryWork();
+    const snapshot = await this.save({
+      sessionId: this.id,
+      at: this.deps.clock(),
+      ...boundary,
+      change: { kind: "rewind", to, source },
+    });
+    this.deps.rewound(this.id, to, source);
+    return snapshot;
   }
 
   private gates(now: number) {
@@ -313,10 +580,13 @@ export class Session {
   }
 
   private commit(change: AnchoredMemoryChange) {
-    if (!this.anchor) throw new Error("No visible unit for a memory record");
-    return this.deps.store.commit({
+    const { anchor, seen } = this.boundary;
+    if (!anchor) throw new Error("No visible unit for a memory record");
+    if (this.disposed) throw new Error("OM session is disposed");
+    return this.save({
       sessionId: this.id,
-      anchor: this.anchor,
+      anchor,
+      seen,
       at: this.deps.clock(),
       change,
     });
@@ -451,7 +721,7 @@ export class Session {
     });
     if (!plan) return;
     const { work, batches } = plan;
-    const chunks: Omit<ChunkRecord, "kind" | "anchor" | "at">[] = [];
+    const chunks: ChunkDraft[] = [];
     try {
       const priorTitle = await this.title();
       for (let i = 0; i < batches.length; i += BLOCKING_CONCURRENCY) {

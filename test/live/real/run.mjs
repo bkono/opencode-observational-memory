@@ -13,26 +13,48 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { homedir } from "node:os";
+import { cpus, homedir, loadavg } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { estimateTokenCount } from "tokenx";
 import { parseObservationGroups } from "../../../src/upstream/observation-groups.ts";
 import { parseObserverOutput } from "../../../src/upstream/observer-agent.ts";
+import { phase4, seeds } from "./phase4.mjs";
 
 const PRIMARY = { providerID: "openai", id: "gpt-6.1-sol" };
 const TERRA = "openai/gpt-6.1-terra#medium";
 const BROKEN = "omfail/broken";
+const MAX_CONCURRENT_LANES = 4;
+const ALL_LANES = [
+  "L1",
+  "L2",
+  "L3",
+  "L4",
+  "L5",
+  "L5b",
+  "L5c",
+  "L6",
+  "L7",
+  "L7b",
+  "L8",
+  "L8b",
+  "L9",
+];
 const { values } = parseArgs({
-  options: { lanes: { type: "string", default: "L1,L2,L3" }, "seed-dir": { type: "string" } },
+  options: {
+    lanes: { type: "string", default: ALL_LANES.join(",") },
+    "seed-dir": { type: "string" },
+  },
 });
 const lanes = [...new Set(values.lanes.split(","))];
-assert.ok(lanes.length && lanes.every((lane) => ["L1", "L2", "L3"].includes(lane)));
+assert.ok(lanes.length && lanes.every((lane) => ALL_LANES.includes(lane)));
+const hostLoad = () => ({ oneMinute: loadavg()[0], cpuCount: cpus().length });
+const hostAtStart = hostLoad();
 const version = execFileSync("opencode", ["--version"], { encoding: "utf8" }).trim();
 assert.equal(version, "opencode v2.4.3");
 const base = path.join(homedir(), ".local/state/opencode-om");
-const root = path.join(base, "phase3");
+const root = path.join(base, "phase4");
 mkdirSync(root, { recursive: true });
 const out = mkdtempSync(path.join(root, "run-"));
 console.log(`Evidence: ${out}`);
@@ -112,49 +134,9 @@ async function stub(dir) {
   };
 }
 
-async function run(lane) {
-  const dir = path.join(out, lane);
-  const project = path.join(dir, "project");
-  const config = path.join(dir, "config");
-  const traceFile = path.join(dir, "trace.jsonl");
-  mkdirSync(project, { recursive: true, mode: 0o700 });
-  mkdirSync(config, { mode: 0o700 });
-  writeFileSync(traceFile, "", { mode: 0o600 });
-  const seed =
-    lane === "L2"
-      ? seedInputs(values["seed-dir"] ?? path.join(base, "spikes/s5/run1/jobs"))
-      : undefined;
-  const seedFile = seed ? path.join(dir, "seed.json") : undefined;
-  if (seedFile) writeJson(seedFile, seed.input);
-  const failing = lane === "L3" ? await stub(dir) : undefined;
-  writeJson(path.join(config, "opencode.json"), {
-    model: `${PRIMARY.providerID}/${PRIMARY.id}`,
-    snapshots: false,
-    compaction: { auto: false, background: false },
-    experimental: { full_codemode: false },
-    tool_output: { max_bytes: 80_000, max_lines: 1_000 },
-    permissions: [{ action: "om_fixture", resource: "*", effect: "allow" }],
-    plugins: [{ package: import.meta.dirname, ...(failing && { options: { model: BROKEN } }) }],
-    ...(failing && {
-      providers: {
-        omfail: {
-          name: "OM deliberate failure",
-          package: "@opencode/ai/providers/openai-compatible",
-          settings: { baseURL: failing.baseURL },
-          env: ["OM_FIXTURE_KEY"],
-          models: {
-            broken: {
-              name: "Broken",
-              capabilities: { input: ["text"], output: ["text"] },
-              limit: { context: 128_000, output: 16_000 },
-            },
-          },
-        },
-      },
-    }),
-  });
+async function startServer({ dir, project, config, traceFile, seedFile, lane, failing }) {
   const password = randomBytes(24).toString("base64url");
-  const log = createWriteStream(path.join(dir, "server.log"), { mode: 0o600 });
+  const log = createWriteStream(path.join(dir, "server.log"), { mode: 0o600, flags: "a" });
   const child = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
     cwd: project,
     env: {
@@ -172,6 +154,7 @@ async function run(lane) {
       OPENCODE_SERVER_PASSWORD: password,
       OPENCODE_OM_TRACE: traceFile,
       OPENCODE_OM_LIVE_SEED: seedFile,
+      OPENCODE_OM_LIVE_LANE: lane,
       OM_FIXTURE_KEY: failing ? "local-test-key" : undefined,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -192,8 +175,20 @@ async function run(lane) {
   child.stdout.on("data", capture);
   child.stderr.on("data", capture);
   const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
-  let api;
-  let sessionID;
+  async function stop() {
+    child.kill("SIGTERM");
+    const ended = await Promise.race([
+      closed.then(() => true),
+      delay(15_000, false, { ref: false }),
+    ]);
+    if (!ended) {
+      child.kill("SIGKILL");
+      await closed;
+    }
+    log.end();
+    await once(log, "finish");
+    return ended;
+  }
   try {
     const url = await Promise.race([
       ready.promise,
@@ -204,7 +199,7 @@ async function run(lane) {
         throw new Error("Server startup timed out");
       }),
     ]);
-    api = async (method, route, body) => {
+    const api = async (method, route, body) => {
       const response = await fetch(`${url}${route}`, {
         method,
         headers: { authorization, "content-type": "application/json" },
@@ -215,28 +210,98 @@ async function run(lane) {
         response.ok,
         `${method} ${route}: ${response.status} ${await response.clone().text()}`,
       );
-      return response.status === 204 ? undefined : (await response.json()).data;
+      if (response.status === 204) return;
+      const value = await response.json();
+      return value.data ?? value;
     };
-    const session = await api("POST", "/api/session", {
-      title: `Observational Memory phase 3 ${lane}`,
+    return { api, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
+async function run(lane) {
+  const dir = path.join(out, lane);
+  const project = path.join(dir, "project");
+  const config = path.join(dir, "config");
+  const traceFile = path.join(dir, "trace.jsonl");
+  mkdirSync(project, { recursive: true, mode: 0o700 });
+  mkdirSync(config, { mode: 0o700 });
+  writeFileSync(traceFile, "", { mode: 0o600 });
+  const steps =
+    lane === "L2"
+      ? [
+          {
+            groups: seedInputs(values["seed-dir"] ?? path.join(base, "spikes/s5/run1/jobs")).input,
+            synthetic: true,
+          },
+        ]
+      : seeds(lane);
+  const seedFile = steps.length ? path.join(dir, "seed.json") : undefined;
+  if (seedFile) writeJson(seedFile, steps);
+  const failing = lane === "L3" ? await stub(dir) : undefined;
+  writeJson(path.join(config, "opencode.json"), {
+    model: `${PRIMARY.providerID}/${PRIMARY.id}`,
+    snapshots: false,
+    compaction: { auto: false, background: false },
+    experimental: { full_codemode: false, ...(lane === "L8b" && { sqlite_fts: true }) },
+    tool_output: { max_bytes: 80_000, max_lines: 1_000 },
+    permissions: [
+      { action: "om_fixture", resource: "*", effect: "allow" },
+      { action: "om_recall", resource: "*", effect: "allow" },
+      { action: "subagent", resource: "*", effect: "allow" },
+    ],
+    plugins: [{ package: import.meta.dirname, ...(failing && { options: { model: BROKEN } }) }],
+    ...(failing && {
+      providers: {
+        omfail: {
+          name: "OM deliberate failure",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: failing.baseURL },
+          env: ["OM_FIXTURE_KEY"],
+          models: {
+            broken: {
+              name: "Broken",
+              capabilities: { input: ["text"], output: ["text"] },
+              limit: { context: 128_000, output: 16_000 },
+            },
+          },
+        },
+      },
+    }),
+  });
+  const start = (lane) => startServer({ dir, project, config, traceFile, seedFile, lane, failing });
+  let host;
+  const api = (...args) => host.api(...args);
+  const owned = new Set();
+  const archive = (id) => api("PATCH", `/api/session/${id}`, { archived: true });
+  const own = async ({ id }) => {
+    owned.add(id);
+    await archive(id);
+    return id;
+  };
+  const create = () =>
+    api("POST", "/api/session", {
+      title: `Observational Memory live ${lane}`,
       agent: "build",
       model: PRIMARY,
       location: { directory: project },
-    });
-    sessionID = session.id;
-    const archive = () => api("PATCH", `/api/session/${sessionID}`, { archived: true });
-    await archive();
-    const prompt = async (text) => {
-      await api("POST", `/api/session/${sessionID}/prompt`, { text });
-      await archive();
-      await api("POST", `/api/experimental/session/${sessionID}/wait`);
-      const settled = await api("GET", `/api/session/${sessionID}`);
+    }).then(own);
+  try {
+    host = await start(lane);
+    const sessionID = await create();
+    const send = async (id, text) => {
+      const admission = await api("POST", `/api/session/${id}/prompt`, { text });
+      await archive(id);
+      await api("POST", `/api/experimental/session/${id}/wait`);
+      const settled = await api("GET", `/api/session/${id}`);
       const plugins = await api(
         "GET",
         `/api/plugin?location[directory]=${encodeURIComponent(project)}`,
       );
       const plugin = plugins.find(
-        ({ id, source }) => id === "om.phase3.real" || source.path === import.meta.dirname,
+        ({ id, source }) => id === "om.live.real" || source.path === import.meta.dirname,
       );
       writeJson(path.join(dir, "plugin.json"), plugin ?? null);
       assert.equal(plugin?.state.status, "active", JSON.stringify(plugin?.state));
@@ -244,10 +309,12 @@ async function run(lane) {
       assert.equal(settled.model?.providerID, PRIMARY.providerID);
       assert.equal(settled.model?.id, PRIMARY.id);
       assert.ok(settled.time.archived, `Session ${lane} was not archived`);
+      return admission;
     };
+    const prompt = (text) => send(sessionID, text);
     const traces = () => readTrace(traceFile);
-    async function until(pred, label) {
-      const deadline = Date.now() + 180_000;
+    async function until(pred, label, timeout = 180_000) {
+      const deadline = Date.now() + timeout;
       do {
         const entries = traces();
         const value = entries.find(pred);
@@ -333,7 +400,7 @@ async function run(lane) {
         activationCall: activation.call,
         fixtureTokens: toolRuns.map(({ tokens }) => tokens),
       };
-    } else {
+    } else if (lane === "L3") {
       await prompt(
         "Call om_fixture with bulk=true and batch=1 exactly once. Then repeat the fact and finish.",
       );
@@ -356,55 +423,89 @@ async function run(lane) {
         stubRequests: requests.length,
         attempts,
       };
+    } else {
+      result = await phase4(lane, {
+        api,
+        create,
+        own,
+        send,
+        sessionID,
+        traces,
+        until,
+        async restart(mode = lane) {
+          assert.equal(await host.stop(), true, "Server did not exit after SIGTERM");
+          host = undefined;
+          host = await start(mode);
+        },
+      });
     }
     const entries = traces();
     const hooks = entries.filter(({ event }) => event === "hook");
+    const phase3 = lane === "L1" || lane === "L2" || lane === "L3";
+    const tokens = hooks.map(({ pendingTokens, activeTokens }) => [pendingTokens, activeTokens]);
     assert.ok(
-      hooks.length &&
-        hooks.every(
-          ({ pendingTokens, activeTokens }) => pendingTokens < 60_000 && activeTokens < 44_000,
+      tokens.length &&
+        tokens.every(
+          ([pending, active]) =>
+            pending < (phase3 ? 60_000 : 6_000) && active < (phase3 ? 44_000 : 20_000),
         ),
+      `A non-blocking fixture crossed a threshold: ${JSON.stringify(tokens)}`,
     );
     const maxNonBlockingHookMs = Math.max(...hooks.map(({ hookMs }) => hookMs));
     assert.ok(maxNonBlockingHookMs < 50, `Non-block hook exceeded 50ms: ${maxNonBlockingHookMs}`);
     assert.ok(!entries.some(({ event }) => event === "model-error"));
+    const cursorScans = hooks.reduce((total, { cursorScans }) => total + cursorScans, 0);
+    assert.ok(cursorScans > 0, "No hook performed a freshness scan");
+    const scanTimes = hooks
+      .filter(({ cursorScans }) => cursorScans > 0)
+      .map(({ cursorScanMs }) => cursorScanMs)
+      .sort((a, b) => a - b);
     return {
       lane,
       ...result,
       hooks: hooks.length,
       maxNonBlockingHookMs,
+      maxFirstHookMs: Math.max(
+        ...hooks.filter(({ call }) => call === 1).map(({ hookMs }) => hookMs),
+      ),
+      cursorScans,
+      p95CursorScanHookMs: scanTimes[Math.ceil(scanTimes.length * 0.95) - 1],
+      maxCursorScanHookMs: scanTimes.at(-1),
       coldModelErrors: entries.filter(
         ({ event, tag }) => event === "generate" && tag === "Generate.ModelNotFoundError",
       ).length,
     };
   } finally {
     try {
-      if (sessionID) await api("PATCH", `/api/session/${sessionID}`, { archived: true });
+      if (host) for (const id of owned) await archive(id);
     } finally {
-      child.kill("SIGTERM");
-      const ended = await Promise.race([
-        closed.then(() => true),
-        delay(5_000, false, { ref: false }),
-      ]);
-      if (!ended) {
-        child.kill("SIGKILL");
-        await closed;
-      }
-      log.end();
-      await once(log, "finish");
+      await host?.stop();
       await failing?.close();
     }
   }
 }
 
-const outcomes = (await Promise.allSettled(lanes.map(run))).map((outcome, i) =>
-  outcome.status === "fulfilled"
-    ? { ok: true, ...outcome.value }
-    : { ok: false, lane: lanes[i], error: String(outcome.reason) },
+const outcomes = new Array(lanes.length);
+const pending = lanes.entries();
+await Promise.all(
+  Array.from({ length: Math.min(MAX_CONCURRENT_LANES, lanes.length) }, async () => {
+    for (const [i, lane] of pending) {
+      try {
+        outcomes[i] = { ok: true, ...(await run(lane)) };
+      } catch (error) {
+        outcomes[i] = { ok: false, lane, error: String(error) };
+      }
+    }
+  }),
 );
+const hostAtEnd = hostLoad();
+for (const outcome of outcomes) {
+  writeJson(path.join(out, outcome.lane, "summary.json"), { version, ...outcome });
+}
 const summary = {
   version,
   head: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+  load: { start: hostAtStart, end: hostAtEnd },
   outcomes,
 };
 writeJson(path.join(out, "summary.json"), summary);

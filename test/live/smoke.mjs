@@ -361,12 +361,26 @@ execFileSync("pnpm", ["install", "--frozen-lockfile", "--offline"], {
 const enabled = (await run("enabled")).wire;
 const disabled = (await run("disabled")).wire;
 const baseline = (await run("parent", parentPlugin)).wire;
-for (const [i, body] of enabled.entries()) {
+const recallTool = ({ function: definition }) => definition?.name === "om_recall";
+const withoutRecall = enabled.map((body, i) => {
+  const request = JSON.parse(body);
+  const definitions = request.tools.filter(recallTool);
+  const primary = noMemoryRequests[i].id === noMemorySessions[0].id;
+  assert.equal(definitions.length, Number(primary), `Recall registration at call ${i + 1}`);
+  if (!primary) return body;
+  assert.equal(JSON.stringify(request), body, "The provider wire must round-trip as JSON");
+  request.tools = request.tools.filter((tool) => !recallTool(tool));
+  return JSON.stringify(request);
+});
+for (const [i, body] of withoutRecall.entries()) {
   assert.ok(
     body === disabled[i],
-    `Enabled/disabled wire differs at call ${i + 1}; see ${evidence}`,
+    `Enabled/disabled wire differs beyond recall registration at call ${i + 1}; see ${evidence}`,
   );
-  assert.ok(body === baseline[i], `Head/parent wire differs at call ${i + 1}; see ${evidence}`);
+  assert.ok(
+    body === baseline[i],
+    `Head/parent wire differs beyond recall registration at call ${i + 1}; see ${evidence}`,
+  );
 }
 
 const active = await run("active");
@@ -450,8 +464,9 @@ const result = {
     sessionID: noMemoryRequests[i].id,
     bytes: Buffer.byteLength(body),
     sha256: createHash("sha256").update(body).digest("hex"),
-    identicalWithDisabled: true,
-    identicalWithParent: true,
+    recallToolAdded: body !== withoutRecall[i],
+    otherwiseIdenticalWithDisabled: true,
+    otherwiseIdenticalWithParent: true,
   })),
   active: {
     outcome: "succeeded",

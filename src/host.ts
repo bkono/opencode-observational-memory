@@ -1,9 +1,15 @@
 import type { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
+import type { Row } from "./history.ts";
+import type { ForkBoundary } from "./records.ts";
 import { resolveAutoActivationTTL } from "./upstream/activation-ttl.ts";
 
 export type SessionID = SessionContext["sessionID"];
 export type ModelRef = SessionContext["model"];
+export interface ForkInfo {
+  readonly source: SessionID;
+  readonly boundary: ForkBoundary;
+}
 type SessionRow = Awaited<ReturnType<Plugin.Context["session"]["context"]>>[number];
 type InjectedType = "synthetic" | "skill" | "shell" | "location-switched" | "compaction";
 
@@ -13,7 +19,7 @@ interface UserFact {
 }
 
 export type RowFact =
-  | { readonly kind: "system" }
+  | { readonly kind: "system"; readonly type: string; readonly createdAt: number }
   | ({ readonly kind: "request" } & UserFact)
   | ({ readonly kind: "injected"; readonly type: InjectedType; readonly label?: string } & UserFact)
   | {
@@ -28,7 +34,14 @@ export interface ContextHost {
   parentOf(sessionID: SessionID): Promise<string | undefined>;
   titleOf(sessionID: SessionID): Promise<string | undefined>;
   rows(sessionID: SessionID): Promise<ReadonlyMap<string, RowFact>>;
+  owns(sessionID: SessionID, from?: { directory: string; workspaceID?: string }): Promise<boolean>;
+  forkOf(sessionID: SessionID): Promise<ForkInfo | undefined>;
+  hasTool(name: string): Promise<boolean>;
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
+}
+
+export function isSessionID(id: string): id is SessionID {
+  return id.startsWith("ses");
 }
 
 function rowFact(row: SessionRow): RowFact {
@@ -63,8 +76,17 @@ function rowFact(row: SessionRow): RowFact {
     case "model-switched":
     case "agent-switched":
     case "idle":
-      return { kind: "system" };
+      return { kind: "system", type, createdAt: time.created };
   }
+}
+
+export function historyRow(id: string, fact: RowFact): Row {
+  const type = "type" in fact ? fact.type : fact.kind === "request" ? "user" : fact.kind;
+  return { id, type, created: fact.createdAt };
+}
+
+export function historyRows(facts: ReadonlyMap<string, RowFact>): Row[] {
+  return [...facts].map(([id, fact]) => historyRow(id, fact));
 }
 
 const TTL_UNITS = new Map([
@@ -86,12 +108,34 @@ function parseTtl(value: unknown): number | undefined {
 export function hostFrom(ctx: {
   session: Pick<Plugin.Context["session"], "context" | "get">;
   model: Pick<Plugin.Context["model"], "list">;
+  location?: Plugin.Context["location"];
+  tool?: Pick<Plugin.Context["tool"], "list">;
 }): ContextHost {
   return {
     parentOf: async (sessionID) => (await ctx.session.get({ sessionID })).parentID ?? undefined,
     titleOf: async (sessionID) => (await ctx.session.get({ sessionID })).title ?? undefined,
     rows: async (sessionID) =>
       new Map((await ctx.session.context({ sessionID })).map((row) => [row.id, rowFact(row)])),
+    async owns(sessionID, from) {
+      if (
+        !ctx.location ||
+        !from ||
+        from.directory !== ctx.location.directory ||
+        from.workspaceID !== ctx.location.workspaceID
+      )
+        return false;
+      const { location } = await ctx.session.get({ sessionID });
+      return ctx.location.directory === location.directory;
+    },
+    async forkOf(sessionID) {
+      const { fork } = await ctx.session.get({ sessionID });
+      if (fork && isSessionID(fork.sessionID)) {
+        return { source: fork.sessionID, boundary: fork.boundary };
+      }
+    },
+    async hasTool(name) {
+      return (await ctx.tool?.list())?.some(({ id }) => id === name) ?? false;
+    },
     cacheTtlMs: async (ref) => {
       const { data } = await ctx.model.list({ types: ["chat"] });
       const model = data.find(

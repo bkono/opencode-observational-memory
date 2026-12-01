@@ -10,6 +10,7 @@ type HeadMessage = Extract<RequestMessage, { role: Unit["role"] }>;
 
 interface Head {
   readonly id: string;
+  readonly visibleId: string;
 }
 
 interface UserHead extends Head {
@@ -41,6 +42,7 @@ export type RowFactIndex = ReadonlyMap<string, RowFact>;
 
 interface IndexedUnit extends Unit {
   readonly marker?: string;
+  readonly visibleId: string;
 }
 
 export interface IndexedTranscript {
@@ -50,7 +52,10 @@ export interface IndexedTranscript {
   readonly lastAssistant?: Extract<RowFact, { kind: "assistant" }>;
 }
 
-export function transcriptTape(messages: readonly RequestMessage[]): Tape {
+export function transcriptTape(
+  messages: readonly RequestMessage[],
+  aliases?: ReadonlyMap<string, string>,
+): Tape {
   const entries: TranscriptEntry[] = [];
   const heads = new Map<string, UnitHead>();
   let assistant: AssistantHead | undefined;
@@ -69,7 +74,8 @@ export function transcriptTape(messages: readonly RequestMessage[]): Tape {
     } else if (message.role === "system" || !message.id) {
       entries.push({ kind: "passthrough", message });
     } else {
-      const { id } = message;
+      const visibleId = message.id;
+      const id = aliases?.get(visibleId) ?? visibleId;
       if (heads.has(id)) throw new Error("Duplicate unit in the context request");
       let head: UnitHead;
       if (message.role === "assistant") {
@@ -79,10 +85,10 @@ export function transcriptTape(messages: readonly RequestMessage[]): Tape {
           if (part.type === "tool-call") toolCallIds.add(part.id);
           if (part.type === "tool-result") toolResultIds.add(part.id);
         }
-        head = { id, role: "assistant", message, tools: [], toolCallIds, toolResultIds };
+        head = { id, visibleId, role: "assistant", message, tools: [], toolCallIds, toolResultIds };
         assistant = head;
       } else {
-        head = { id, role: "user", message };
+        head = { id, visibleId, role: "user", message };
         assistant = undefined;
       }
       heads.set(id, head);
@@ -97,7 +103,9 @@ export async function refreshRowFacts(
   facts: RowFactIndex,
   load: () => Promise<ReadonlyMap<string, RowFact>>,
 ): Promise<RowFactIndex> {
-  const unseen = [...tape.heads.keys()].filter((id) => !facts.has(id));
+  const unseen = [...tape.heads.values()].flatMap(({ visibleId }) =>
+    facts.has(visibleId) ? [] : [visibleId],
+  );
   if (unseen.length === 0) return facts;
   const rows = await load();
   const next = new Map(facts);
@@ -201,9 +209,9 @@ export function indexTranscript(
   let previousEnd: number | undefined;
   const inputs = [];
   for (const head of tape.heads.values()) {
-    const fact = facts.get(head.id);
+    const fact = facts.get(head.visibleId);
     const role = head.role;
-    const createdAt = fact && "createdAt" in fact ? fact.createdAt : undefined;
+    const createdAt = fact?.kind === "system" ? undefined : fact?.createdAt;
     const injected = fact?.kind === "injected";
     const assistant = fact?.kind === "assistant" ? fact : undefined;
     const observed = counts.observedUnitIds.has(head.id);
@@ -216,6 +224,7 @@ export function indexTranscript(
     previousEnd = assistant?.completedAt ?? createdAt;
     inputs.push({
       id: head.id,
+      visibleId: head.visibleId,
       role,
       tokens: observed ? 0 : memoizedTokens(head, counts.memo),
       observable: true,

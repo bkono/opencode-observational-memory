@@ -1,12 +1,21 @@
 import type { Plugin } from "@opencode/plugin";
-import type { SessionContext } from "@opencode/plugin/promise/session";
+import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session";
 import type { Backoff, BackoffKind } from "./engine/index.ts";
-import { hostFrom, type SessionID } from "./host.ts";
+import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
 import { createObserver } from "./observer.ts";
 import { timeFormats } from "./projection.ts";
+import {
+  attachRecall,
+  HISTORY_READ_TOOL,
+  RECALL_TOOL,
+  RECALL_UNAVAILABLE,
+  recall,
+} from "./recall.ts";
 import { createReflector } from "./reflector.ts";
 import { type FailureStage, Session, type SessionDeps } from "./session.ts";
+
+const CODE_MODE_TOOL = "execute";
 
 type AttemptStatus = Omit<Attempt, "message">;
 type ModelsStatus = ReturnType<ModelChain["status"]>;
@@ -30,11 +39,14 @@ interface StatusBoard {
   readonly lastFailover?: Failover;
   readonly lastError?: ModelError;
   readonly backoff: Backoff;
+  readonly readOnly?: ReturnType<Session["readOnlyReason"]>;
 }
 
 const FAILURE_CODE = {
   gate: "PARENT_LOOKUP_FAILED",
   context: "CONTEXT_SHAPING_FAILED",
+  revert: "REWIND_FAILED",
+  fork: "FORK_SEED_FAILED",
   buffer: "OBSERVER_CALL_FAILED",
   block: "OBSERVER_CALL_FAILED",
   reflect: "REFLECTOR_CALL_FAILED",
@@ -46,10 +58,18 @@ type Trace = (
     | ({ event: "chain" } & ModelsStatus)
     | ({ event: "failover" } & Failover)
     | ({ event: "model-error" } & ModelError)
+    | { event: "rewind"; to: string; source: "history" | "event" }
+    | ({ event: "fork" } & Parameters<SessionDeps["forked"]>[1])
+    | { event: "cleanup"; drained: true }
+    | { event: "recall"; bytes: number }
   ),
 ) => void;
 
-interface ContextOptions extends Omit<SessionDeps, "time" | "clock" | "fail" | "served"> {
+interface ContextOptions
+  extends Omit<
+    SessionDeps,
+    "time" | "clock" | "fail" | "served" | "rewound" | "forked" | "forkSource"
+  > {
   readonly timeZone?: string;
   readonly clock?: () => number;
   readonly trace?: Trace;
@@ -68,6 +88,7 @@ export function createContext(options: ContextOptions) {
   const failovers = new Map<SessionID, Failover>();
   const tracedChains = new Map<SessionID, string>();
   let disposed = false;
+  let cleanup: Promise<void> | undefined;
   const emit: Trace = (entry) => {
     try {
       options.trace?.(entry);
@@ -95,7 +116,36 @@ export function createContext(options: ContextOptions) {
       failovers.set(sessionID, failover);
       emit({ event: "failover", sessionID, ...failover });
     },
+    rewound(sessionID, to, source) {
+      emit({ event: "rewind", sessionID, to, source });
+    },
+    forked(sessionID, counts) {
+      emit({ event: "fork", sessionID, ...counts });
+    },
+    forkSource: (sessionID) => sessionFor(sessionID).readForFork(),
   };
+
+  function childOf(sessionID: SessionID): Promise<boolean> {
+    const cached = childLookups.get(sessionID);
+    if (cached) return cached;
+    const lookup = options.host.parentOf(sessionID).then(
+      (parent) => parent !== undefined,
+      (error: unknown) => {
+        childLookups.delete(sessionID);
+        throw error;
+      },
+    );
+    childLookups.set(sessionID, lookup);
+    return lookup;
+  }
+
+  function sessionFor(sessionID: SessionID): Session {
+    const cached = sessions.get(sessionID);
+    if (cached) return cached;
+    const session = new Session(sessionID, deps);
+    sessions.set(sessionID, session);
+    return session;
+  }
 
   return {
     async context(event: SessionContext): Promise<void> {
@@ -103,32 +153,22 @@ export function createContext(options: ContextOptions) {
       const { sessionID } = event;
       let stage: FailureStage = "gate";
       try {
-        let lookup = childLookups.get(sessionID);
-        if (!lookup) {
-          lookup = options.host.parentOf(sessionID).then(
-            (parent) => parent !== undefined,
-            (error: unknown) => {
-              childLookups.delete(sessionID);
-              throw error;
-            },
-          );
-          childLookups.set(sessionID, lookup);
-        }
-        const child = await lookup;
+        const child = await childOf(sessionID);
         if (disposed) return;
         if (child) {
           emit({ sessionID, lane: "child" });
-          if (Object.hasOwn(event.tools, "om_recall")) delete event.tools.om_recall;
+          if (Object.hasOwn(event.tools, RECALL_TOOL)) delete event.tools[RECALL_TOOL];
           return;
         }
         stage = "context";
-        let session = sessions.get(sessionID);
-        if (!session) {
-          session = new Session(sessionID, deps);
-          sessions.set(sessionID, session);
-        }
+        const session = sessionFor(sessionID);
         const input = event.messages;
-        const { messages: output, markEmitted } = await session.shape(input, event.model);
+        const access = Object.hasOwn(event.tools, HISTORY_READ_TOOL)
+          ? "direct"
+          : Object.hasOwn(event.tools, CODE_MODE_TOOL)
+            ? "code"
+            : undefined;
+        const { messages: output, markEmitted } = await session.shape(input, event.model, access);
         if (disposed) return;
         if (options.trace && options.models) {
           const models = options.models();
@@ -147,12 +187,73 @@ export function createContext(options: ContextOptions) {
         deps.fail(sessionID, stage);
       }
     },
+    async compaction({ sessionID }: SessionCompaction): Promise<void> {
+      if (disposed) return;
+      try {
+        if ((await childOf(sessionID)) || disposed) return;
+        await sessionFor(sessionID).reconcileCompaction();
+      } catch {
+        deps.fail(sessionID, "revert");
+      }
+    },
+    async revert(
+      sessionID: SessionID,
+      to: string,
+      location?: Parameters<ContextHost["owns"]>[1],
+    ): Promise<void> {
+      if (disposed) return;
+      try {
+        if (
+          !(await options.host.owns(sessionID, location)) ||
+          (await childOf(sessionID)) ||
+          disposed
+        )
+          return;
+        await sessionFor(sessionID).onRevert(to);
+      } catch {
+        deps.fail(sessionID, "revert");
+      }
+    },
+    async fork(sessionID: SessionID): Promise<void> {
+      if (disposed) return;
+      try {
+        if ((await childOf(sessionID)) || disposed) return;
+        await sessionFor(sessionID).fork();
+      } catch {
+        deps.fail(sessionID, "fork");
+      }
+    },
+    async recall(sessionID: SessionID, input: unknown): Promise<string> {
+      if (disposed) return RECALL_UNAVAILABLE;
+      let child: boolean;
+      try {
+        child = await childOf(sessionID);
+      } catch {
+        return RECALL_UNAVAILABLE;
+      }
+      if (child) throw new Error("Observational Memory recall is unavailable in subagents.");
+      if (disposed) return RECALL_UNAVAILABLE;
+      try {
+        const src = await sessionFor(sessionID).recallSource();
+        const registered = await options.host.hasTool(HISTORY_READ_TOOL).catch(() => false);
+        if (disposed) return RECALL_UNAVAILABLE;
+        const access = registered
+          ? (src.access ?? (src.transcript ? undefined : "code"))
+          : undefined;
+        const content = recall({ ...src, access }, input);
+        emit({ event: "recall", sessionID, bytes: Buffer.byteLength(content) });
+        return content;
+      } catch {
+        return RECALL_UNAVAILABLE;
+      }
+    },
     status(sessionID: SessionID): StatusBoard {
       return {
         models: options.models?.() ?? { chain: [], available: [], reason: undefined },
         lastFailover: failovers.get(sessionID),
         lastError: errors.get(sessionID),
         backoff: sessions.get(sessionID)?.modelBackoff() ?? {},
+        readOnly: sessions.get(sessionID)?.readOnlyReason(),
       };
     },
     lastFailure(sessionID: SessionID) {
@@ -160,28 +261,43 @@ export function createContext(options: ContextOptions) {
       if (failure) return { stage: failure.kind, code: failure.code, at: failure.at };
     },
     dispose() {
+      if (cleanup) return cleanup;
       disposed = true;
       for (const session of sessions.values()) session.dispose();
+      cleanup = Promise.all(
+        [...sessions].map(async ([sessionID, session]) => {
+          await session.drain();
+          emit({ event: "cleanup", sessionID, drained: true });
+        }),
+      ).then(() => {});
       sessions.clear();
       childLookups.clear();
       errors.clear();
       failovers.clear();
       tracedChains.clear();
+      return cleanup;
     },
   };
 }
 
 export async function attachContext(
-  ctx: Pick<Plugin.Context, "session" | "model">,
+  ctx: Pick<Plugin.Context, "session" | "model"> &
+    Partial<Pick<Plugin.Context, "location" | "tool">>,
   options: Omit<ContextOptions, "host">,
 ) {
   const om = createContext({ ...options, host: hostFrom(ctx) });
+  if (ctx.tool) await attachRecall(ctx.tool, om.recall);
   await ctx.session.hook("context", om.context);
+  await ctx.session.hook("compaction", om.compaction);
+  await ctx.session.hook("fork", ({ sessionID }) => om.fork(sessionID));
   return om;
 }
 
 export async function attachProductionContext(
-  ctx: Pick<Plugin.Context, "session" | "model" | "experimental" | "event" | "options">,
+  ctx: Pick<
+    Plugin.Context,
+    "session" | "model" | "experimental" | "event" | "options" | "location" | "tool"
+  >,
   options: Pick<ContextOptions, "store" | "timeZone" | "trace">,
 ) {
   const chain = new ModelChain({
@@ -202,15 +318,32 @@ export async function attachProductionContext(
       reflector: createReflector(chain),
       models: () => chain.status(),
     });
+    void watchReverts(ctx.event, om.revert, events.signal).catch(() => {
+      if (!events.signal.aborted) process.stderr.write("[opencode-om] revert events stopped\n");
+    });
     return {
       status: om.status,
       dispose() {
         events.abort();
-        om.dispose();
+        return om.dispose();
       },
     };
   } catch (error) {
     events.abort();
     throw error;
+  }
+}
+
+async function watchReverts(
+  event: Plugin.Context["event"],
+  revert: ReturnType<typeof createContext>["revert"],
+  signal: AbortSignal,
+): Promise<void> {
+  for await (const { data, location } of event.subscribe({
+    types: ["session.revert.committed"],
+    signal,
+  })) {
+    if (signal.aborted) return;
+    if (isSessionID(data.sessionID)) await revert(data.sessionID, data.to, location);
   }
 }

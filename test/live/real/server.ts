@@ -1,12 +1,14 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin } from "@opencode/plugin";
 import { estimateTokenCount } from "tokenx";
 import { z } from "zod";
 import { computeStatus } from "../../../src/engine/index.ts";
 import { attachProductionContext } from "../../../src/plugin.ts";
-import { createMemoryStore } from "../../../src/store.ts";
-import { indexTranscript, transcriptTape } from "../../../src/units.ts";
+import { createStore, type IndexEntry } from "../../../src/store.ts";
+import { indexTranscript, type RequestMessage, transcriptTape } from "../../../src/units.ts";
 
 const TOOL = "om_fixture";
 const CITIES = ["Bergen", "Lima", "Kyoto", "Dakar", "Tallinn", "Hobart"];
@@ -26,11 +28,33 @@ const FACTS = [
   "amber owl",
   "violet wren",
 ];
-const seedSchema = z.array(z.string().min(1));
+const seedSchema = z.array(
+  z.object({
+    user: z.string().optional(),
+    groups: z.array(z.string().min(1)),
+    buffer: z.boolean().optional(),
+    omitEarlier: z.boolean().optional(),
+    synthetic: z.boolean().optional(),
+  }),
+);
 
-function fixtureOutput(batch: number) {
+const sha = (input: unknown) => createHash("sha256").update(JSON.stringify(input)).digest("hex");
+
+const fixtureReceipt = (messages: readonly RequestMessage[]) =>
+  messages.some(
+    ({ role, content }) =>
+      role === "tool" &&
+      content.some(
+        (part) =>
+          part.type === "tool-result" &&
+          part.name === TOOL &&
+          JSON.stringify(part.result).includes("receipt 5389"),
+      ),
+  );
+
+function fixtureOutput(batch: number, count: number) {
   const fact = FACTS[batch - 1];
-  const lines = Array.from({ length: 370 }, (_, i) => {
+  const lines = Array.from({ length: count }, (_, i) => {
     const row = (batch - 1) * 370 + i + 1;
     const city = CITIES[(row * 7 + batch) % CITIES.length];
     const item = GOODS[(row * 13 + batch) % GOODS.length];
@@ -40,15 +64,31 @@ function fixtureOutput(batch: number) {
 }
 
 export default {
-  id: "om.phase3.real",
+  id: "om.live.real",
   async setup(ctx) {
     const file = process.env.OPENCODE_OM_TRACE;
     if (!file) throw new Error("Expected OPENCODE_OM_TRACE for the live run");
     const seedPath = process.env.OPENCODE_OM_LIVE_SEED;
     const seed = seedPath ? seedSchema.parse(JSON.parse(readFileSync(seedPath, "utf8"))) : [];
+    const lane = process.env.OPENCODE_OM_LIVE_LANE;
     const emit = (entry: unknown) => appendFileSync(file, `${JSON.stringify(entry)}\n`);
-    const store = createMemoryStore();
-    const seedDone = new Set<string>();
+    emit({ event: "setup", lane, pid: process.pid });
+    const hookScans = new AsyncLocalStorage<{ active: boolean; count: number; ms: number }>();
+    const store = createStore({
+      ...ctx.storage,
+      async scan(options) {
+        const hook = hookScans.getStore();
+        if (!hook?.active || options.limit !== 2) return ctx.storage.scan(options);
+        const started = performance.now();
+        const page = await ctx.storage.scan(options);
+        if (hook.active) {
+          hook.count++;
+          hook.ms += performance.now() - started;
+        }
+        return page;
+      },
+    });
+    const seedSteps = new Map<string, Set<number>>();
     const hookCount = new Map<string, number>();
     const tokenMemo = new Map<string, number>();
     const timestamp = new Intl.DateTimeFormat("en-US", { timeZone: "UTC" });
@@ -65,74 +105,172 @@ export default {
           },
           required: ["bulk", "batch"],
         },
-        async execute(input) {
+        async execute(input, { sessionID }) {
           const { bulk, batch } = z
             .object({ bulk: z.boolean(), batch: z.number().int().min(1).max(6) })
             .parse(input);
-          const content = bulk ? fixtureOutput(batch) : `Batch ${batch}: ${FACTS[batch - 1]}.`;
-          emit({ event: "fixture", batch, bulk, tokens: estimateTokenCount(content) });
+          const content = bulk
+            ? fixtureOutput(batch, lane === "L8b" ? 24 : lane === "L8" ? 60 : 370)
+            : `Batch ${batch}: ${FACTS[batch - 1]}.`;
+          emit({ event: "fixture", sessionID, batch, bulk, tokens: estimateTokenCount(content) });
           return { content };
         },
       }),
     );
 
+    if (lane === "L5c" || lane === "L7" || lane === "L7b" || lane === "L8b") {
+      await ctx.session.hook("compaction", (event) => {
+        const keepID = event.messages.findLast(({ role, id }) => role === "user" && id)?.id;
+        if (!keepID) throw new Error("Compaction fixture has no user row to retain");
+        event.result = {
+          summary: "Fixture checkpoint. Earlier details are in memory.",
+          metadata: { keepID },
+        };
+        emit({ event: "compaction", sessionID: event.sessionID, keepID });
+      });
+    }
+    await ctx.tool.hook("execute.after", (event) => {
+      if (event.status !== "completed") return;
+      if (event.tool === "opencode_session_read") {
+        emit({ event: "history-read", sessionID: event.sessionID, codeMode: event.codemode });
+      }
+      if (event.tool !== "om_recall") return;
+      const result = event.result.content;
+      const content =
+        typeof result === "string"
+          ? result
+          : (result ?? []).flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+      emit({
+        event: "recall-result",
+        sessionID: event.sessionID,
+        bytes: Buffer.byteLength(content),
+        tokens: estimateTokenCount(content),
+        receipt: /Row 17:.*receipt 5389\b/.test(content),
+        pointer: content.includes("opencode.session.read"),
+      });
+    });
+
+    const subscribe: Plugin.Context["event"]["subscribe"] = (options) => {
+      const source = ctx.event.subscribe(options);
+      if (
+        (lane !== "L5b" && lane !== "L5c") ||
+        !options?.types?.some((type) => type === "session.revert.committed")
+      )
+        return source;
+      return (async function* () {
+        for await (const event of source) {
+          if (lane === "L5c") {
+            emit({ event: "revert-withheld" });
+            continue;
+          }
+          await delay(5_000, undefined, { signal: options.signal });
+          emit({
+            event: "revert-delivered",
+            at: Date.now(),
+            location: event.location !== undefined,
+          });
+          yield event;
+          emit({ event: "revert-processed", at: Date.now() });
+        }
+      })();
+    };
+
     const hook: Plugin.Context["session"]["hook"] = (name, handler, options) =>
       ctx.session.hook(
         name,
         async (event) => {
-          if (name !== "context" || !("messages" in event)) return handler(event);
+          if (name !== "context" || !("tools" in event)) return handler(event);
           const { sessionID } = event;
           const raw = event.messages;
-          if (seed.length && !seedDone.has(sessionID)) {
+          const info = await ctx.session.get({ sessionID });
+          const isChild = info.parentID !== undefined;
+          const initial = await store.read(sessionID);
+          const done = seedSteps.get(sessionID) ?? new Set<number>();
+          seedSteps.set(sessionID, done);
+          if (seed.length && !isChild && !info.fork && (!initial.nextSeq || done.size > 0)) {
             const anchor = raw.findLast(({ id }) => id !== undefined)?.id;
             if (!anchor) throw new Error("Cannot seed without a stored prompt row");
-            const chunks = seed.map((observations, i) => {
-              const endpoint = `seed${String(i + 1).padStart(3, "0")}`;
-              return {
-                id: endpoint,
-                observations,
-                observationTokens: estimateTokenCount(observations),
-                unitIds: [endpoint],
-                range: `${endpoint}a:${endpoint}z`,
-                messageTokens: 1,
-              };
-            });
-            for (const chunk of chunks) {
-              await store.commit({
-                sessionId: sessionID,
+            const user = raw.findLast(({ role }) => role === "user");
+            for (const [step, seedStep] of seed.entries()) {
+              if (
+                done.has(step) ||
+                (seedStep.user &&
+                  !user?.content.some(
+                    (part) => part.type === "text" && part.text.includes(seedStep.user ?? ""),
+                  ))
+              )
+                continue;
+              const rows = await ctx.session.context({ sessionID });
+              const ids = new Set(raw.flatMap(({ id }) => id ?? []));
+              const seen = rows
+                .filter(({ id }) => ids.has(id))
+                .map(({ id, type, time }): IndexEntry => [id, type, time.created]);
+              const earlier = seedStep.omitEarlier
+                ? seen.filter(([id]) => id !== anchor).map(([id]) => id)
+                : [];
+              if (seedStep.omitEarlier && !earlier.length)
+                throw new Error("Recall seed has no earlier raw history");
+              const chunks = seedStep.groups.map((observations, i) => {
+                const id = `seed${String(step + 1).padStart(2, "0")}${String(i + 1).padStart(3, "0")}`;
+                return {
+                  id,
+                  observations,
+                  observationTokens: estimateTokenCount(observations),
+                  unitIds: seedStep.synthetic ? [id] : seedStep.buffer ? [anchor] : earlier,
+                  range: seedStep.synthetic
+                    ? `${id}a:${id}z`
+                    : `${earlier[0] ?? anchor}:${earlier.at(-1) ?? anchor}`,
+                  messageTokens: 1,
+                };
+              });
+              for (const chunk of chunks) {
+                await store.commit({
+                  sessionId: sessionID,
+                  anchor,
+                  seen,
+                  at: Date.now(),
+                  change: { kind: "buffer", chunk },
+                });
+              }
+              if (!seedStep.buffer)
+                await store.commit({
+                  sessionId: sessionID,
+                  anchor,
+                  at: Date.now(),
+                  change: {
+                    kind: "activate",
+                    chunkIds: chunks.map(({ id }) => id),
+                    trigger: "block",
+                    visibleUnits: [],
+                  },
+                });
+              done.add(step);
+              emit({
+                event: "seed",
+                step,
+                sessionID,
                 anchor,
-                at: Date.now(),
-                change: { kind: "buffer", chunk },
+                tokens: chunks.reduce((sum, c) => sum + c.observationTokens, 0),
+                groups: chunks.map(({ id, range, observationTokens }) => ({
+                  id,
+                  range,
+                  observationTokens,
+                })),
               });
             }
-            await store.commit({
-              sessionId: sessionID,
-              anchor,
-              at: Date.now(),
-              change: {
-                kind: "activate",
-                chunkIds: chunks.map(({ id }) => id),
-                trigger: "block",
-                visibleUnits: [],
-              },
-            });
-            seedDone.add(sessionID);
-            emit({
-              event: "seed",
-              sessionID,
-              tokens: chunks.reduce((sum, c) => sum + c.observationTokens, 0),
-              groups: chunks.map(({ id, range, observationTokens }) => ({
-                id,
-                range,
-                observationTokens,
-              })),
-            });
           }
           const call = (hookCount.get(sessionID) ?? 0) + 1;
           hookCount.set(sessionID, call);
           const { engine } = await store.read(sessionID);
+          const rawSha = sha(raw);
+          const requestSha = sha({ system: event.system, options: event.options });
+          const scans = { active: true, count: 0, ms: 0 };
           const started = performance.now();
-          await handler(event);
+          try {
+            await hookScans.run(scans, () => handler(event));
+          } finally {
+            scans.active = false;
+          }
           const hookMs = performance.now() - started;
           const { units } = indexTranscript(transcriptTape(raw), new Map(), timestamp, new Map(), {
             observedUnitIds: engine.observedUnitIds,
@@ -143,18 +281,36 @@ export default {
             memory?.type === "text" && memory.text.startsWith("<observational-memory>")
               ? createHash("sha256").update(memory.text).digest("hex")
               : undefined;
+          const { engine: projected } = await store.read(sessionID);
+          if (isChild && lane === "L9-off") emit({ sessionID, lane: "child" });
           emit({
             event: "hook",
             sessionID,
             call,
             hookMs,
+            cursorScans: scans.count,
+            cursorScanMs: scans.ms,
             prefix,
             pendingTokens: computeStatus(units, engine).pendingTokens,
             activeTokens: engine.observationTokens,
+            buffered: projected.buffered.length,
+            child: isChild,
+            tools: Object.keys(event.tools).sort(),
+            rawSha,
+            projectedSha: sha(event.messages),
+            requestSha,
+            projectedRequestSha: sha({ system: event.system, options: event.options }),
+            fixtureVisible: fixtureReceipt(raw),
+            fixtureProjected: fixtureReceipt(event.messages),
           });
         },
         options,
       );
+
+    if (lane === "L9-off") {
+      await hook("context", () => {});
+      return;
+    }
 
     const text: Plugin.Context["experimental"]["generate"]["text"] = async (request, options) => {
       const { model, prompt } = request;
@@ -190,6 +346,7 @@ export default {
     const om = await attachProductionContext(
       {
         ...ctx,
+        event: { ...ctx.event, subscribe },
         session: { ...ctx.session, hook },
         experimental: { ...ctx.experimental, generate: { ...ctx.experimental.generate, text } },
       },
@@ -197,10 +354,10 @@ export default {
         timeZone: "UTC",
         trace: emit,
         store: {
-          read: store.read,
-          async commit(input) {
+          ...store,
+          async commit(input, onReload) {
             const before = store.records(input.sessionId).length;
-            const snapshot = await store.commit(input);
+            const snapshot = await store.commit(input, onReload);
             const call = hookCount.get(input.sessionId);
             for (const record of store.records(input.sessionId).slice(before)) {
               emit({ event: "record", sessionID: input.sessionId, call, record });

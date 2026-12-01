@@ -1,8 +1,14 @@
 import { setImmediate } from "node:timers/promises";
 import type { SessionContext } from "@opencode/plugin/promise/session";
-import type { ContextHost, ModelRef, RowFact } from "../host.ts";
+import { type ContextHost, historyRows, type ModelRef, type RowFact } from "../host.ts";
 import { createContext } from "../plugin.ts";
-import { createMemoryStore, type MemoryStore, type ObservationText } from "../store.ts";
+import {
+  createMemoryStore,
+  createStore,
+  type MemoryStore,
+  type memoryStorage,
+  type ObservationText,
+} from "../store.ts";
 import type { RequestMessage } from "../units.ts";
 
 type ToolResult = Extract<RequestMessage, { role: "tool" }>["content"][number]["result"];
@@ -52,6 +58,7 @@ type FixturePort<P extends "observer" | "reflector"> =
 
 type HarnessOptions = Partial<Omit<ContextOptions, "host" | "store" | "observer" | "reflector">> & {
   host?: Partial<ContextHost>;
+  storage?: ReturnType<typeof memoryStorage>;
   store?: (store: ReturnType<typeof createMemoryStore>) => MemoryStore;
   observer?: FixturePort<"observer">;
   reflector?: FixturePort<"reflector">;
@@ -62,7 +69,7 @@ export function fixture(options: HarnessOptions = {}) {
   let seq = 0;
   const rows = new Map<string, RowFact>();
   const raw: RequestMessage[] = [];
-  const store = createMemoryStore();
+  const store = options.storage ? createStore(options.storage) : createMemoryStore();
   const { observer, reflector } = options;
   const om = createContext({
     ...options,
@@ -85,6 +92,9 @@ export function fixture(options: HarnessOptions = {}) {
     },
     host: {
       rows: async () => rows,
+      owns: async () => true,
+      forkOf: async () => undefined,
+      hasTool: async () => false,
       parentOf: async (id) => (id === CHILD ? SID : undefined),
       titleOf: async () => "Fixture session title",
       cacheTtlMs: async () => 10 * MINUTE,
@@ -172,6 +182,7 @@ export function fixture(options: HarnessOptions = {}) {
         sessionId: SID,
         anchor: raw.at(-1)?.id ?? unitIds.at(-1) ?? "fixture",
         at: now,
+        seen: historyRows(rows).map(({ id, type, created }) => [id, type, created]),
         change: {
           kind: "buffer",
           chunk: {
