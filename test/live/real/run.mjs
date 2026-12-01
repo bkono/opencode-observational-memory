@@ -23,6 +23,7 @@ import { parseObserverOutput } from "../../../src/upstream/observer-agent.ts";
 import { phase4, seeds } from "./phase4.mjs";
 import { laneModel, PHASE5, phase5, phase5Fixture, phase5Seed } from "./phase5.mjs";
 import { PHASE6, phase6, phase6Seed } from "./phase6.mjs";
+import { REFLECTION_LANES, reflectionLane, reflectionSeed } from "./reflection.mjs";
 
 const PRIMARY = { providerID: "openai", id: "gpt-6.1-sol" };
 const TERRA = "openai/gpt-6.1-terra#medium";
@@ -44,6 +45,7 @@ const ALL_LANES = [
   "L9",
   ...PHASE5,
   ...PHASE6,
+  ...REFLECTION_LANES,
 ];
 const { values } = parseArgs({
   options: {
@@ -244,20 +246,20 @@ async function run(lane) {
   mkdirSync(config, { mode: 0o700 });
   writeFileSync(traceFile, "", { mode: 0o600 });
   const phaseFive = PHASE5.includes(lane);
+  const reflection = REFLECTION_LANES.includes(lane);
   const model = laneModel(lane, PRIMARY);
+  const observerCorpus = () =>
+    seedInputs(values["seed-dir"] ?? path.join(base, "spikes/s5/run1/jobs")).input;
   const steps =
     lane === "L2"
-      ? [
-          {
-            groups: seedInputs(values["seed-dir"] ?? path.join(base, "spikes/s5/run1/jobs")).input,
-            synthetic: true,
-          },
-        ]
-      : phaseFive
-        ? phase5Seed(lane)
-        : PHASE6.includes(lane)
-          ? phase6Seed(lane)
-          : seeds(lane);
+      ? [{ groups: observerCorpus(), synthetic: true }]
+      : reflection
+        ? reflectionSeed(lane, observerCorpus())
+        : phaseFive
+          ? phase5Seed(lane)
+          : PHASE6.includes(lane)
+            ? phase6Seed(lane)
+            : seeds(lane);
   const seedFile = steps.length ? path.join(dir, "seed.json") : undefined;
   if (seedFile) writeJson(seedFile, steps);
   const failing = lane === "L3" || PHASE6.includes(lane) ? await stub(dir) : undefined;
@@ -461,6 +463,17 @@ async function run(lane) {
         stubRequests: requests.length,
         attempts,
       };
+    } else if (reflection) {
+      result = await reflectionLane(lane, {
+        api,
+        project,
+        sessionID,
+        prompt,
+        traces,
+        until,
+        steps,
+        terra: TERRA,
+      });
     } else if (PHASE6.includes(lane)) {
       result = await phase6(lane, {
         host,
@@ -511,8 +524,9 @@ async function run(lane) {
       tokens.length &&
         tokens.every(
           ([pending, active]) =>
-            pending < (phase3 || phaseFive || PHASE6.includes(lane) ? 60_000 : 6_000) &&
-            active < (phase3 ? 44_000 : 20_000),
+            pending <
+              (phase3 || phaseFive || PHASE6.includes(lane) || reflection ? 60_000 : 6_000) &&
+            active < (phase3 || reflection ? 44_000 : 20_000),
         ),
       `A non-blocking fixture crossed a threshold: ${JSON.stringify(tokens)}`,
     );

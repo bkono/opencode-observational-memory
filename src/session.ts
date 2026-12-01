@@ -454,6 +454,8 @@ export class Session {
         aliases = bound;
         to = firstDeleted(snapshot, history, aliases);
       }
+      if (to === undefined && shrank && this.hasDeletedVisibleRows(await loadRows(), visibleIds))
+        this.invalidateReflectionWork();
       this.facts = await refreshRowFacts(tape, this.facts, loadRows);
       const boundary = latestUnits(
         tape,
@@ -643,6 +645,8 @@ export class Session {
           const to = firstDeleted(snapshot, rows, aliases);
           if (to !== undefined) {
             snapshot = await this.rewind(to, "history", { seen: [] });
+          } else if (this.hasDeletedVisibleRows(facts)) {
+            this.invalidateHistoryWork();
           } else if (
             [...this.visibleIds].some(
               (id) => !facts.has(id) || (running && !tape.heads.has(aliases.get(id) ?? id)),
@@ -937,10 +941,36 @@ export class Session {
     this.retire("observation");
   }
 
-  private invalidateHistoryWork(): void {
-    this.invalidateTranscriptWork();
+  private invalidateReflectionWork(): void {
     this.reflected = undefined;
     this.retire("reflection");
+  }
+
+  private invalidateHistoryWork(): void {
+    this.invalidateTranscriptWork();
+    this.invalidateReflectionWork();
+  }
+
+  private hasDeletedVisibleRows(rows: RowFactIndex, stillVisible?: ReadonlySet<string>): boolean {
+    const first = rows.entries().next().value;
+    const fact = first?.[1];
+    const checkpoint =
+      fact?.kind === "injected" &&
+      fact.type === "compaction" &&
+      (!fact.checkpoint || fact.checkpoint.status === "completed")
+        ? first
+        : undefined;
+    const visibleCheckpoint =
+      checkpoint && this.visibleIds.has(checkpoint[0]) ? checkpoint[0] : undefined;
+    let hiddenPrefix = visibleCheckpoint !== undefined;
+    for (const id of this.visibleIds) {
+      if (id === visibleCheckpoint) hiddenPrefix = false;
+      if (hiddenPrefix || rows.has(id) || stillVisible?.has(id)) continue;
+      const prior = this.facts.get(id);
+      if (prior && (!checkpoint || visibleCheckpoint || prior.createdAt > checkpoint[1].createdAt))
+        return true;
+    }
+    return false;
   }
 
   private resetHistoryWork() {
