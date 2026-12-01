@@ -80,7 +80,7 @@ process.once("SIGTERM", () => server.close());
 
 test("schedules only the requested smoke jobs and never launches one after failed preflight", async () => {
   const waves = planWaves("smoke");
-  const expected = [["LAT"], ["G"], ["openai-off-1", "openai-on-1"]];
+  const expected = [["LAT"], ["G"], ["openai-off-1", "openai-on-1", "claude-on-1"]];
   expect(waves.map((wave) => wave.map(({ id }) => id))).toEqual(expected);
   expect(waves[0][0].smoke).toBe(true);
   const sent = [];

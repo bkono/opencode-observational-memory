@@ -14,7 +14,8 @@ const G = { kind: "G", id: "G" };
 export function planWaves(mode) {
   const lat = { kind: "LAT", id: "LAT", smoke: mode === "smoke" };
   if (mode === "preflight") return [];
-  if (mode === "smoke") return [[lat], [G], [h(OPENAI, "off", 1), h(OPENAI, "on", 1)]];
+  if (mode === "smoke")
+    return [[lat], [G], [h(OPENAI, "off", 1), h(OPENAI, "on", 1), h(CLAUDE, "on", 1)]];
   const off = h(OPENAI, "off", 1);
   const counts = [
     [OPENAI, "on", 6],

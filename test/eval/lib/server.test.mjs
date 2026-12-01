@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Host } from "@opencode/plugin/host";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
   archiveSession,
   evalConfig,
@@ -39,6 +39,8 @@ test("sets auto compaction and orders OM between the two captures", () => {
 
 test("drives the authenticated API, archives, waits, and shuts down a local test process", async () => {
   const dir = mkdtempSync(join(tmpdir(), "om-eval-host-"));
+  vi.stubEnv("USER", "eval-user");
+  vi.stubEnv("LOGNAME", "eval-login");
   let host;
   try {
     writeFileSync(
@@ -58,7 +60,13 @@ const server = createServer(async (request, response) => {
   if (request.url === "/missing") return response.writeHead(404).end("missing");
   if (request.url.endsWith("/wait")) return response.writeHead(204).end();
   response.setHeader("content-type", "application/json");
-  response.end(JSON.stringify({ data: { seen, isolated: Boolean(process.env.OPENCODE_CONFIG_PROJECT_DISABLE) } }));
+  response.end(JSON.stringify({ data: {
+    seen,
+    isolated: Boolean(process.env.OPENCODE_CONFIG_PROJECT_DISABLE),
+    user: process.env.USER,
+    login: process.env.LOGNAME,
+    claudeDiscoveryDisabled: process.env.OPENCODE_DISABLE_CLAUDE_CODE === "1",
+  } }));
 });
 server.listen(0, "127.0.0.1", () => console.log("server listening on http://127.0.0.1:" + server.address().port));
 process.once("SIGTERM", () => server.close());
@@ -76,12 +84,16 @@ process.once("SIGTERM", () => server.close());
         ["GET", "/api/session/synthetic/message?limit=9&order=asc", null],
       ],
       isolated: true,
+      user: "eval-user",
+      login: "eval-login",
+      claudeDiscoveryDisabled: true,
     });
     await expect(host.api("GET", "/missing")).rejects.toThrow("404 missing");
     expect(await host.stop()).toBe(true);
     expect(readFileSync(join(dir, "server.log"), "utf8")).toMatch(/server listening on http/);
     expect(statSync(join(dir, "server.log")).mode & 0o777).toBe(0o600);
   } finally {
+    vi.unstubAllEnvs();
     await host?.stop();
     rmSync(dir, { recursive: true, force: true });
   }

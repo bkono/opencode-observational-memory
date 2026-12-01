@@ -69,6 +69,8 @@ export async function startServer({ dir, project, config, env = {} }) {
       env: {
         PATH: process.env.PATH,
         HOME: homedir(),
+        USER: process.env.USER,
+        LOGNAME: process.env.LOGNAME,
         XDG_DATA_HOME: process.env.XDG_DATA_HOME,
         ...env,
         XDG_CONFIG_HOME: join(dir, "xdg-config"),
@@ -76,6 +78,7 @@ export async function startServer({ dir, project, config, env = {} }) {
         XDG_STATE_HOME: join(dir, "state"),
         OPENCODE_CONFIG_DIR: config,
         OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+        // This flag disables .claude instruction and skill discovery, not Claude Agent auth.
         OPENCODE_DISABLE_CLAUDE_CODE: "1",
         OPENCODE_DISABLE_FILEWATCHER: "1",
         OPENCODE_DISABLE_AUTOUPDATE: "1",
