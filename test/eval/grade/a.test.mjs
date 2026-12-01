@@ -1,0 +1,95 @@
+import { expect, test } from "vitest";
+import { gradeClaude, gradeOpenAI } from "./a.mjs";
+
+const usage = { input: 9, cache: { read: 90, write: 1 } };
+const post = (messageHashes, toolsSha = "tools") => ({
+  systemSha: "system",
+  toolsSha,
+  messageHashes,
+});
+const wire = (input, fields = {}) => ({
+  transport: "ws",
+  body: { input, instructions: "system", tools: ["read"], ...fields },
+});
+
+test("accepts strict post extension, a linked continuation, and a reconstructable full retry", () => {
+  const returned = {
+    type: "message",
+    id: "provider-item",
+    role: "assistant",
+    content: [{ type: "output_text", text: "reply1", annotations: [], logprobs: [] }],
+  };
+  const replay = { ...returned, id: undefined, content: [{ type: "output_text", text: "reply1" }] };
+  expect(
+    gradeOpenAI([
+      { post: post(["a"]), wire: [{ ...wire(["a"]), responseID: "r1", output: [returned] }] },
+      {
+        post: post(["a", "reply1", "b"]),
+        wire: [
+          { ...wire(["b"], { previous_response_id: "r1" }), responseID: "r2", output: ["reply2"] },
+        ],
+        usage,
+      },
+      {
+        post: post(["a", "reply1", "b", "reply2", "c"]),
+        wire: [wire(["a", replay, "b", "reply2", "c"])],
+        usage,
+      },
+    ]),
+  ).toMatchObject({ ok: true, compared: 2, continuations: 1, failures: [] });
+});
+
+test("rejects post changes and unlinked frames, and scores cache except on activation", () => {
+  expect(
+    gradeOpenAI([
+      { post: post(["a"]), wire: [{ ...wire(["a"]), responseID: "r1" }] },
+      { post: post(["b"]), wire: [wire(["b"])], boundaries: ["activation"] },
+      { post: post(["b", "c"], "different"), wire: [wire(["a"])], usage: { ...usage, input: 10 } },
+      {
+        post: post(["b", "c", "d"], "different"),
+        wire: [{ transport: "http", body: { input: ["d"], previous_response_id: "r1" } }],
+        usage,
+      },
+      { post: post(["b", "c", "d", "e"]), boundaries: ["day-rollover"], usage },
+    ]),
+  ).toMatchObject({
+    ok: false,
+    compared: 2,
+    failures: [
+      { index: 2, reason: "context-prefix" },
+      { index: 2, reason: "cache-read" },
+      { index: 2, reason: "wire-prefix" },
+      { index: 3, reason: "wire-continuation" },
+      { index: 4, reason: "wire-missing" },
+    ],
+  });
+  expect(gradeOpenAI([]).ok).toBe(false);
+});
+
+test("checks Claude history extension and budgets native ID changes at observed boundaries", () => {
+  const sample = (claudeSessionID, hashes, boundaries) => ({
+    record: { claudeSessionID, history: hashes.map((hash) => ({ hash })) },
+    boundaries,
+  });
+  const before = sample("one", ["a"]);
+  const continuation = sample("one", ["a", "b"]);
+  expect(
+    gradeClaude([
+      before,
+      continuation,
+      sample("two", ["new"], ["activation", "reflection"]),
+      sample("three", ["checkpoint"], ["compaction"]),
+    ]),
+  ).toMatchObject({ ok: true, distinctIDs: 3, budget: 4 });
+  expect(gradeClaude([before, sample("one", ["rewrite"]), sample("two", ["reset"])])).toMatchObject(
+    {
+      ok: false,
+      distinctIDs: 2,
+      budget: 1,
+      failures: [
+        { index: 1, reason: "history-prefix" },
+        { index: 2, reason: "unexpected-session-change" },
+      ],
+    },
+  );
+});
