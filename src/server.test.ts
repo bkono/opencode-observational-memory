@@ -47,7 +47,6 @@ function fakeHost(
     session: {
       hook,
       get: vi.fn(async () => ({ location })),
-      list: async () => ({ data: [], cursor: {} }),
       context: async (_input: { sessionID: string }) => history,
       remove: vi.fn(async () => {}),
     },

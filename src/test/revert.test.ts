@@ -22,7 +22,16 @@ async function publish(
     sessionId: SID,
     at: f.now,
     anchor,
-    change: { kind: "activate", chunkIds: [id], trigger: "block", visibleUnits: [] },
+    change: {
+      kind: "activate",
+      chunkIds: [id],
+      trigger: "block",
+      visibleUnits: [],
+      hostState: {
+        asOf: new Date(f.now).toISOString(),
+        todos: [{ content: `Todo at ${id}`, status: "pending" }],
+      },
+    },
   });
 }
 
@@ -54,11 +63,13 @@ async function twoBlocks(options?: Parameters<typeof fixture>[0]) {
   const initial = await publish(f, "alpha", [ask, before]);
   const first = memory((await f.send()).messages);
   expect(first).toContain("Memory alpha");
+  expect(first).toContain("Todo at alpha");
   f.advance(10);
   const boundary = f.user("Revert this request");
   const later = f.assistant();
   await publish(f, "beta", [boundary, later]);
   expect(memory((await f.send()).messages)).toContain("Memory beta");
+  expect(memory((await f.send()).messages)).toContain("Todo at beta");
   return { f, boundary, initial, first };
 }
 

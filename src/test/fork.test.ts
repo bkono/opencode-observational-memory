@@ -39,13 +39,24 @@ function forkFixture(options: Parameters<typeof fixture>[0] = {}) {
     get now() {
       return f.now;
     },
-    async publish(id: string, unitIds: string[]) {
+    async publish(id: string, unitIds: string[], todo?: string) {
       await f.buffer(id, unitIds, 100);
       await f.store.commit({
         sessionId: SID,
         anchor: f.raw.at(-1)?.id ?? "fixture",
         at: f.now,
-        change: { kind: "activate", chunkIds: [id], trigger: "block", visibleUnits: [] },
+        change: {
+          kind: "activate",
+          chunkIds: [id],
+          trigger: "block",
+          visibleUnits: [],
+          hostState: todo
+            ? {
+                asOf: new Date(f.now).toISOString(),
+                todos: [{ content: todo, status: "pending" }],
+              }
+            : undefined,
+        },
       });
       return block((await f.send()).messages);
     },
@@ -84,13 +95,13 @@ async function twoBlocks(f = forkFixture()) {
   const ask = f.user("first request");
   f.advance(10);
   const answer = f.assistant("first answer");
-  const first = await f.publish("alpha", [answer]);
+  const first = await f.publish("alpha", [answer], "Todo at the first boundary");
   expect(first).toContain("Memory alpha");
   f.advance(10);
   const next = f.user("second request");
   f.advance(10);
   const last = f.assistant("second answer");
-  const second = await f.publish("beta", [last]);
+  const second = await f.publish("beta", [last], "Todo at the second boundary");
   expect(second).toContain("Memory beta");
   return { f, ask, answer, next, last, first, second };
 }
@@ -110,6 +121,9 @@ test.each(["before", "through"] as const)(
     await f.fork(FORK);
     const projected = await f.request(FORK);
     expect(block(projected.messages)).toBe(before ? first : second);
+    expect(block(projected.messages)).toContain(
+      before ? "Todo at the first boundary" : "Todo at the second boundary",
+    );
     expect(projected.messages.map(({ id }) => id)).toContain(fork.mapped.get(ask));
     expect(projected.messages.map(({ id }) => id)).not.toContain(fork.mapped.get(answer));
     expect(f.store.records(SID)).toEqual(source);

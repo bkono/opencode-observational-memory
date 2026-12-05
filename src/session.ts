@@ -11,6 +11,7 @@ import {
   type ActivationTrigger,
   activatableChunks,
   applyActivation,
+  applyPrefixChange,
   type Backoff,
   type BackoffKind,
   BLOCKING_CONCURRENCY,
@@ -22,6 +23,8 @@ import {
   decideReflection,
   decideRunStart,
   decideStep,
+  type EngineState,
+  exemptUnitIds,
   isBackedOff,
   omittedUnitIds,
   planBlocking,
@@ -43,7 +46,7 @@ import {
   type ModelRef,
   type SessionID,
 } from "./host.ts";
-import { omittedGoalSource } from "./host-state.ts";
+import { captureHostState, omittedGoalSource } from "./host-state.ts";
 import { type Attempt, ChainError, type ModelText } from "./models.ts";
 import type { Observed, ObserveInput } from "./observer.ts";
 import {
@@ -338,8 +341,7 @@ export class Session {
       if (match && first && transcript.units[0]?.visibleId === first.id)
         snapshot = withPublication(snapshot, match, transcript.units);
       const at = this.deps.clock();
-      const hostState = await this.hostState(transcript, snapshot);
-      const { messages: shaped } = this.project(transcript, snapshot, at, hostState);
+      const { messages: shaped } = this.project(transcript, snapshot);
       this.lastShapedGenerate = { at, providerID: model.providerID, id: model.id };
       this.deps.traced(this.id, { event: "generate-shaped", ...this.lastShapedGenerate });
       return shaped;
@@ -524,9 +526,19 @@ export class Session {
     }
     return this.lock.run(async () => {
       if (runStart !== undefined) this.lastRunStart = runStart;
-      const snapshot = await this.deps.store.read(this.id);
-      const hostState = await this.hostState(transcript, snapshot);
-      const output = this.project(transcript, snapshot, this.deps.clock(), hostState);
+      let snapshot = await this.deps.store.read(this.id);
+      const now = this.deps.clock();
+      const day = this.deps.time.day;
+      if (
+        snapshot.section &&
+        day.format(now) > day.format(snapshot.section.at) &&
+        this.boundary.anchor &&
+        !this.disposed
+      ) {
+        const hostState = await this.captureState(transcript, snapshot.engine);
+        snapshot = await this.commit({ kind: "day", hostState });
+      }
+      const output = this.project(transcript, snapshot);
       if (!this.disposed) {
         this.lastTranscript = { transcript, facts: this.facts, access };
         this.setStatus(snapshot);
@@ -542,16 +554,12 @@ export class Session {
     });
   }
 
-  private async hostState(transcript: IndexedTranscript, snapshot: MemorySnapshot) {
-    if (!snapshot.section) return;
-    const host = this.deps.host;
-    const [goal, children] = await Promise.all([
-      omittedGoalSource(transcript.entries, omittedUnitIds(snapshot.engine))
-        ? host.activeGoal(this.id).catch(() => undefined)
-        : undefined,
-      host.runningChildren(this.id).catch(() => []),
-    ]);
-    return { goal, children };
+  private async captureState({ entries }: IndexedTranscript, engine: EngineState) {
+    const omitted = omittedUnitIds(engine);
+    const goal = omittedGoalSource(entries, omitted)
+      ? await this.deps.host.activeGoal(this.id).catch(() => undefined)
+      : undefined;
+    return captureHostState(entries, omitted, this.deps.clock(), goal);
   }
 
   private async publishIfCheckpointed(
@@ -817,6 +825,7 @@ export class Session {
             const { type, created } = historyRow(visibleId, fact);
             return [[id, type, created] satisfies IndexEntry];
           });
+          const dropped = new Set(units.slice(0, units.indexOf(keep)).map(({ id }) => id));
           await this.commit(
             {
               kind: "prepare",
@@ -830,6 +839,7 @@ export class Session {
               base: first && (input.aliases.get(first) ?? first),
               mode: "text",
               kept,
+              hostState: captureHostState(plan.transcript.entries, dropped, this.deps.clock()),
             },
             { anchor, seen: [...seen, ...indexed] },
           );
@@ -902,7 +912,7 @@ export class Session {
     const { engine, section } = await this.readStatusSnapshot();
     return {
       text: section
-        ? renderObservations(section, { iso: this.deps.time.day.format(this.deps.clock()) })
+        ? renderObservations(section, { iso: this.deps.time.day.format(section.at) })
         : "",
       tokens: engine.observationTokens,
     };
@@ -1036,7 +1046,7 @@ export class Session {
       if (this.disposed) return;
       switch (action.kind) {
         case "activate":
-          await this.lock.run(() => this.activate(action.chunks, action.trigger, transcript.units));
+          await this.lock.run(() => this.activate(action.chunks, action.trigger, transcript));
           break;
         case "buffer":
           await this.lock.run(() => this.startBuffer(action.units, transcript));
@@ -1045,7 +1055,7 @@ export class Session {
           await this.block(transcript);
           break;
         case "reflect":
-          await this.reflect(transcript.units);
+          await this.reflect(transcript);
           break;
       }
     }
@@ -1063,13 +1073,24 @@ export class Session {
     });
   }
 
-  private activate(chunks: readonly Chunk[], trigger: ActivationTrigger, units: readonly Unit[]) {
+  private async activate(
+    chunks: readonly Chunk[],
+    trigger: ActivationTrigger,
+    transcript: IndexedTranscript,
+  ) {
     if (chunks.length === 0 || this.disposed) return;
+    const { units } = transcript;
+    const { engine } = await this.deps.store.read(this.id);
+    const hostState = await this.captureState(
+      transcript,
+      applyActivation(engine, chunks, exemptUnitIds(units)),
+    );
     return this.commit({
       kind: "activate",
       chunkIds: chunks.map((chunk) => chunk.id),
       trigger,
       visibleUnits: units,
+      hostState,
     });
   }
 
@@ -1195,7 +1216,7 @@ export class Session {
       if (pending && this.observation === pending) this.retire("observation");
       const { engine } = await this.deps.store.read(this.id);
       const plan = planBlocking(transcript.units, engine, port?.available() ?? false);
-      await this.activate(plan.activate, "block", transcript.units);
+      await this.activate(plan.activate, "block", transcript);
       if (!port || plan.batches.length === 0 || this.disposed) return;
       const memory = observerMemory(await this.deps.store.read(this.id), "block");
       const batches = plan.batches.map((units) => ({
@@ -1245,7 +1266,7 @@ export class Session {
           await this.commit({ kind: "buffer", chunk });
         }
         const { engine } = await this.deps.store.read(this.id);
-        await this.activate(activatableChunks(engine, transcript.units), "block", transcript.units);
+        await this.activate(activatableChunks(engine, transcript.units), "block", transcript);
         this.backoff = recordSuccess(this.backoff, "block");
         this.deps.succeeded(this.id, "block");
       });
@@ -1256,7 +1277,7 @@ export class Session {
     }
   }
 
-  private async reflect(units: readonly Unit[]) {
+  private async reflect(transcript: IndexedTranscript) {
     const port = this.deps.reflector;
     const decision = await this.lock.run(async () => {
       const { engine, section } = await this.deps.store.read(this.id);
@@ -1268,7 +1289,7 @@ export class Session {
         reflectionInFlight: this.reflection.kind !== "idle",
       });
       if (action === "activate-buffer") {
-        await this.activateReflection(units);
+        await this.activateReflection(transcript);
       } else if (port?.available() && !isBackedOff(this.backoff, "reflect", this.deps.clock())) {
         if (action === "start-buffer") {
           const { request, candidate } = this.reflectionJob(section, "buffer");
@@ -1295,7 +1316,7 @@ export class Session {
     const sync = await this.lock.run(async () => {
       if (this.disposed || this.reflection.kind === "block") return;
       if (decision.pending && this.reflection === decision.pending) this.retire("reflection");
-      if (await this.activateReflection(units)) return;
+      if (await this.activateReflection(transcript)) return;
       if (isBackedOff(this.backoff, "reflect", this.deps.clock())) return;
       const snapshot = await this.deps.store.read(this.id);
       const { section } = snapshot;
@@ -1313,11 +1334,7 @@ export class Session {
       await this.lock.run(async () => {
         if (!this.isCurrent("reflection", work)) return;
         if (outcome.ok) {
-          await this.commit({
-            kind: "reflect",
-            candidate: { ...forRecord(outcome.text), ...candidate },
-            visibleUnits: units,
-          });
+          await this.publishReflection({ ...forRecord(outcome.text), ...candidate }, transcript);
           this.modelServed("reflect", outcome.text);
         } else {
           this.modelFailed("reflect", outcome.attempts);
@@ -1354,7 +1371,16 @@ export class Session {
     };
   }
 
-  private async activateReflection(units: readonly Unit[]): Promise<boolean> {
+  private async publishReflection(candidate: ReflectionCandidate, transcript: IndexedTranscript) {
+    const { engine } = await this.deps.store.read(this.id);
+    const hostState = await this.captureState(
+      transcript,
+      applyPrefixChange(engine, exemptUnitIds(transcript.units)),
+    );
+    await this.commit({ kind: "reflect", candidate, visibleUnits: transcript.units, hostState });
+  }
+
+  private async activateReflection(transcript: IndexedTranscript): Promise<boolean> {
     const candidate = this.reflected;
     if (!candidate || this.disposed) return false;
     const { section } = await this.deps.store.read(this.id);
@@ -1362,7 +1388,7 @@ export class Session {
       this.reflected = undefined;
       return false;
     }
-    await this.commit({ kind: "reflect", candidate, visibleUnits: units });
+    await this.publishReflection(candidate, transcript);
     this.reflected = undefined;
     return true;
   }

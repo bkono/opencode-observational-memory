@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { providerState, STATE_CHILD_TITLE, STATE_GOAL, STATE_TODO } from "./state-input.ts";
+import {
+  providerState,
+  STATE_ACTIVATIONS,
+  STATE_CHILD_TITLE,
+  STATE_GOAL,
+  STATE_TODO,
+  UPDATED_TODO,
+} from "./state-input.ts";
 
 export const STATE_LANES = ["L19-openai", "L19-claude"];
 
@@ -48,14 +55,20 @@ export async function stateLane({
   childModel,
 }) {
   const route = `/api/session/${sessionID}`;
+  const wait = () => api("POST", `/api/experimental/session/${sessionID}/wait`);
+  const send = async (text) => {
+    await api("POST", `${route}/prompt`, { text });
+    await wait();
+  };
   const child = await api("POST", "/api/session", {
     parentID: sessionID,
     agent: "build",
     model: childModel,
     title: STATE_CHILD_TITLE,
   }).then(own);
+  const childRoute = `/api/session/${child}`;
   try {
-    await api("POST", `/api/session/${child}/prompt`, {
+    await api("POST", `${childRoute}/prompt`, {
       text: "Call om_fixture with bulk=false and batch=6 now. Wait for the result.",
     });
     await until(
@@ -65,81 +78,105 @@ export async function stateLane({
     );
     await api("POST", `${route}/command`, {
       name: "goal",
-      text: `${STATE_GOAL}
-On the first step, call todowrite with one completed item named ${STATE_TODO}. Then call om_fixture with bulk=false, first with batch=1 and then with batch=2 in a separate step. Never repeat a tool call if its result or the todo list is already visible. Once both fixture results are visible, reply with exactly STATE-CHECKED and stop.`,
+      text: `${STATE_GOAL}. Call todowrite once with one completed item named ${STATE_TODO}. Then reply exactly STATE-DONE. Do not call other tools.`,
     });
-    await api("POST", `/api/experimental/session/${sessionID}/wait`);
+    await wait();
     await api("POST", `${route}/command`, { name: "goal", text: "clear" });
-    for (const text of [
-      "Reply exactly STATE-ONE. No tools.",
-      "Reply exactly STATE-TWO. No tools.",
-    ]) {
-      await api("POST", `${route}/prompt`, { text });
-      await api("POST", `/api/experimental/session/${sessionID}/wait`);
-    }
-    return await grade({ api, route, sessionID, traces, model, project, child });
+    const activation = (marker) =>
+      `${marker}. Reply exactly CHECKPOINT. Do not call tools. Ignore this padding:\n${"state context ".repeat(1_800)}`;
+    await send(activation(STATE_ACTIVATIONS[0]));
+    const { time: running } = await api("GET", childRoute);
+    assert.ok(
+      running.busy > (running.idle ?? 0),
+      "Child must still be running at the first activation",
+    );
+    await send(
+      `Replace the todo list with exactly one completed item named ${UPDATED_TODO} using todowrite. Then reply STATE-UPDATED.`,
+    );
+    assert.equal((await api("POST", `${childRoute}/interrupt`)).interrupted, true);
+    await api("POST", `/api/experimental/session/${child}/wait`);
+    const { time: finished } = await api("GET", childRoute);
+    assert.ok(finished.idle >= running.busy, "Expected child execution to settle");
+    await send("The child has finished. Reply exactly STATE-CHILD-FINISHED. No tools.");
+    await send(activation(STATE_ACTIVATIONS[1]));
+    return await grade({ api, route, sessionID, traces, model, project });
   } finally {
-    await api("POST", `/api/session/${child}/interrupt`);
+    await api("POST", `${childRoute}/interrupt`);
   }
 }
 
-async function grade({ api, route, sessionID, traces, model, project, child }) {
+async function grade({ api, route, sessionID, traces, model, project }) {
   const session = await api("GET", route);
   assert.equal(session.outcome, "succeeded");
   assert.equal(session.model.providerID, model.providerID);
   const entries = traces().filter((entry) => entry.sessionID === sessionID);
   const inputs = entries.filter(({ event }) => event === "state-input");
-  const projection = inputs.find(({ raw, shaped }) => raw.todoCalls === 1 && !shaped.todoCalls);
-  assert.ok(projection, "The activation did not omit the host todo call");
-  const { raw, shaped } = projection;
-  const children = [{ id: child, agent: "build", title: STATE_CHILD_TITLE }];
-  assert.equal(raw.goals, 1);
-  assert.equal(raw.todos, 1);
-  assert.deepEqual(shaped, {
+  const activations = entries.filter(
+    ({ event, record }) => event === "record" && record.kind === "activation",
+  );
+  assert.deepEqual(
+    activations.map(({ record }) => record.chunkIds),
+    STATE_ACTIVATIONS.map((id) => [id]),
+  );
+  const [first, second] = activations;
+  assert.deepEqual(first.record.hostState.todos, [{ content: STATE_TODO, status: "completed" }]);
+  assert.deepEqual(second.record.hostState.todos, [{ content: UPDATED_TODO, status: "completed" }]);
+  assert.notEqual(first.record.hostState.asOf, second.record.hostState.asOf);
+  const stable = inputs.filter(({ call }) => first.call <= call && call < second.call);
+  const [projection] = stable;
+  const refreshed = inputs.find(({ call }) => call === second.call);
+  assert.deepEqual(projection.shaped, {
     goals: 1,
     todos: 1,
+    updated: 0,
     todoCalls: 0,
     state: 1,
     oldHints: 0,
-    children,
+    snapshots: [{ todos: first.record.hostState.todos }],
   });
-  assert.equal(projection.stateRole, "user");
-  assert.match(projection.prefix, /^[a-f0-9]{64}$/);
-  const [stableFirst, stableSecond] = inputs.slice(-2);
-  assert.equal(stableFirst.shaped.state, 1);
-  assert.deepEqual(stableFirst.shaped.children, children);
-  assert.deepEqual(stableSecond.shaped, stableFirst.shaped);
-  assert.equal(stableSecond.prefix, stableFirst.prefix, "Stable host state rewrote the prefix");
+  assert.ok(
+    stable.some(({ raw }) => raw.updated === 1),
+    "No newer visible todo call",
+  );
+  assert.ok(stable.length >= 3 && stable.every(({ prefix }) => prefix === projection.prefix));
+  assert.notEqual(refreshed.prefix, projection.prefix);
+  assert.deepEqual(refreshed.shaped, {
+    ...projection.shaped,
+    todos: 0,
+    updated: 1,
+    snapshots: [{ todos: second.record.hostState.todos }],
+  });
   const requests =
     model.providerID === "openai"
       ? entries
           .filter(({ event }) => event === "state-wire")
           .map(({ counts, blocks }) => ({ counts, blocks, complete: true }))
       : await claudeRequests(project);
-  const block = [{ role: "user", prefix: projection.prefix }];
-  const providerIndex = requests.findIndex(
-    ({ blocks, complete }) =>
-      complete && blocks.length === 1 && blocks[0].prefix === projection.prefix,
+  const sameUserBlock = (blocks, prefix = projection.prefix) =>
+    blocks?.length === 1 && blocks[0].role === "user" && blocks[0].prefix === prefix;
+  const providerInput = requests.find(({ blocks, complete }) => complete && sameUserBlock(blocks));
+  const providerRefresh = requests.find(
+    ({ blocks, complete }) => complete && sameUserBlock(blocks, refreshed.prefix),
   );
-  assert.ok(providerIndex >= 0, "No provider request carried the projected OM block");
-  assert.deepEqual(requests[providerIndex].blocks, block);
-  const providerInput = requests[providerIndex].counts;
-  assert.deepEqual(providerInput, shaped);
-  const sameUserBlock = (blocks) =>
-    blocks?.length === 1 && blocks[0].role === "user" && blocks[0].prefix === stableFirst.prefix;
+  assert.deepEqual(providerInput?.counts, projection.shaped);
+  assert.deepEqual(providerRefresh?.counts, refreshed.shaped);
   assert.ok(
     requests.some(
       ({ blocks }, i) => sameUserBlock(blocks) && sameUserBlock(requests[i + 1]?.blocks),
     ),
     "The provider never reused the stable user block",
   );
-  const activation = entries.find(({ event }) => event === "state-seed")?.anchor;
-  assert.ok(activation);
   return {
     model,
-    activation,
-    projection,
-    providerInput,
-    stablePrefix: stableFirst.prefix,
+    activations: activations.map(({ call, record }) => ({
+      call,
+      trigger: record.trigger,
+      snapshot: record.hostState,
+    })),
+    stableCalls: stable.length,
+    stablePrefix: projection.prefix,
+    refreshedPrefix: refreshed.prefix,
+    providerInput: providerInput.counts,
+    providerRefresh: providerRefresh.counts,
   };
 }

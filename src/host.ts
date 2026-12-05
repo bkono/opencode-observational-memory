@@ -25,12 +25,6 @@ const GOAL_RPC = {
   events: {},
 };
 
-export interface RunningChild {
-  readonly id: string;
-  readonly agent?: string;
-  readonly title?: string;
-}
-
 interface UserFact {
   readonly createdAt: number;
   readonly goal: boolean;
@@ -65,7 +59,6 @@ export interface ContextHost {
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
   inputWindow(model: ModelRef, sessionID: SessionID): Promise<number | undefined>;
   activeGoal(sessionID: SessionID): Promise<string | undefined>;
-  runningChildren(sessionID: SessionID): Promise<readonly RunningChild[]>;
 }
 
 export function isSessionID(id: string): id is SessionID {
@@ -154,7 +147,7 @@ function parseTtl(value: unknown): number | undefined {
 }
 
 export function hostFrom(ctx: {
-  session: Pick<Plugin.Context["session"], "context" | "get" | "list">;
+  session: Pick<Plugin.Context["session"], "context" | "get">;
   model: Pick<Plugin.Context["model"], "list">;
   location?: Plugin.Context["location"];
   tool?: Pick<Plugin.Context["tool"], "list">;
@@ -178,19 +171,6 @@ export function hostFrom(ctx: {
     async activeGoal(sessionID) {
       const result = await goal?.get({ sessionID });
       if (result?.status === "active") return result.objective;
-    },
-    async runningChildren(sessionID) {
-      const children: RunningChild[] = [];
-      let cursor: Awaited<ReturnType<typeof ctx.session.list>>["cursor"]["next"];
-      do {
-        const page = await ctx.session.list(cursor ? { cursor } : { parentID: sessionID });
-        for (const { id, agent, title, time } of page.data) {
-          if (time.busy !== undefined && time.busy > (time.idle ?? 0))
-            children.push({ id, agent, title });
-        }
-        cursor = page.cursor.next;
-      } while (cursor);
-      return children;
     },
     async owns(sessionID, from) {
       if (

@@ -6,7 +6,7 @@ function extendsPrefix(previous: readonly string[], next: readonly string[]): bo
   return next.length >= previous.length && previous.every((item, i) => next[i] === item);
 }
 
-test("B34: with stable host state, requests stay append-only between publications and day changes", async () => {
+test("B34: requests stay append-only between publications and day changes", async () => {
   const witnessed = new Set<string>();
   for (let seed = 1; seed <= 12; seed++) {
     const random = rng(seed);
@@ -108,7 +108,7 @@ test("B34: with stable host state, requests stay append-only between publication
     }
   }
   expect(witnessed).toEqual(
-    new Set(["chunk", "buffer-only", "activation", "reflection", "day-only"]),
+    new Set(["chunk", "buffer-only", "activation", "reflection", "day", "day-only"]),
   );
 }, 60_000);
 

@@ -13,7 +13,7 @@ import type { OM_RPC } from "../../../src/rpc.ts";
 import { statusSchema } from "../../../src/status.ts";
 import { createStore, type IndexEntry } from "../../../src/store.ts";
 import { indexTranscript, type RequestMessage, transcriptTape } from "../../../src/units.ts";
-import { providerState, stateCounts } from "./state-input.ts";
+import { providerState, STATE_ACTIVATIONS, stateCounts } from "./state-input.ts";
 
 const TOOL = "om_fixture";
 const CITIES = ["Bergen", "Lima", "Kyoto", "Dakar", "Tallinn", "Hobart"];
@@ -317,49 +317,46 @@ export default {
           const info = await ctx.session.get({ sessionID });
           const isChild = info.parentID !== undefined;
           const initial = await store.read(sessionID);
-          if (stateLane && !isChild && !initial.nextSeq) {
-            const latest = raw.findLast(
-              ({ role, content }) =>
-                role === "assistant" &&
-                content.some((part) => part.type === "tool-call" && part.name === TOOL),
-            )?.id;
-            const rows = await ctx.session.context({ sessionID });
-            const index = rows.findIndex(({ id }) => id === latest);
-            if (latest && index > 0 && stateCounts(raw).todoCalls === 1) {
-              const seen = rows
-                .slice(0, index + 1)
-                .map(({ id, type, time }): IndexEntry => [id, type, time.created]);
-              const unitIds = seen.slice(0, -1).map(([id]) => id);
-              await store.commit({
-                sessionId: sessionID,
-                anchor: latest,
-                seen,
-                at: Date.now(),
-                change: {
-                  kind: "buffer",
-                  chunk: {
-                    id: "state-fixture",
-                    observations: "- The state fixture started.",
-                    observationTokens: 8,
-                    unitIds,
-                    range: `${unitIds[0]}:${unitIds.at(-1)}`,
-                    messageTokens: 1,
+          const newest = raw.at(-1);
+          if (stateLane && !isChild && newest?.id && newest.role === "user") {
+            const id = STATE_ACTIVATIONS.find((marker) =>
+              newest.content.some((part) => part.type === "text" && part.text.startsWith(marker)),
+            );
+            if (id && !initial.live.some((record) => record.kind === "chunk" && record.id === id)) {
+              const { units } = indexTranscript(
+                transcriptTape(raw),
+                new Map(),
+                timestamp,
+                new Map(),
+                {
+                  observedUnitIds: initial.engine.observedUnitIds,
+                  memo: tokenMemo,
+                },
+              );
+              const selected = units.filter(
+                (unit) => unit.read && !initial.engine.observedUnitIds.has(unit.id),
+              );
+              const unitIds = selected.map((unit) => unit.id);
+              if (unitIds.length) {
+                const rows = await ctx.session.context({ sessionID });
+                await store.commit({
+                  sessionId: sessionID,
+                  anchor: newest.id,
+                  seen: rows.map(({ id, type, time }): IndexEntry => [id, type, time.created]),
+                  at: Date.now(),
+                  change: {
+                    kind: "buffer",
+                    chunk: {
+                      id,
+                      observations: `- The fixture reached ${id}.`,
+                      observationTokens: 12,
+                      unitIds,
+                      range: `${unitIds[0]}:${unitIds.at(-1)}`,
+                      messageTokens: selected.reduce((sum, unit) => sum + unit.tokens, 0),
+                    },
                   },
-                },
-              });
-              await store.commit({
-                sessionId: sessionID,
-                anchor: latest,
-                seen: [],
-                at: Date.now(),
-                change: {
-                  kind: "activate",
-                  chunkIds: ["state-fixture"],
-                  trigger: "threshold",
-                  visibleUnits: [],
-                },
-              });
-              emit({ event: "state-seed", sessionID, anchor: latest });
+                });
+              }
             }
           }
           const done = seedSteps.get(sessionID) ?? new Set<number>();
@@ -576,6 +573,24 @@ export default {
         ...ctx,
         rpc,
         event: { ...ctx.event, subscribe },
+        model: stateLane
+          ? {
+              ...ctx.model,
+              async list(input) {
+                const result = await ctx.model.list(input);
+                return {
+                  ...result,
+                  data: result.data.map((model) => ({
+                    ...model,
+                    settings: {
+                      ...model.settings,
+                      cache: { ...model.settings?.cache, ttl: "1ms" },
+                    },
+                  })),
+                };
+              },
+            }
+          : ctx.model,
         session: { ...ctx.session, hook },
         experimental: { ...ctx.experimental, generate: { ...ctx.experimental.generate, text } },
       },

@@ -1,11 +1,42 @@
 import { expect, test, vi } from "vitest";
-import type { RunningChild } from "../host.ts";
+import { captureHostState } from "../host-state.ts";
 import { memoryStorage } from "../store.ts";
-import type { RequestMessage } from "../units.ts";
-import { fixture, requestEvent, SID, text } from "./context-fixtures.ts";
+import { type RequestMessage, transcriptTape } from "../units.ts";
+import { bulk, fixture, MINUTE, requestEvent, SID, text } from "./context-fixtures.ts";
 
 const goal = "<untrusted_objective>\nVerify &amp; report\n</untrusted_objective>";
 const todos = [{ content: "Publish the result", status: "pending" }];
+
+test.each([1, 5, 13])("B34: append-only projection with host updates (seed %s)", async (seed) => {
+  let active = "Verify & report";
+  const f = fixture({ host: { activeGoal: async () => active } });
+  f.user("Start");
+  const kickoff = f.user(goal, "injected", true);
+  const todo = todoCall(f, { todos });
+  f.assistant(bulk(5_000));
+  await f.buffer("first", [kickoff, todo], 80);
+  f.advance(11 * MINUTE);
+  f.user("Continue");
+  let previous = (await f.send()).messages;
+  const first = JSON.stringify(previous[0]);
+  expect(first).toContain("Publish the result");
+  for (let i = 0; i < 18; i++) {
+    f.advance(200);
+    if ((i + seed) % 4 === 0)
+      todoCall(f, { todos: [{ content: `Updated item ${i}`, status: "completed" }] });
+    if ((i + seed) % 6 === 0) {
+      active = `New objective ${i}`;
+      f.user(`<untrusted_objective>\n${active}\n</untrusted_objective>`, "injected", true);
+    }
+    f.user(i % 2 === 0 ? `Child ${i} started` : `Child ${i - 1} finished`, "injected");
+    f.assistant();
+    const current = (await f.send()).messages;
+    expect(JSON.stringify(current[0])).toBe(first);
+    expect(current.slice(0, previous.length)).toEqual(previous);
+    previous = current;
+  }
+  expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(1);
+});
 
 function todoCall(f: ReturnType<typeof fixture>, input: unknown, failed = false) {
   const id = f.tool("Todos updated");
@@ -41,80 +72,109 @@ function output(messages: readonly RequestMessage[]) {
 }
 
 async function activate(f: ReturnType<typeof fixture>, units: string[], id: string) {
-  const anchor = f.assistant("Retained answer");
+  f.assistant(bulk(5_000));
   await f.buffer(id, units, 10);
-  await f.store.commit({
-    sessionId: SID,
-    anchor,
-    at: f.now,
-    change: { kind: "activate", chunkIds: [id], trigger: "threshold", visibleUnits: [] },
-  });
+  f.advance(10 * MINUTE);
+  f.user("Continue");
+  return f.send();
 }
 
-test("B30/B34/B40/B69: projection preserves the native goal and restores only omitted host state", async () => {
+test("B30/B40/B69: activation carries an omitted todo and passes the native reminder verbatim", async () => {
   const activeGoal = vi.fn(async () => "Verify & report");
-  let children: RunningChild[] = [
-    { id: "ses_b", agent: "reviewer", title: "Review" },
-    { id: "ses_a", agent: "worker", title: "Implement" },
-  ];
-  const f = fixture({ host: { activeGoal, runningChildren: async () => children } });
-  const older = f.user("Earlier request");
-  const kickoff = f.user(goal, "injected", true);
+  const f = fixture({ host: { activeGoal } });
+  const kickoff = f.user(goal, "injected");
   const completed = todoCall(f, { todos });
-  await activate(f, [older], "earlier");
-
-  const before = await f.send();
-  expect(output(before.messages).split(goal)).toHaveLength(2);
-  expect(output(before.messages)).not.toContain('"todos"');
-  expect(JSON.stringify(before.messages)).toContain("Publish the result");
   expect(activeGoal).not.toHaveBeenCalled();
-
-  await activate(f, [kickoff, completed], "state");
   const reminder = { role: "user", content: [text(goal)] } satisfies RequestMessage;
-  const withNative = await f.send({ messages: [...f.raw, reminder] });
-  expect(withNative.messages.at(-1)).toBe(reminder);
-  expect(output(withNative.messages).split(goal)).toHaveLength(2);
-  expect(output(withNative.messages)).not.toContain("Active OpenCode goal");
-
-  const projected = (await f.send()).messages;
+  f.raw.push(reminder);
+  const { messages: projected } = await activate(f, [kickoff, completed], "state");
   const after = output(projected);
+  expect(projected).toContain(reminder);
   expect(after.split(goal)).toHaveLength(2);
   expect(after.match(/Publish the result/g)).toHaveLength(1);
-  expect(after).toContain("Active OpenCode goal");
-  expect(after).toContain('"runningChildren":[{"id":"ses_a","agent":"worker","title":"Implement"}');
+  expect(after).toContain("Later goal messages and todowrite calls supersede this snapshot.");
   expect(projected.some(({ id }) => id === completed || id === kickoff)).toBe(false);
   expect(after).not.toMatch(/current-task|suggested-response/);
-
-  children.reverse();
-  f.user("Continue");
-  const appended = (await f.send()).messages;
-  expect(appended.slice(0, projected.length)).toEqual(projected);
-
-  children = children.filter(({ id }) => id === "ses_b");
   const generate = requestEvent(f.raw);
   await f.generate(generate);
   expect(generate.messages).toEqual((await f.send()).messages);
-  expect(output(generate.messages)).not.toContain("ses_a");
 });
 
-test("B69: a failed todo call does not replace host state and a successful clear does", async () => {
+test("B69: a failed call cannot replace the snapshot and a successful clear refreshes at activation", async () => {
   const f = fixture();
   const old = todoCall(f, { todos });
   todoCall(f, { todos: [{ content: "Denied update", status: "pending" }] }, true);
   await activate(f, [old], "state");
   expect(output((await f.send()).messages)).toContain("Publish the result");
   const clear = todoCall(f, { todos: [] });
-  expect(output((await f.send()).messages)).not.toContain("Publish the result");
+  expect(output((await f.send()).messages)).toContain("Publish the result");
   await activate(f, [clear], "cleared");
-  expect(output((await f.send()).messages)).toContain('{"todos":[]}');
+  const refreshed = output((await f.send()).messages);
+  expect(refreshed).not.toContain("Publish the result");
+  expect(refreshed).toContain('{"todos":[]}');
 });
 
 test("B69: an omitted old goal cannot pull a different objective into model input", async () => {
-  const f = fixture({ host: { activeGoal: async () => "New objective" } });
-  const old = f.user(goal, "injected", true);
-  await activate(f, [old], "old-goal");
-  const projected = output((await f.send()).messages);
-  expect(projected).not.toMatch(/Verify &amp; report|New objective|<host-state>/);
+  const f = fixture();
+  const old = f.user(goal, "injected");
+  const { entries } = transcriptTape(f.raw);
+  expect(captureHostState(entries, new Set([old]), f.now, "New objective")).toBeUndefined();
+  expect(captureHostState(entries, new Set([old]), f.now, "Verify & report")).toMatchObject({
+    goal: "Verify & report",
+  });
+});
+
+test("B34/B58/B69: day rollover records state once and restart restores that publication", async () => {
+  const storage = memoryStorage();
+  const f = fixture({ storage });
+  const old = todoCall(f, { todos });
+  const first = await activate(f, [old], "earlier");
+  expect(output(first.messages)).toContain("Publish the result");
+  todoCall(f, { todos: [{ content: "New visible todo", status: "pending" }] });
+  f.assistant("Ready");
+  const before = (await f.send()).messages[0];
+  f.advance(20 * MINUTE);
+  const generate = requestEvent(f.raw);
+  await f.generate(generate);
+  expect(generate.messages[0]).toEqual(before);
+  expect(f.store.records(SID).filter(({ kind }) => kind === "day")).toHaveLength(0);
+  const after = (await f.send()).messages[0];
+  expect(JSON.stringify(after)).not.toContain("Publish the result");
+  expect(f.store.records(SID).filter(({ kind }) => kind === "day")).toHaveLength(1);
+  const restarted = fixture({ storage, clock: () => f.now });
+  for (const [id, fact] of f.rows) restarted.rows.set(id, fact);
+  expect((await restarted.send({ messages: f.raw })).messages[0]).toEqual(after);
+  expect(restarted.store.records(SID).filter(({ kind }) => kind === "day")).toHaveLength(1);
+});
+
+test("B69: a published reflection refreshes the snapshot from the current transcript", async () => {
+  const f = fixture({
+    reflector: {
+      available: () => true,
+      run: async () => ({ observations: "Consolidated history", observationTokens: 10 }),
+    },
+  });
+  const old = todoCall(f, { todos });
+  await activate(f, [old], "earlier");
+  todoCall(f, { todos: [{ content: "New visible todo", status: "pending" }] });
+  const tail = f.assistant("Ready");
+  await f.buffer("large", [tail], 10, 44_000);
+  await f.store.commit({
+    sessionId: SID,
+    anchor: tail,
+    at: f.now,
+    change: {
+      kind: "activate",
+      chunkIds: ["large"],
+      trigger: "threshold",
+      visibleUnits: [],
+      hostState: (await f.store.read(SID)).section?.hostState,
+    },
+  });
+  const projected = (await f.send()).messages;
+  expect(output(projected)).toContain("Consolidated history");
+  expect(output(projected)).not.toContain("Publish the result");
+  expect(f.store.records(SID).at(-1)).toMatchObject({ kind: "reflection" });
 });
 
 test("B19/B57: replay ignores legacy hint fields in v1 chunks and reflections without writing", async () => {

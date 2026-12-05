@@ -16,6 +16,7 @@ import {
   type DataRecord,
   type Envelope,
   type ForkData,
+  type HostStateSnapshot,
   type IndexEntry,
   type OmRecord,
   type PreparationRecord,
@@ -47,6 +48,8 @@ export interface ReflectionCandidate extends ObservationText {
 }
 
 export interface SectionInputs {
+  readonly at: number;
+  readonly hostState?: HostStateSnapshot;
   readonly chunks: readonly ChunkRecord[];
   readonly reflection?: ReflectionRecord;
 }
@@ -114,6 +117,9 @@ function foldData(state: Projection, record: DataRecord): Projection {
     }
     case "discard":
       return { ...state, engine: applyDiscard(engine, record.chunkIds) };
+    case "day":
+      if (!section) return state;
+      return { ...state, section: { ...section, at: record.at, hostState: record.hostState } };
     case "activation": {
       const buffered = new Map(engine.buffered.map((chunk) => [chunk.id, chunk]));
       const chunks = [...new Set(record.chunkIds)].flatMap((id) => buffered.get(id) ?? []);
@@ -126,6 +132,8 @@ function foldData(state: Projection, record: DataRecord): Projection {
             : state.preparation,
         engine: applyActivation(engine, chunks, new Set(record.exempt)),
         section: {
+          at: record.at,
+          hostState: record.hostState,
           chunks: [...(section?.chunks ?? []), ...chunks],
           reflection: section?.reflection,
         },
@@ -143,6 +151,8 @@ function foldData(state: Projection, record: DataRecord): Projection {
             chunks.reduce((total, chunk) => total + chunk.observationTokens, 0),
         },
         section: {
+          at: record.at,
+          hostState: record.hostState,
           chunks,
           reflection: record,
         },
@@ -259,17 +269,20 @@ type PreparationDraft = Omit<PreparationRecord, keyof Envelope | "kind">;
 export type AnchoredMemoryChange =
   | { readonly kind: "buffer"; readonly chunk: ChunkDraft }
   | ({ readonly kind: "prepare" } & PreparationDraft)
+  | { readonly kind: "day"; readonly hostState?: HostStateSnapshot }
   | {
       readonly kind: "activate";
       readonly chunkIds: readonly string[];
       readonly trigger: ActivationTrigger;
       readonly visibleUnits: readonly UnitInput[];
       readonly preparation?: string;
+      readonly hostState?: HostStateSnapshot;
     }
   | {
       readonly kind: "reflect";
       readonly candidate: ReflectionCandidate;
       readonly visibleUnits: readonly UnitInput[];
+      readonly hostState?: HostStateSnapshot;
     };
 
 type CommitInput = {
@@ -304,6 +317,7 @@ export function publicationChange(
     preparation: preparation.id,
     chunkIds: preparation.chunkIds,
     visibleUnits,
+    hostState: preparation.hostState,
   } satisfies AnchoredMemoryChange;
 }
 
@@ -354,6 +368,9 @@ function nextRecord(
       return { ...change.chunk, kind: "chunk", ...base };
     case "prepare":
       return { ...change, kind: "preparation", ...base };
+    case "day":
+      if (snapshot.section) return { ...change, ...base };
+      return;
     case "activate":
       if (
         change.preparation !== undefined &&
@@ -367,6 +384,7 @@ function nextRecord(
         chunkIds: change.chunkIds,
         trigger: change.trigger,
         preparation: change.preparation,
+        hostState: change.hostState,
         exempt: [...exemptUnitIds(change.visibleUnits)],
         ...base,
       };
@@ -381,6 +399,7 @@ function nextRecord(
       return {
         ...text,
         kind: "reflection",
+        hostState: change.hostState,
         foldedChunkIds: [
           ...(snapshot.section?.reflection?.foldedChunkIds ?? []),
           ...basis.chunkIds,

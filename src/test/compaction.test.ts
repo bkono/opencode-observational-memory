@@ -398,7 +398,6 @@ test("B60/B55/P5-4: an id-less native checkpoint leaves compaction to the host",
         },
       ],
       get: unused,
-      list: unused,
     },
     model: { list: unused },
   });

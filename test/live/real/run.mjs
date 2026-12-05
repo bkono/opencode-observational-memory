@@ -546,8 +546,9 @@ async function run(lane) {
         tokens.every(
           ([pending, active]) =>
             pending <
-              (phase3 || phaseFive || PHASE6.includes(lane) || reflection ? 60_000 : 6_000) &&
-            active < (phase3 || reflection ? 44_000 : 20_000),
+              (phase3 || phaseFive || PHASE6.includes(lane) || reflection || state
+                ? 60_000
+                : 6_000) && active < (phase3 || reflection ? 44_000 : 20_000),
         ),
       `A non-blocking fixture crossed a threshold: ${JSON.stringify(tokens)}`,
     );

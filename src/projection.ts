@@ -1,5 +1,5 @@
 import { omittedUnitIds } from "./engine/index.ts";
-import { type HostState, renderHostState } from "./host-state.ts";
+import { renderHostState } from "./host-state.ts";
 import type { MemorySnapshot, SectionInputs } from "./store.ts";
 import { type IndexedTranscript, type RequestMessage, userMessage } from "./units.ts";
 import {
@@ -72,35 +72,25 @@ function renderBlock(inputs: SectionInputs, day: DayKey): string {
     `${OBSERVATION_CONTEXT_PROMPT_THREAD}\n\n${OBSERVATION_CONTEXT_INSTRUCTIONS}\n\n${RECALL_INSTRUCTIONS}`,
     `<observations>\n${renderObservations(inputs, day)}\n</observations>`,
   ];
-  return parts.join("\n\n");
+  return `<observational-memory>\n${parts.join("\n\n")}${renderHostState(inputs.hostState)}\n</observational-memory>`;
 }
 
 export function createProjection(dayFormat: Intl.DateTimeFormat) {
   let memo: { key: string; block: string } | undefined;
-  return (
-    { entries, unitsById }: IndexedTranscript,
-    { engine, section }: MemorySnapshot,
-    now: number,
-    hostState?: HostState,
-  ) => {
+  return ({ entries, unitsById }: IndexedTranscript, { engine, section }: MemorySnapshot) => {
     const output: RequestMessage[] = [];
     const emitted = new Map<string, string | undefined>();
     const omitted = omittedUnitIds(engine);
     if (section) {
-      const day = { iso: dayFormat.format(now) };
+      const day = { iso: dayFormat.format(section.at) };
       const key = JSON.stringify([
         section.chunks.map((chunk) => chunk.id),
         section.reflection?.id,
         day.iso,
+        section.hostState,
       ]);
       if (memo?.key !== key) memo = { key, block: renderBlock(section, day) };
-      const state = renderHostState(entries, omitted, hostState);
-      output.push(
-        userMessage(
-          `<observational-memory>\n${memo.block}${state}\n</observational-memory>`,
-          CONTINUATION_REMINDER,
-        ),
-      );
+      output.push(userMessage(memo.block, CONTINUATION_REMINDER));
     }
     for (const entry of entries) {
       if (entry.kind === "passthrough") {
