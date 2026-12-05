@@ -1,5 +1,5 @@
 import { estimateTokenCount } from "tokenx";
-import type { ModelChain, ModelText } from "./models.ts";
+import { type ModelChain, type ModelText, withoutContinuationHints } from "./models.ts";
 import { composeObservationExtractors } from "./upstream/built-in-extractors.ts";
 import {
   buildObserverRequestMessage,
@@ -64,7 +64,7 @@ export function createObserver(chain: ModelChain) {
       const { value, model, attempts } = await chain.run(
         `${system}\n\n---\n\n${content.map(({ text }) => text).join("")}`,
         (text) => {
-          const parsed = parseObserverOutput(text, EXTRACTORS);
+          const parsed = parseObserverOutput(withoutContinuationHints(text), EXTRACTORS);
           if (parsed.degenerate || !parsed.observations.trim()) return;
           return {
             observations: parsed.observations,

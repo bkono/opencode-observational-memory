@@ -109,6 +109,14 @@ test("B69: a failed todo call does not replace host state and a successful clear
   expect(output((await f.send()).messages)).toContain('{"todos":[]}');
 });
 
+test("B69: an omitted old goal cannot pull a different objective into model input", async () => {
+  const f = fixture({ host: { activeGoal: async () => "New objective" } });
+  const old = f.user(goal, "injected", true);
+  await activate(f, [old], "old-goal");
+  const projected = output((await f.send()).messages);
+  expect(projected).not.toMatch(/Verify &amp; report|New objective|<host-state>/);
+});
+
 test("B19/B57: replay ignores legacy hint fields in v1 chunks and reflections without writing", async () => {
   const storage = memoryStorage();
   const f = fixture({ storage });

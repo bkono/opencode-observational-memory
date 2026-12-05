@@ -1,6 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin } from "@opencode/plugin";
 import type { ObservationText } from "./store.ts";
+import { composeReflectionExtractors } from "./upstream/built-in-extractors.ts";
+import { stripExtractorSections } from "./upstream/extractor.ts";
 
 type Generate = Plugin.Context["experimental"]["generate"]["text"];
 type ModelRef = NonNullable<NonNullable<Parameters<Generate>[0]>["model"]>;
@@ -15,6 +17,12 @@ export const DEFAULT_CHAIN = [
   "openai/gpt-5.6-luna",
   "claude-agent/haiku",
 ] as const;
+
+const RETIRED_SECTIONS = composeReflectionExtractors({ continuationHints: true });
+
+export function withoutContinuationHints(text: string): string {
+  return stripExtractorSections(text, RETIRED_SECTIONS);
+}
 
 function parseModelRef(ref: string): ModelRef | undefined {
   const match = /^([^/#]+)\/([^#]+)(?:#([^#]+))?$/.exec(ref);

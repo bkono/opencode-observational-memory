@@ -1,5 +1,11 @@
 import { estimateTokenCount } from "tokenx";
-import { type Attempt, ChainError, type ModelChain, type ModelText } from "./models.ts";
+import {
+  type Attempt,
+  ChainError,
+  type ModelChain,
+  type ModelText,
+  withoutContinuationHints,
+} from "./models.ts";
 import { composeReflectionExtractors } from "./upstream/built-in-extractors.ts";
 import {
   buildReflectorPrompt,
@@ -40,7 +46,11 @@ export function createReflector(chain: ModelChain) {
               : error;
           });
         attempts.push(...result.attempts);
-        const parsed = parseReflectorOutput(result.value, input.observations, EXTRACTORS);
+        const parsed = parseReflectorOutput(
+          withoutContinuationHints(result.value),
+          input.observations,
+          EXTRACTORS,
+        );
         if (parsed.degenerate || !parsed.observations.trim()) {
           attempts.push({
             model: result.model,

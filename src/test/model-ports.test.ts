@@ -134,6 +134,22 @@ test("B19: neither reflection path requests or returns task and response hints",
   }
 });
 
+test.each(["observe", "reflect"] as const)(
+  "B19: %s discards retired sections before parsing fallback observations",
+  async (port) => {
+    const hintOnly = "<current-task>\n- Retired task\n</current-task>";
+    const mixed = `${concise}\n<suggested-response>Retired response</suggested-response>`;
+    const f = fixture(hintOnly, mixed);
+    const result =
+      port === "observe"
+        ? await f.observe({ ...observeInput, ...options })
+        : await f.reflect({ ...reflectInput, ...options });
+    expect(result.observations).toBe(concise);
+    expect(result.attempts).toContainEqual(expect.objectContaining({ kind: "unusable" }));
+    expect(f.generate).toHaveBeenCalledTimes(2);
+  },
+);
+
 test("B27: skips unusable reflection levels and takes the first compression below target", async () => {
   const f = fixture(observation(loop), observation(""), observation(concise));
   expect(await f.reflect({ ...reflectInput, ...options })).toMatchObject({

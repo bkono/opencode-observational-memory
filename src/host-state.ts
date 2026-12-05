@@ -47,12 +47,13 @@ function hasObjective(message: RequestMessage, objective: string): boolean {
 export function omittedGoalSource(
   entries: IndexedTranscript["entries"],
   omitted: ReadonlySet<string>,
+  objective = "<untrusted_objective>\n",
 ): boolean {
   return entries.some(
     (entry) =>
       entry.kind === "head" &&
       omitted.has(entry.owner.id) &&
-      hasObjective(entry.owner.message, "<untrusted_objective>\n"),
+      hasObjective(entry.owner.message, objective),
   );
 }
 
@@ -75,7 +76,8 @@ export function renderHostState(
           !omitted.has(entry.owner.id) &&
           hasObjective(entry.owner.message, objective)),
     );
-    if (!retained) parts.push(`Active OpenCode goal:\n${objective}`);
+    if (!retained && omittedGoalSource(entries, omitted, objective))
+      parts.push(`Active OpenCode goal:\n${objective}`);
   }
   const todos = latestOmittedTodos(entries, omitted);
   const children = state?.children.toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
