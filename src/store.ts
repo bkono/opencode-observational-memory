@@ -16,6 +16,7 @@ import {
   type DataRecord,
   type Envelope,
   type ForkData,
+  type HostStateSnapshot,
   type IndexEntry,
   type OmRecord,
   type PreparationRecord,
@@ -31,12 +32,7 @@ export type { ChunkRecord, IndexEntry, OmRecord } from "./records.ts";
 type StorageDomain = Plugin.Context["storage"];
 type StorageValue = Parameters<StorageDomain["set"]>[1];
 
-interface TaskFields {
-  readonly task?: string;
-  readonly suggestion?: string;
-}
-
-export interface ObservationText extends TaskFields {
+export interface ObservationText {
   readonly observations: string;
   readonly observationTokens: number;
 }
@@ -51,14 +47,15 @@ export interface ReflectionCandidate extends ObservationText {
   };
 }
 
-export interface SectionInputs extends TaskFields {
+export interface SectionInputs {
+  readonly at: number;
+  readonly hostState?: HostStateSnapshot;
   readonly chunks: readonly ChunkRecord[];
   readonly reflection?: ReflectionRecord;
 }
 
 interface Projection {
   readonly engine: EngineState<ChunkRecord>;
-  readonly hint: TaskFields;
   readonly section?: SectionInputs;
   readonly preparation?: PreparationRecord & { readonly published: boolean };
 }
@@ -82,7 +79,6 @@ export interface MemorySnapshot extends Projection {
 
 const EMPTY_PROJECTION: Projection = {
   engine: { ...EMPTY_STATE, buffered: [] },
-  hint: {},
   section: undefined,
   preparation: undefined,
 };
@@ -96,7 +92,7 @@ const EMPTY: MemorySnapshot = {
 };
 
 function foldData(state: Projection, record: DataRecord): Projection {
-  const { engine, hint, section } = state;
+  const { engine, section } = state;
   switch (record.kind) {
     case "unknown":
       return state;
@@ -117,11 +113,13 @@ function foldData(state: Projection, record: DataRecord): Projection {
       return {
         ...state,
         engine: applyBuffer(engine, record),
-        hint: { task: record.task || hint.task, suggestion: record.suggestion || hint.suggestion },
       };
     }
     case "discard":
       return { ...state, engine: applyDiscard(engine, record.chunkIds) };
+    case "day":
+      if (!section) return state;
+      return { ...state, section: { ...section, at: record.at, hostState: record.hostState } };
     case "activation": {
       const buffered = new Map(engine.buffered.map((chunk) => [chunk.id, chunk]));
       const chunks = [...new Set(record.chunkIds)].flatMap((id) => buffered.get(id) ?? []);
@@ -133,12 +131,11 @@ function foldData(state: Projection, record: DataRecord): Projection {
             ? { ...state.preparation, published: true }
             : state.preparation,
         engine: applyActivation(engine, chunks, new Set(record.exempt)),
-        hint,
         section: {
+          at: record.at,
+          hostState: record.hostState,
           chunks: [...(section?.chunks ?? []), ...chunks],
           reflection: section?.reflection,
-          task: hint.task ?? section?.task,
-          suggestion: hint.suggestion ?? section?.suggestion,
         },
       };
     }
@@ -147,7 +144,6 @@ function foldData(state: Projection, record: DataRecord): Projection {
       const chunks = section?.chunks.filter(({ id }) => !folded.has(id)) ?? [];
       return {
         ...state,
-        hint: { task: record.task || hint.task, suggestion: record.suggestion || hint.suggestion },
         engine: {
           ...applyPrefixChange(engine, new Set(record.exempt)),
           observationTokens:
@@ -155,10 +151,10 @@ function foldData(state: Projection, record: DataRecord): Projection {
             chunks.reduce((total, chunk) => total + chunk.observationTokens, 0),
         },
         section: {
+          at: record.at,
+          hostState: record.hostState,
           chunks,
           reflection: record,
-          task: record.task || section?.task,
-          suggestion: record.suggestion || section?.suggestion,
         },
       };
     }
@@ -273,17 +269,20 @@ type PreparationDraft = Omit<PreparationRecord, keyof Envelope | "kind">;
 export type AnchoredMemoryChange =
   | { readonly kind: "buffer"; readonly chunk: ChunkDraft }
   | ({ readonly kind: "prepare" } & PreparationDraft)
+  | { readonly kind: "day"; readonly hostState?: HostStateSnapshot }
   | {
       readonly kind: "activate";
       readonly chunkIds: readonly string[];
       readonly trigger: ActivationTrigger;
       readonly visibleUnits: readonly UnitInput[];
       readonly preparation?: string;
+      readonly hostState?: HostStateSnapshot;
     }
   | {
       readonly kind: "reflect";
       readonly candidate: ReflectionCandidate;
       readonly visibleUnits: readonly UnitInput[];
+      readonly hostState?: HostStateSnapshot;
     };
 
 type CommitInput = {
@@ -318,6 +317,7 @@ export function publicationChange(
     preparation: preparation.id,
     chunkIds: preparation.chunkIds,
     visibleUnits,
+    hostState: preparation.hostState,
   } satisfies AnchoredMemoryChange;
 }
 
@@ -325,9 +325,10 @@ export function withPublication(
   snapshot: MemorySnapshot,
   preparation: PreparationRecord,
   units: readonly UnitInput[],
+  at = preparation.at,
 ): MemorySnapshot {
   const record = nextRecord(snapshot, {
-    at: preparation.at,
+    at,
     anchor: preparation.keep,
     change: publicationChange(preparation, units),
   });
@@ -368,6 +369,9 @@ function nextRecord(
       return { ...change.chunk, kind: "chunk", ...base };
     case "prepare":
       return { ...change, kind: "preparation", ...base };
+    case "day":
+      if (snapshot.section) return { ...change, ...base };
+      return;
     case "activate":
       if (
         change.preparation !== undefined &&
@@ -381,6 +385,7 @@ function nextRecord(
         chunkIds: change.chunkIds,
         trigger: change.trigger,
         preparation: change.preparation,
+        hostState: change.hostState,
         exempt: [...exemptUnitIds(change.visibleUnits)],
         ...base,
       };
@@ -394,9 +399,8 @@ function nextRecord(
       const { basis, ...text } = candidate;
       return {
         ...text,
-        task: text.task || undefined,
-        suggestion: text.suggestion || undefined,
         kind: "reflection",
+        hostState: change.hostState,
         foldedChunkIds: [
           ...(snapshot.section?.reflection?.foldedChunkIds ?? []),
           ...basis.chunkIds,

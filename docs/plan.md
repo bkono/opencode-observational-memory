@@ -168,6 +168,9 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F61 | `prompt.footer.status` accepts appended text. `ui.panel.open` selects a `session.panel` contribution by name. Its component registers its own Escape binding. | R `plugin/src/tui/context.ts`, `tui/src/component/prompt/index.tsx`, `tui/src/component/panel-host.tsx` |
 | F62 | On v2.4.3, the goal plugin's startup scan pauses active goals whose `boot` id belongs to another process. The idle hook skips paused goals. Concurrent servers that share one data directory can therefore pause each other's goals. In phase 6, L15's goal kickoff returned HTTP 200, the assistant finished with `OK`, and the session reached idle successfully. Goal storage recorded `paused` with the reason "The server restarted while the goal was active" just after L17 booted its destination location. L15's trace shows direct and warming generation, but no goal judge request. | R `core/src/plugin/goal.ts:322-340,145`; L `phase6/run-zqmXOT/L15/trace.jsonl`, `phase6/run-zqmXOT/L17/server.log`, and the L15 session and goal storage rows |
 
+| F63 | OpenCode derives its todo list from the newest completed `todowrite` tool call. The tool does not write a separate list and no hook restores it to model input. | R `core/src/tool/plugin/todo.ts`, `tui/src/util/todo.ts:32-42`; L19 counts the raw call and its omission. |
+| F64 | The goal context hook skips its id-less reminder if the objective is already in the raw request. The built-in goal RPC exposes the active objective. A parent-filtered `session.list` exposes child session agents, titles, and execution times. | R `core/src/plugin/goal.ts:46-52,224-239`, `schema/src/goal.ts`, `schema/src/session.ts:33-75`, `plugin/src/promise/adapter.ts:680-685`; L19 sees the kickoff as the only raw objective before omission. |
+
 ## 4. Pi behavior baseline (the spec)
 
 From the Pi inventory (2026-11-30, `pi-om-extension` at `07907d8`). These are the behaviors to preserve; numbers are the baseline, recalibrated where OpenCode's accounting warrants (§6.5).
@@ -267,6 +270,7 @@ Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v
 | `activation` | Chunk ids, trigger, units protected from omission, and the optional matching `preparation` id. |
 | `preparation` | Id, canonical `keep`, visible `keepID`, chunk ids, optional running checkpoint and base, mode, and kept fingerprints. Phase 5 writes only text mode. |
 | `reflection` | Reflected observations, token count, merged chunk ids, protected units, and model provenance. |
+| `day` | The day boundary and its optional host snapshot. |
 | `rewind` | The first deleted canonical unit and whether history or the event detected it. |
 | `fork` | Source, boundary, aliases, ancestry, and a flat list of inherited records. |
 
@@ -276,12 +280,13 @@ Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v
 - **A4.** A rewind removes records anchored at or after its boundary, then truncates the index at `pos(to)`. Seen entries from removed records still contribute to the prefix before the boundary. The writer excludes markers at or after `pos(to)` from the rewind's own `seen` run, so replay cannot reinsert them after truncation.
 - Active memory is the latest live reflection plus activated chunks not folded into it. A primary request applies an activation only after its `set` succeeds. A `generate` request can apply a matching preparation to its own projection without a write (P5-8).
 - **A5.** The phase 4 reader keeps the `preparation` envelope for indexing but skips its payload. It applies a compaction activation and ignores the optional `preparation` field. Phase 5 replay reads the preparation's `seen` and kept fingerprints.
+- **D17.** Activation, reflection, and preparation records can carry a host snapshot. A `day` record carries a rollover snapshot. Rewind and fork filter all of these by the existing record anchors. Older v1 readers ignore the added fields and skip the `day` payload.
 - Each location serializes writes per session. Before shaping or committing on a warm log, OM scans up to two keys from the start of the latest cached sequence. If the log is empty, OM scans from the start of the prefix. Any key other than the cached last key retires in-flight work and triggers a full replay. If a session prepared a write before that replay, OM drops the stale write. On replay, a sequence shared by two writer nonces, or a newer record version, disables writes and projection for that session. An unknown v1 kind keeps its envelope and has no effect on projection.
 - Buffered chunks persist. The reflection candidate, backoff, failover, last error, epoch, run-start marker, and transcript cache do not. There is no `meta` key and no garbage collection in v1.
 
 ### 6.3 Projection (deterministic)
 
-Built from `(state, visible messages, model, day)` only. Same inputs, same bytes.
+Built from memory, visible messages, host state, and the local day. Same inputs give the same bytes.
 
 1. Drop units covered by live activations, except the protected request.
 2. Keep every id-less message (instruction updates, goal reminder) in its relative order; any that fell inside the dropped head are placed, in order, at the head of the kept tail.
@@ -291,7 +296,9 @@ Built from `(state, visible messages, model, day)` only. Same inputs, same bytes
 
 **Placement of the OM block (D9, decided by the behavioral A/B in §7.2: message placement):** OM renders observations as the first user-role block of the kept tail, not as a system part. Reasons: `claude-agent` drops system parts added after its `pre` hook (F21), and a stable system plus tools prefix is the best cache case on API providers (F7). On `claude-agent` an OM change rewrites the head, which the provider handles as `fresh` or `changed` and replays as a checkpoint (F20), the same moment an API provider loses its cache. The alternative is a system part plus writing `options.claudeCodeInstructions` on `claude-agent` routes, which couples to an internal option key. The A/B measured both; message placement won (§7.2).
 
-The block content, the section cache key (activated ids, reflection id, task, suggestion, day) and relative-time annotation follow Pi (§4 invariant 7).
+The first user message can include an OpenCode state snapshot (D17). OM captures it only when it activates observations, publishes a reflection, or rolls over to a new day. The prefix reuses the persisted snapshot between those boundaries. The native goal reminder passes through unchanged. OM copies the active goal only if the exact objective would otherwise be omitted, and the latest completed `todowrite` input only if OM omits its owner. A successful clear is an empty list. A timestamp marks the snapshot as historical, and later goal and todo messages supersede it.
+
+For a text checkpoint, OM captures goal and todo state that would be lost before `keepID` at preparation time. The activation uses that snapshot when it publishes. If the checkpoint hides a source, a later boundary carries the goal only while the host confirms it is still active and no retained message repeats it. The boundary keeps the saved todo until a successful visible `todowrite` supplies a replacement or clear. `generate` stays read-only and reuses the published prefix until the next primary hook records a rollover. When it previews a prepared checkpoint, it uses the same local day as publication. A rollover waits for a stored history anchor so rewind and fork can replay it.
 
 ### 6.4 Lifecycle per `context` call
 
@@ -486,6 +493,7 @@ RULE P10 compares the answer with the fixture constant in the lane's `project/sr
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
 | D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). Measured on 13 real OpenCode and Pi sessions: 30k `tokenx` ≈ 28.8k o200k pooled (crossing median 29.2k); `tokenx` crosses 30k at the same message or up to 8 messages earlier, never later. See [token count evidence](evidence/tokenx-drift.md). Base64 undercounts about 3× (risk, §11). |
 | D16 | Bryan kept the 50 ms non-blocking hook limit and capped the real live runner at four concurrent lanes (F50). The runner records the one-minute host load average and CPU count at the start and end of each run. |
+| D17 | Bryan (2026-12-05, revised in PR #11 review) retired model-written task and response hints. Persist omitted goal and todo state at activation, reflection, and day rollover. Keep D9 message placement and the append-only rule. Reject per-request snapshots because they invalidate provider cache and force Claude Agent resyncs. Omit child state because it changes too often for a historical snapshot to help. v1 readers skip the rollover record and ignore the added fields. No log migration. |
 
 ### Decisions while Bryan was away (phase 5)
 

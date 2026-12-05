@@ -246,16 +246,16 @@ test("B57: a rejected set leaves state and the request unchanged (activation una
   const before = await store.commit(buffer("u1"));
   const project = createProjection(timeFormats("UTC").day);
   const transcript = { units: [], entries: [], unitsById: new Map() };
-  const request = project(transcript, before, START).messages;
+  const request = project(transcript, before).messages;
   reject = true;
   await expect(store.commit(activate("u1"))).rejects.toThrow("disk full");
   const after = await store.read(SID);
   expect(after).toBe(before);
-  expect(project(transcript, after, START).messages).toEqual(request);
+  expect(project(transcript, after).messages).toEqual(request);
   expect((await storage.scan({ prefix: PREFIX })).entries).toHaveLength(1);
   reject = false;
   const published = await store.commit(activate("u1"));
-  expect(project(transcript, published, START).messages).not.toEqual(request);
+  expect(project(transcript, published).messages).not.toEqual(request);
 });
 
 test("B57: replay is total for unknown chunk ids, key mismatches, and future versions", async () => {
@@ -467,7 +467,7 @@ test("B58: a restart restores the identical OM block", async () => {
   const restored = await createStore(storage).read(SID);
   const transcript = { units: [], entries: [], unitsById: new Map() };
   const block = (snapshot: typeof initial) =>
-    createProjection(timeFormats("UTC").day)(transcript, snapshot, START).messages;
+    createProjection(timeFormats("UTC").day)(transcript, snapshot).messages;
   expect(JSON.stringify(block(initial))).toContain("Receipt u1");
   expect(JSON.stringify(block(restored))).toBe(JSON.stringify(block(initial)));
   expect(restored.engine.buffered.map(({ id }) => id)).toEqual(["u2"]);

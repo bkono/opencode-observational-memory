@@ -6,7 +6,7 @@ function extendsPrefix(previous: readonly string[], next: readonly string[]): bo
   return next.length >= previous.length && previous.every((item, i) => next[i] === item);
 }
 
-test("B34: append-only requests move exactly on publication or a day rollover with memory", async () => {
+test("B34: requests stay append-only between publications and day changes", async () => {
   const witnessed = new Set<string>();
   for (let seed = 1; seed <= 12; seed++) {
     const random = rng(seed);
@@ -23,8 +23,6 @@ test("B34: append-only requests move exactly on publication or a day rollover wi
           const result: ObservationText = {
             observationTokens: 20_100,
             observations: `Date: November 30, 2026\n- Observer result ${seq}`,
-            task: `task ${seq}`,
-            suggestion: `suggestion ${seq}`,
           };
           if (mode === "block") return Promise.resolve(result);
           const wait = Promise.withResolvers<ObservationText>();
@@ -110,9 +108,9 @@ test("B34: append-only requests move exactly on publication or a day rollover wi
     }
   }
   expect(witnessed).toEqual(
-    new Set(["chunk", "buffer-only", "activation", "reflection", "day-only"]),
+    new Set(["chunk", "buffer-only", "activation", "reflection", "day", "day-only"]),
   );
-}, 20_000);
+}, 60_000);
 
 test("B34: midnight without active memory does not move the request", async () => {
   const f = fixture();

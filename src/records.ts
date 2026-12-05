@@ -21,9 +21,22 @@ export type Envelope = z.infer<typeof envelope>;
 const observations = {
   observations: z.string(),
   observationTokens: z.number(),
-  task: z.string().optional(),
-  suggestion: z.string().optional(),
 };
+export const todoList = z
+  .array(
+    z.object({
+      content: z.string(),
+      status: z.enum(["pending", "in_progress", "completed", "cancelled"]),
+    }),
+  )
+  .readonly();
+const hostSnapshot = z.object({
+  asOf: z.iso.datetime(),
+  goal: z.string().optional(),
+  todos: todoList.optional(),
+});
+export type HostStateSnapshot = z.infer<typeof hostSnapshot>;
+
 const chunk = envelope.extend({
   kind: z.literal("chunk"),
   id: z.string(),
@@ -43,6 +56,7 @@ const reflection = envelope.extend({
   exempt: ids,
   model: z.string().optional(),
   level: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).optional(),
+  hostState: hostSnapshot.optional(),
   ...observations,
 });
 export type ReflectionRecord = z.infer<typeof reflection>;
@@ -57,6 +71,7 @@ const preparation = envelope.extend({
   base: z.string().optional(),
   mode: z.enum(["text", "native"]),
   kept: z.array(indexEntry).readonly(),
+  hostState: hostSnapshot.optional(),
 });
 export type PreparationRecord = z.infer<typeof preparation>;
 
@@ -65,12 +80,14 @@ const data = z.discriminatedUnion("kind", [
   reflection,
   preparation,
   envelope.extend({ kind: z.literal("discard"), chunkIds: ids }),
+  envelope.extend({ kind: z.literal("day"), hostState: hostSnapshot.optional() }),
   envelope.extend({
     kind: z.literal("activation"),
     chunkIds: ids,
     exempt: ids,
     trigger: z.enum(["threshold", "ttl", "provider_change", "block", "compaction"]),
     preparation: z.string().optional(),
+    hostState: hostSnapshot.optional(),
   }),
 ]);
 
@@ -99,7 +116,7 @@ type UnknownRecord = Envelope & { kind: "unknown"; value: Json };
 export type DataRecord = z.infer<typeof data> | UnknownRecord;
 export type OmRecord = DataRecord | z.infer<typeof rewind> | ForkRecord;
 
-const known = new Set(["chunk", "reflection", "activation", "discard", "preparation"]);
+const known = new Set(["chunk", "reflection", "activation", "discard", "preparation", "day"]);
 const kindHeader = envelope.extend({ kind: z.string() });
 
 export function parseRecord(value: unknown): OmRecord | undefined {

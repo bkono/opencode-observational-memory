@@ -13,6 +13,7 @@ import type { OM_RPC } from "../../../src/rpc.ts";
 import { statusSchema } from "../../../src/status.ts";
 import { createStore, type IndexEntry } from "../../../src/store.ts";
 import { indexTranscript, type RequestMessage, transcriptTape } from "../../../src/units.ts";
+import { providerState, STATE_ACTIVATIONS, stateCounts } from "./state-input.ts";
 
 const TOOL = "om_fixture";
 const CITIES = ["Bergen", "Lima", "Kyoto", "Dakar", "Tallinn", "Hobart"];
@@ -99,11 +100,32 @@ export default {
     const seedPath = process.env.OPENCODE_OM_LIVE_SEED;
     const seed = seedPath ? seedSchema.parse(JSON.parse(readFileSync(seedPath, "utf8"))) : [];
     const lane = process.env.OPENCODE_OM_LIVE_LANE;
+    const stateLane = lane === "L19-openai" || lane === "L19-claude";
     const reflectionLane = lane === "L18" || lane === "L18b";
     if (lane === "L17" && path.basename(ctx.location.directory) === "no-om-location") return;
     const phase5 = lane !== undefined && phase5Lanes.has(lane);
     const emit = (entry: unknown) => appendFileSync(file, `${JSON.stringify(entry)}\n`);
     emit({ event: "setup", lane, pid: process.pid });
+    if (lane === "L19-openai") {
+      await ctx.session.hook("http.request", async ({ sessionID, kind, request }) => {
+        if (kind !== "primary") return;
+        emit({
+          event: "state-wire",
+          sessionID,
+          at: Date.now(),
+          ...providerState(JSON.parse(await request.clone().text())),
+        });
+      });
+      await ctx.session.hook("experimental.ws.send", ({ sessionID, kind, frame }) => {
+        if (kind !== "primary") return;
+        emit({
+          event: "state-wire",
+          sessionID,
+          at: Date.now(),
+          ...providerState(JSON.parse(frame)),
+        });
+      });
+    }
     const events = new AbortController();
     if (phase5) {
       void (async () => {
@@ -191,10 +213,14 @@ export default {
           },
           required: ["bulk", "batch"],
         },
-        async execute(input, { sessionID }) {
+        async execute(input, { sessionID, signal }) {
           const { bulk, batch } = z
             .object({ bulk: z.boolean(), batch: z.number().int().min(1).max(6) })
             .parse(input);
+          if (stateLane && batch === 6 && (await ctx.session.get({ sessionID })).parentID) {
+            emit({ event: "state-hold", sessionID });
+            await delay(120_000, undefined, { signal });
+          }
           const content = bulk
             ? fixtureOutput(batch, lane === "L8b" ? 24 : lane === "L8" ? 60 : 370)
             : `Batch ${batch}: ${FACTS[batch - 1]}.`;
@@ -297,6 +323,48 @@ export default {
           const info = await ctx.session.get({ sessionID });
           const isChild = info.parentID !== undefined;
           const initial = await store.read(sessionID);
+          const newest = raw.at(-1);
+          if (stateLane && !isChild && newest?.id && newest.role === "user") {
+            const id = STATE_ACTIVATIONS.find((marker) =>
+              newest.content.some((part) => part.type === "text" && part.text.startsWith(marker)),
+            );
+            if (id && !initial.live.some((record) => record.kind === "chunk" && record.id === id)) {
+              const { units } = indexTranscript(
+                transcriptTape(raw),
+                new Map(),
+                timestamp,
+                new Map(),
+                {
+                  observedUnitIds: initial.engine.observedUnitIds,
+                  memo: tokenMemo,
+                },
+              );
+              const selected = units.filter(
+                (unit) => unit.read && !initial.engine.observedUnitIds.has(unit.id),
+              );
+              const unitIds = selected.map((unit) => unit.id);
+              if (unitIds.length) {
+                const rows = await ctx.session.context({ sessionID });
+                await store.commit({
+                  sessionId: sessionID,
+                  anchor: newest.id,
+                  seen: rows.map(({ id, type, time }): IndexEntry => [id, type, time.created]),
+                  at: Date.now(),
+                  change: {
+                    kind: "buffer",
+                    chunk: {
+                      id,
+                      observations: `- The fixture reached ${id}.`,
+                      observationTokens: 12,
+                      unitIds,
+                      range: `${unitIds[0]}:${unitIds.at(-1)}`,
+                      messageTokens: selected.reduce((sum, unit) => sum + unit.tokens, 0),
+                    },
+                  },
+                });
+              }
+            }
+          }
           const done = seedSteps.get(sessionID) ?? new Set<number>();
           seedSteps.set(sessionID, done);
           if (seed.length && !isChild && !info.fork && (!initial.nextSeq || done.size > 0)) {
@@ -384,6 +452,16 @@ export default {
             scans.active = false;
           }
           const hookMs = performance.now() - started;
+          if (stateLane)
+            emit({
+              event: "state-input",
+              sessionID,
+              call,
+              raw: stateCounts(raw),
+              shaped: stateCounts(event.messages),
+              stateRole: event.messages[0]?.role,
+              ...observePrefix(event.messages),
+            });
           const { units } = indexTranscript(transcriptTape(raw), new Map(), timestamp, new Map(), {
             observedUnitIds: engine.observedUnitIds,
             memo: tokenMemo,
@@ -501,6 +579,24 @@ export default {
         ...ctx,
         rpc,
         event: { ...ctx.event, subscribe },
+        model: stateLane
+          ? {
+              ...ctx.model,
+              async list(input) {
+                const result = await ctx.model.list(input);
+                return {
+                  ...result,
+                  data: result.data.map((model) => ({
+                    ...model,
+                    settings: {
+                      ...model.settings,
+                      cache: { ...model.settings?.cache, ttl: "1ms" },
+                    },
+                  })),
+                };
+              },
+            }
+          : ctx.model,
         session: { ...ctx.session, hook },
         experimental: { ...ctx.experimental, generate: { ...ctx.experimental.generate, text } },
       },

@@ -1,4 +1,5 @@
 import { omittedUnitIds } from "./engine/index.ts";
+import { renderHostState } from "./host-state.ts";
 import type { MemorySnapshot, SectionInputs } from "./store.ts";
 import { type IndexedTranscript, type RequestMessage, userMessage } from "./units.ts";
 import {
@@ -13,7 +14,10 @@ import {
 } from "./upstream/observation-groups.ts";
 import { optimizeObservationsForContext } from "./upstream/optimize-observations.ts";
 
-const CONTINUATION_REMINDER = `<system-reminder>${OBSERVATION_CONTINUATION_HINT}</system-reminder>`;
+const CONTINUATION_REMINDER = `<system-reminder>${OBSERVATION_CONTINUATION_HINT.replace(
+  " If a suggested response is provided, follow it naturally.",
+  "",
+)}</system-reminder>`;
 const RECALL_INSTRUCTIONS = `## Recalling raw history
 
 Each observation group above shows a \`_range: \`first:last\`_\` of unit ids. The raw messages behind any group are still available. When you need exact wording, a tool result, or file contents you already saw, call \`om_recall\` with that range (or a search \`query\`) instead of re-running the tool. Re-run a tool only when its result may have changed since.`;
@@ -68,34 +72,26 @@ function renderBlock(inputs: SectionInputs, day: DayKey): string {
     `${OBSERVATION_CONTEXT_PROMPT_THREAD}\n\n${OBSERVATION_CONTEXT_INSTRUCTIONS}\n\n${RECALL_INSTRUCTIONS}`,
     `<observations>\n${renderObservations(inputs, day)}\n</observations>`,
   ];
-  if (inputs.task) parts.push(`<current-task>\n${inputs.task}\n</current-task>`);
-  if (inputs.suggestion)
-    parts.push(`<suggested-response>\n${inputs.suggestion}\n</suggested-response>`);
-  return `<observational-memory>\n${parts.join("\n\n")}\n</observational-memory>`;
+  return `<observational-memory>\n${parts.join("\n\n")}${renderHostState(inputs.hostState)}\n</observational-memory>`;
 }
 
 export function createProjection(dayFormat: Intl.DateTimeFormat) {
   let memo: { key: string; block: string } | undefined;
-  return (
-    { entries, unitsById }: IndexedTranscript,
-    { engine, section }: MemorySnapshot,
-    now: number,
-  ) => {
+  return ({ entries, unitsById }: IndexedTranscript, { engine, section }: MemorySnapshot) => {
     const output: RequestMessage[] = [];
     const emitted = new Map<string, string | undefined>();
+    const omitted = omittedUnitIds(engine);
     if (section) {
-      const day = { iso: dayFormat.format(now) };
+      const day = { iso: dayFormat.format(section.at) };
       const key = JSON.stringify([
         section.chunks.map((chunk) => chunk.id),
         section.reflection?.id,
-        section.task,
-        section.suggestion,
         day.iso,
+        section.hostState,
       ]);
       if (memo?.key !== key) memo = { key, block: renderBlock(section, day) };
       output.push(userMessage(memo.block, CONTINUATION_REMINDER));
     }
-    const omitted = omittedUnitIds(engine);
     for (const entry of entries) {
       if (entry.kind === "passthrough") {
         output.push(entry.message);

@@ -54,6 +54,8 @@ To override the server's local time zone for OM dates and timestamps, set `optio
 
 OM runs automatically in primary sessions. The background observer records older messages as dated observations. At 30,000 pending tokens, OM can activate ready observations in place of the covered messages. At 40,000 observation tokens, OM can apply a buffered reflection that condenses older observations. When OM can safely handle compaction, including `/compact`, it updates memory and supplies a text checkpoint instead of running a second summarizer. Reverting restores earlier memory, and a fork inherits memory at its fork point. The model can call `om_recall` with an observation's range or a search query to look up details in the raw history.
 
+When OM activates observations, publishes a reflection, or rolls over to a new day, it can carry omitted OpenCode goal and todo state in a dated snapshot. Later goal messages and todo calls supersede that snapshot.
+
 The OpenCode terminal UI shows a footer like `OM 12.0k/30.0k · mem 6.0k/40.0k · observing…`. The counts show pending tokens and active memory against their thresholds. Run `/om` for status, model availability, and failures. Run `/om observations` to read the active observations. OM does not change subagent sessions and does not send toasts.
 
 ## Disable or trace OM

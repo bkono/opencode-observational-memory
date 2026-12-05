@@ -466,7 +466,7 @@ test("presence and buffering interleavings keep coverage unique and replayable",
 });
 
 test.each([false, true])(
-  "B19: discarding a chunk does not roll back its latest hint (reflection=%s)",
+  "B11: discarding a stale chunk lets a replacement activate (reflection=%s)",
   async (reflected) => {
     const f = fixture();
     const ask = f.user();
@@ -492,18 +492,13 @@ test.each([false, true])(
             basis: { chunkIds: ["earlier"] },
             observations: "- Reflected history",
             observationTokens: 10,
-            task: "reflected task",
-            suggestion: "reflected suggestion",
           },
         },
       });
     }
-    await f.buffer("stale", [owner], 7_000, 100, {
-      task: "stale task",
-      suggestion: "stale suggestion",
-    });
+    await f.buffer("stale", [owner], 7_000);
     await f.send({ messages: f.raw.slice(0, -1).filter(({ id }) => id !== owner) });
-    await f.buffer("replacement", [owner], 7_000, 100, {});
+    await f.buffer("replacement", [owner], 7_000);
 
     const shaped = await f.send({ model: OTHER });
     const memory = JSON.stringify(shaped.messages[0]);
@@ -513,10 +508,9 @@ test.each([false, true])(
       chunkIds: ["replacement"],
     });
     expect(hasOM(shaped.messages)).toBe(true);
-    expect(memory).toContain("stale task");
-    expect(memory).toContain("stale suggestion");
+    expect(memory).toContain("Memory replacement");
+    expect(memory).not.toContain("Memory stale");
     const snapshot = await f.store.read(SID);
-    expect(snapshot.section).toMatchObject({ task: "stale task", suggestion: "stale suggestion" });
     expect(replay(JSON.parse(JSON.stringify(records)))).toEqual(snapshot);
   },
 );
@@ -936,7 +930,7 @@ test("B45: unavailable models stop new calls but keep committed memory in the re
   });
   const old = f.assistant(bulk(7_000));
   f.user("continue");
-  await f.buffer("old", [old], 7_000, 100, {});
+  await f.buffer("old", [old], 7_000);
   const first = await f.send({ model: OTHER });
   expect(hasOM(first.messages)).toBe(true);
   f.assistant(bulk(7_000));
@@ -1141,27 +1135,7 @@ test("JSON replay of the private journal preserves the human and goal omissions"
   expect(replayed.engine.exemptUnitIds).toEqual(new Set([ask, goal]));
 });
 
-test("B19: an activation of task-less buffered chunks keeps the earlier block chunk's task", async () => {
-  const f = fixture();
-  const first = f.assistant();
-  const second = f.assistant();
-  const activate = (chunk: string, trigger: "block" | "threshold") =>
-    f.store.commit({
-      sessionId: SID,
-      anchor: second,
-      at: f.now,
-      change: { kind: "activate", chunkIds: [chunk], trigger, visibleUnits: [] },
-    });
-  const hint = { task: "Current objective", suggestion: "Continue the current work" };
-  await f.buffer("block", [first], 7_000, 100, hint);
-  await activate("block", "block");
-  await f.buffer("buffered", [second], 7_000, 100, {});
-  const live = await activate("buffered", "threshold");
-  expect(live.section).toMatchObject(hint);
-  expect(replay(JSON.parse(JSON.stringify(f.store.records(SID)))).section).toMatchObject(hint);
-});
-
-test("B19: the observer's prior-task hint uses a reflection-supplied task", async () => {
+test("B19: the blocking observer receives prior observations and the host title", async () => {
   const run = vi.fn(async (_: ObserveInput) => ({
     observations: "- Finished the latest block.",
     observationTokens: 10,
@@ -1170,7 +1144,7 @@ test("B19: the observer's prior-task hint uses a reflection-supplied task", asyn
   const f = fixture({ observer: { available: () => true, run } });
   const first = f.assistant();
   const next = f.user("continue");
-  await f.buffer("old", [first], 10, 100, { task: "Start from A" });
+  await f.buffer("old", [first], 10);
   await f.store.commit({
     sessionId: SID,
     anchor: next,
@@ -1189,8 +1163,6 @@ test("B19: the observer's prior-task hint uses a reflection-supplied task", asyn
         basis: { chunkIds: ["old"] },
         observations: "- Reflected A into B.",
         observationTokens: 10,
-        task: "Continue from B",
-        suggestion: "Check B's result.",
       },
     },
   });
@@ -1203,8 +1175,6 @@ test("B19: the observer's prior-task hint uses a reflection-supplied task", asyn
       mode: "block",
       active: "- Reflected A into B.",
       buffered: [],
-      priorTask: "Continue from B",
-      priorSuggestion: "Check B's result.",
       priorTitle: "Fixture session title",
     }),
   );
@@ -1216,105 +1186,6 @@ test("B19: the observer's prior-task hint uses a reflection-supplied task", asyn
     }),
   );
 });
-
-test("B19: the block observer uses a discarded chunk's task over the published task", async () => {
-  const run = vi.fn(async (_: ObserveInput) => ({
-    observations: "- Observed the rest.",
-    observationTokens: 10,
-  }));
-  const f = fixture({ observer: { available: () => true, run } });
-  const first = f.assistant();
-  const latest = f.assistant(bulk(61_000));
-  await f.buffer("published", [first], 10, 100, { task: "Task A" });
-  await f.store.commit({
-    sessionId: SID,
-    anchor: latest,
-    at: f.now,
-    change: { kind: "activate", chunkIds: ["published"], trigger: "block", visibleUnits: [] },
-  });
-  await f.buffer("discarded", [latest], 61_000, 100, { task: "Task B" });
-  const snapshot = await f.store.commit({
-    sessionId: SID,
-    at: f.now,
-    change: { kind: "discard", chunkIds: ["discarded"] },
-  });
-  expect(snapshot.section?.task).toBe("Task A");
-  expect(snapshot.hint.task).toBe("Task B");
-  await f.send();
-  expect(run).toHaveBeenCalledWith(expect.objectContaining({ mode: "block", priorTask: "Task B" }));
-});
-
-test.each([
-  {
-    name: "without a task keeps A",
-    fields: {},
-    recorded: { task: undefined, suggestion: undefined },
-    expected: { task: "Current objective", suggestion: "Continue the current work" },
-  },
-  {
-    name: "with empty task fields keeps A",
-    fields: { task: "", suggestion: "" },
-    recorded: { task: undefined, suggestion: undefined },
-    expected: { task: "Current objective", suggestion: "Continue the current work" },
-  },
-  {
-    name: "supplies the latest task hint",
-    fields: { task: "Next objective", suggestion: "Start the next work" },
-    recorded: { task: "Next objective", suggestion: "Start the next work" },
-    expected: { task: "Next objective", suggestion: "Start the next work" },
-  },
-])(
-  "B19: a reflection $name on publication and JSON replay",
-  async ({ fields, recorded, expected }) => {
-    const f = fixture();
-    const earlier = f.assistant();
-    const anchor = f.assistant();
-    await f.buffer("earlier", [earlier], 7_000, 100, {
-      task: "Current objective",
-      suggestion: "Continue the current work",
-    });
-    await f.buffer("later", [anchor], 7_000, 100, {});
-    await f.store.commit({
-      sessionId: SID,
-      anchor,
-      at: f.now,
-      change: {
-        kind: "activate",
-        chunkIds: ["earlier", "later"],
-        trigger: "threshold",
-        visibleUnits: [],
-      },
-    });
-    const live = await f.store.commit({
-      sessionId: SID,
-      anchor,
-      at: f.now,
-      change: {
-        kind: "reflect",
-        visibleUnits: [],
-        candidate: {
-          id: "reflected",
-          basis: { chunkIds: ["earlier"] },
-          observations: "Consolidated history",
-          observationTokens: 50,
-          ...fields,
-        },
-      },
-    });
-    const records = f.store.records(SID);
-    const reflection = records.at(-1);
-    expect(reflection).toMatchObject({ kind: "reflection" });
-    for (const field of ["task", "suggestion"] as const) {
-      if (recorded[field] === undefined) expect(reflection).not.toHaveProperty(field);
-      else expect(reflection).toHaveProperty(field, recorded[field]);
-    }
-    const replayed = replay(JSON.parse(JSON.stringify(records)));
-    expect.soft(live.section, "live section").toMatchObject(expected);
-    expect.soft(replayed.section, "replayed section").toMatchObject(expected);
-    expect.soft(live, "live hint").toMatchObject({ hint: expected });
-    expect.soft(replayed, "replayed hint").toMatchObject({ hint: expected });
-  },
-);
 
 test("the package does not export a phase-2 journal API", () => {
   const { resolve } = createRequire(import.meta.url);
@@ -1337,8 +1208,8 @@ test.each([
     const first = f.assistant();
     const second = f.assistant();
     const anchor = f.user();
-    await f.buffer("first", [first], 11, 21_000, { task: "Continue the review" });
-    await f.buffer("second", [second], 11, secondTokens, {});
+    await f.buffer("first", [first], 11, 21_000);
+    await f.buffer("second", [second], 11, secondTokens);
     await f.store.commit({
       sessionId: SID,
       anchor,
@@ -1358,10 +1229,8 @@ test.each([
     expect(input?.observations).toContain(`range="${first}:${first}"`);
     if (mode === "sync") {
       expect(input?.observations).toContain(`range="${second}:${second}"`);
-      expect(input?.priorTask).toBe("Continue the review");
     } else {
       expect(input?.observations).not.toContain(`range="${second}:${second}"`);
-      expect(input?.priorTask).toBeUndefined();
     }
   },
 );

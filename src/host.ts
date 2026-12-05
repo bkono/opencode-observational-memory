@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
+import { z } from "zod";
 import type { Checkpoint, Row } from "./history.ts";
 import type { ForkBoundary } from "./records.ts";
 import { resolveAutoActivationTTL } from "./upstream/activation-ttl.ts";
@@ -12,6 +13,17 @@ export interface ForkInfo {
 }
 type SessionRow = Awaited<ReturnType<Plugin.Context["session"]["context"]>>[number];
 type InjectedType = "synthetic" | "skill" | "shell" | "location-switched";
+
+const GOAL_RPC = {
+  id: "opencode.goal",
+  methods: {
+    get: {
+      input: z.object({ sessionID: z.string() }),
+      output: z.object({ objective: z.string(), status: z.string() }).nullable(),
+    },
+  },
+  events: {},
+};
 
 interface UserFact {
   readonly createdAt: number;
@@ -46,6 +58,7 @@ export interface ContextHost {
   hasTool(name: string): Promise<boolean>;
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
   inputWindow(model: ModelRef, sessionID: SessionID): Promise<number | undefined>;
+  activeGoal(sessionID: SessionID): Promise<string | undefined>;
 }
 
 export function isSessionID(id: string): id is SessionID {
@@ -138,7 +151,9 @@ export function hostFrom(ctx: {
   model: Pick<Plugin.Context["model"], "list">;
   location?: Plugin.Context["location"];
   tool?: Pick<Plugin.Context["tool"], "list">;
+  rpc?: Plugin.Context["rpc"];
 }): ContextHost {
+  const goal = ctx.rpc?.(GOAL_RPC);
   async function lookup(ref: ModelRef) {
     const { data } = await ctx.model.list({ types: ["chat"] });
     return data.find(({ id, providerID }) => id === ref.id && providerID === ref.providerID);
@@ -153,6 +168,10 @@ export function hostFrom(ctx: {
     directoryOf: async (sessionID) => (await ctx.session.get({ sessionID })).location.directory,
     rows: async (sessionID) =>
       new Map((await ctx.session.context({ sessionID })).map((row) => [row.id, rowFact(row)])),
+    async activeGoal(sessionID) {
+      const result = await goal?.get({ sessionID });
+      if (result?.status === "active") return result.objective;
+    },
     async owns(sessionID, from) {
       if (
         !ctx.location ||
