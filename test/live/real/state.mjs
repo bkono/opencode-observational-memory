@@ -24,15 +24,13 @@ async function claudeRequests(project) {
         assert.ok(previous && previous.length >= record.keep, "Missing Claude request base");
         const hashes = [...previous.slice(0, record.keep), ...record.tail];
         requests.set(record.id, hashes);
-        captures.push(
-          providerState({
-            messages: hashes.map((hash) => {
-              assert.ok(blobs.has(hash), "Missing Claude request message");
-              return blobs.get(hash);
-            }),
+        captures.push({
+          ...providerState({
+            messages: hashes.map((hash) => blobs.get(hash)),
             system: shapes.get(record.shapeHash)?.system,
           }),
-        );
+          complete: hashes.every((hash) => blobs.has(hash)) && shapes.has(record.shapeHash),
+        });
       }
     }
   }
@@ -116,11 +114,12 @@ async function grade({ api, route, sessionID, traces, model, project, child }) {
     model.providerID === "openai"
       ? entries
           .filter(({ event }) => event === "state-wire")
-          .map(({ counts, blocks }) => ({ counts, blocks }))
+          .map(({ counts, blocks }) => ({ counts, blocks, complete: true }))
       : await claudeRequests(project);
   const block = [{ role: "user", prefix: projection.prefix }];
   const providerIndex = requests.findIndex(
-    ({ blocks }) => blocks.length === 1 && blocks[0].prefix === projection.prefix,
+    ({ blocks, complete }) =>
+      complete && blocks.length === 1 && blocks[0].prefix === projection.prefix,
   );
   assert.ok(providerIndex >= 0, "No provider request carried the projected OM block");
   assert.deepEqual(requests[providerIndex].blocks, block);
