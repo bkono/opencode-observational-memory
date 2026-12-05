@@ -207,10 +207,14 @@ export default {
           },
           required: ["bulk", "batch"],
         },
-        async execute(input, { sessionID }) {
+        async execute(input, { sessionID, signal }) {
           const { bulk, batch } = z
             .object({ bulk: z.boolean(), batch: z.number().int().min(1).max(6) })
             .parse(input);
+          if (stateLane && batch === 6 && (await ctx.session.get({ sessionID })).parentID) {
+            emit({ event: "state-hold", sessionID });
+            await delay(120_000, undefined, { signal });
+          }
           const content = bulk
             ? fixtureOutput(batch, lane === "L8b" ? 24 : lane === "L8" ? 60 : 370)
             : `Batch ${batch}: ${FACTS[batch - 1]}.`;
@@ -452,6 +456,8 @@ export default {
               call,
               raw: stateCounts(raw),
               shaped: stateCounts(event.messages),
+              stateRole: event.messages[0]?.role,
+              ...observePrefix(event.messages),
             });
           const { units } = indexTranscript(transcriptTape(raw), new Map(), timestamp, new Map(), {
             observedUnitIds: engine.observedUnitIds,

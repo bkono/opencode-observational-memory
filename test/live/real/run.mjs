@@ -382,7 +382,16 @@ async function run(lane) {
         event === "generate" && ok && model === TERRA && use === kind;
     let result;
     if (state) {
-      result = await stateLane({ api, sessionID, traces, model, project });
+      result = await stateLane({
+        api,
+        own,
+        sessionID,
+        traces,
+        until,
+        model,
+        project,
+        childModel: PRIMARY,
+      });
     } else if (lane === "L2") {
       await prompt("Reply with READY. No tools.");
       const generated = await until(realCall("reflect"), "real reflector response");
