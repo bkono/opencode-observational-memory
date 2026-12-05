@@ -13,6 +13,7 @@ import type { OM_RPC } from "../../../src/rpc.ts";
 import { statusSchema } from "../../../src/status.ts";
 import { createStore, type IndexEntry } from "../../../src/store.ts";
 import { indexTranscript, type RequestMessage, transcriptTape } from "../../../src/units.ts";
+import { stateCounts } from "./state-input.ts";
 
 const TOOL = "om_fixture";
 const CITIES = ["Bergen", "Lima", "Kyoto", "Dakar", "Tallinn", "Hobart"];
@@ -99,11 +100,26 @@ export default {
     const seedPath = process.env.OPENCODE_OM_LIVE_SEED;
     const seed = seedPath ? seedSchema.parse(JSON.parse(readFileSync(seedPath, "utf8"))) : [];
     const lane = process.env.OPENCODE_OM_LIVE_LANE;
+    const stateLane = lane === "L19-openai" || lane === "L19-claude";
     const reflectionLane = lane === "L18" || lane === "L18b";
     if (lane === "L17" && path.basename(ctx.location.directory) === "no-om-location") return;
     const phase5 = lane !== undefined && phase5Lanes.has(lane);
     const emit = (entry: unknown) => appendFileSync(file, `${JSON.stringify(entry)}\n`);
     emit({ event: "setup", lane, pid: process.pid });
+    if (lane === "L19-openai") {
+      await ctx.session.hook("http.request", async ({ sessionID, kind, request }) => {
+        if (kind !== "primary") return;
+        emit({
+          event: "state-wire",
+          sessionID,
+          counts: stateCounts(JSON.parse(await request.clone().text())),
+        });
+      });
+      await ctx.session.hook("experimental.ws.send", ({ sessionID, kind, frame }) => {
+        if (kind !== "primary") return;
+        emit({ event: "state-wire", sessionID, counts: stateCounts(JSON.parse(frame)) });
+      });
+    }
     const events = new AbortController();
     if (phase5) {
       void (async () => {
@@ -297,6 +313,51 @@ export default {
           const info = await ctx.session.get({ sessionID });
           const isChild = info.parentID !== undefined;
           const initial = await store.read(sessionID);
+          if (stateLane && !isChild && !initial.nextSeq) {
+            const latest = raw.findLast(
+              ({ role, content }) =>
+                role === "assistant" &&
+                content.some((part) => part.type === "tool-call" && part.name === TOOL),
+            )?.id;
+            const rows = await ctx.session.context({ sessionID });
+            const index = rows.findIndex(({ id }) => id === latest);
+            if (latest && index > 0 && stateCounts(raw).todoCalls === 1) {
+              const seen = rows
+                .slice(0, index + 1)
+                .map(({ id, type, time }): IndexEntry => [id, type, time.created]);
+              const unitIds = seen.slice(0, -1).map(([id]) => id);
+              await store.commit({
+                sessionId: sessionID,
+                anchor: latest,
+                seen,
+                at: Date.now(),
+                change: {
+                  kind: "buffer",
+                  chunk: {
+                    id: "state-fixture",
+                    observations: "- The state fixture started.",
+                    observationTokens: 8,
+                    unitIds,
+                    range: `${unitIds[0]}:${unitIds.at(-1)}`,
+                    messageTokens: 1,
+                  },
+                },
+              });
+              await store.commit({
+                sessionId: sessionID,
+                anchor: latest,
+                seen: [],
+                at: Date.now(),
+                change: {
+                  kind: "activate",
+                  chunkIds: ["state-fixture"],
+                  trigger: "threshold",
+                  visibleUnits: [],
+                },
+              });
+              emit({ event: "state-seed", sessionID, anchor: latest });
+            }
+          }
           const done = seedSteps.get(sessionID) ?? new Set<number>();
           seedSteps.set(sessionID, done);
           if (seed.length && !isChild && !info.fork && (!initial.nextSeq || done.size > 0)) {
@@ -384,6 +445,14 @@ export default {
             scans.active = false;
           }
           const hookMs = performance.now() - started;
+          if (stateLane)
+            emit({
+              event: "state-input",
+              sessionID,
+              call,
+              raw: stateCounts(raw),
+              shaped: stateCounts(event.messages),
+            });
           const { units } = indexTranscript(transcriptTape(raw), new Map(), timestamp, new Map(), {
             observedUnitIds: engine.observedUnitIds,
             memo: tokenMemo,

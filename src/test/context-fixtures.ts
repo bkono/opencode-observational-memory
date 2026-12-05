@@ -98,6 +98,8 @@ export function fixture(options: HarnessOptions = {}) {
       hasTool: async () => false,
       parentOf: async (id) => (id === CHILD ? SID : undefined),
       titleOf: async () => "Fixture session title",
+      activeGoal: async () => undefined,
+      runningChildren: async () => [],
       cacheTtlMs: async () => 10 * MINUTE,
       inputWindow: async () => 200_000,
       ...options.host,
@@ -214,16 +216,7 @@ export function fixture(options: HarnessOptions = {}) {
         content: [text("Host checkpoint")],
       });
     },
-    buffer(
-      id: string,
-      unitIds: readonly string[],
-      messageTokens: number,
-      observationTokens = 100,
-      fields: Pick<ObservationText, "task" | "suggestion"> = {
-        task: "finish the fixture",
-        suggestion: "check the result",
-      },
-    ) {
+    buffer(id: string, unitIds: readonly string[], messageTokens: number, observationTokens = 100) {
       return store.commit({
         sessionId: SID,
         anchor: raw.at(-1)?.id ?? unitIds.at(-1) ?? "fixture",
@@ -238,7 +231,6 @@ export function fixture(options: HarnessOptions = {}) {
             messageTokens,
             observationTokens,
             observations: `Date: November 30, 2026\n- Memory ${id}`,
-            ...fields,
           },
         },
       });

@@ -37,7 +37,7 @@ async function render(messages: RequestMessage[], rows: Row[], selected?: string
     throw new Error("Not a transcript dependency");
   };
   const host = hostFrom({
-    session: { context: async () => rows, get: unused },
+    session: { context: async () => rows, get: unused, list: unused },
     model: { list: unused },
   });
   const facts = await host.rows(SID);

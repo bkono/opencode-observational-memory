@@ -42,11 +42,12 @@ function fakeHost(
     location,
     options: { timeZone: "UTC", ...options },
     storage: memoryStorage(),
-    rpc: { register },
+    rpc: Object.assign(() => ({ get: async () => null }), { register }),
     event: { subscribe: vi.fn(async function* () {}) },
     session: {
       hook,
       get: vi.fn(async () => ({ location })),
+      list: async () => ({ data: [], cursor: {} }),
       context: async (_input: { sessionID: string }) => history,
       remove: vi.fn(async () => {}),
     },

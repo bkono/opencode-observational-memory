@@ -38,8 +38,6 @@ const observeInput: ObserveInput = {
   active: "",
   buffered: [],
   transcript: "User: Inspect the record.",
-  priorTask: "Restore the archive to staging.",
-  priorSuggestion: "Confirm which staging database to use.",
   priorTitle: "Existing session title",
 };
 
@@ -47,8 +45,6 @@ const reflectInput: ReflectInput = {
   mode: "sync",
   observations: concise,
   targetTokens: 300,
-  priorTask: "Inspect the deploy.",
-  priorSuggestion: "Check the staging logs.",
 };
 
 const withHints = `${observation(concise)}
@@ -89,35 +85,27 @@ test("B18: only buffered observers see pending observations and their unit range
   expect(f.list).toHaveBeenCalledTimes(2);
 });
 
-test("B19: the block observer gets all prior tags; buffer drops task and suggestion", async () => {
+test("B19: neither observer path requests or returns task and response hints", async () => {
   const f = fixture(withHints, withHints);
   const block = await f.observe({ ...observeInput, ...options });
   const buffer = await f.observe({ ...observeInput, ...options, mode: "buffer" });
-  const [syncPrompt, bufferPrompt] = f.prompts();
-  expect(syncPrompt).toContain(`## Prior Thread Metadata`);
-  expect(syncPrompt).toContain(`<current-task>\n${observeInput.priorTask}\n</current-task>`);
-  expect(syncPrompt).toContain(
-    `<suggested-response>\n${observeInput.priorSuggestion}\n</suggested-response>`,
-  );
-  expect(syncPrompt).toContain(`<thread-title>\n${observeInput.priorTitle}\n</thread-title>`);
-  expect(syncPrompt).toContain("## New Message History to Observe");
-  expect(syncPrompt).toContain("## Your Task");
-  expect(syncPrompt).toContain("Host <type>");
-  expect(bufferPrompt).not.toContain("<current-task>");
-  expect(bufferPrompt).not.toContain("<suggested-response>");
-  expect(bufferPrompt).not.toContain(observeInput.priorTask);
-  expect(bufferPrompt).not.toContain(observeInput.priorSuggestion);
-  expect(bufferPrompt).toContain("<thread-title>");
-  expect(bufferPrompt).toContain("<observations>");
-  expect(block).toMatchObject({
-    model: terra,
-    observations: concise,
-    title: "Reconcile records",
-    task: "Match the rows.",
-    suggestion: "Compare the two input files.",
-  });
-  expect(buffer.task).toBeUndefined();
-  expect(buffer.suggestion).toBeUndefined();
+  for (const prompt of f.prompts()) {
+    expect(prompt).not.toMatch(/current-task|suggested-response/);
+    expect(prompt).toContain(observeInput.priorTitle);
+    expect(prompt).toContain("<thread-title>");
+    expect(prompt).toContain("<observations>");
+    expect(prompt).toContain("## New Message History to Observe");
+    expect(prompt).toContain("Host <type>");
+  }
+  for (const result of [block, buffer]) {
+    expect(result).toMatchObject({
+      model: terra,
+      observations: concise,
+      title: "Reconcile records",
+    });
+    expect(result).not.toHaveProperty("task");
+    expect(result).not.toHaveProperty("suggestion");
+  }
 });
 
 test("B43: the observer fails over on degenerate or empty parsed observations", async () => {
@@ -131,25 +119,19 @@ test("B43: the observer fails over on degenerate or empty parsed observations", 
   }
 });
 
-test("B19: only synchronous reflection requests and returns continuation hints", async () => {
+test("B19: neither reflection path requests or returns task and response hints", async () => {
   const f = fixture(withHints, withHints);
   const sync = await f.reflect({ ...reflectInput, ...options });
   const buffer = await f.reflect({ ...reflectInput, ...options, mode: "buffer" });
-  const [syncPrompt, bufferPrompt] = f.prompts();
-  expect(syncPrompt).toContain("## Prior Extracted Values");
-  expect(syncPrompt).toContain(`<current-task>\n${reflectInput.priorTask}\n</current-task>`);
-  expect(syncPrompt).toContain(
-    `<suggested-response>\n${reflectInput.priorSuggestion}\n</suggested-response>`,
-  );
-  expect(bufferPrompt).not.toContain("<current-task>");
-  expect(bufferPrompt).not.toContain("<suggested-response>");
-  expect(bufferPrompt).toContain("<observations>");
-  expect(sync).toMatchObject({
-    task: "Match the rows.",
-    suggestion: "Compare the two input files.",
-  });
-  expect(buffer.task).toBeUndefined();
-  expect(buffer.suggestion).toBeUndefined();
+  for (const prompt of f.prompts()) {
+    expect(prompt).not.toMatch(/current-task|suggested-response/);
+    expect(prompt).toContain("<observations>");
+  }
+  for (const result of [sync, buffer]) {
+    expect(result).toMatchObject({ model: terra, observations: concise });
+    expect(result).not.toHaveProperty("task");
+    expect(result).not.toHaveProperty("suggestion");
+  }
 });
 
 test("B27: skips unusable reflection levels and takes the first compression below target", async () => {

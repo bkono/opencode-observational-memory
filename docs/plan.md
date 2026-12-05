@@ -168,6 +168,9 @@ Paths are relative to `packages/` in the v2.4.3 source unless noted. **R** = rea
 | F61 | `prompt.footer.status` accepts appended text. `ui.panel.open` selects a `session.panel` contribution by name. Its component registers its own Escape binding. | R `plugin/src/tui/context.ts`, `tui/src/component/prompt/index.tsx`, `tui/src/component/panel-host.tsx` |
 | F62 | On v2.4.3, the goal plugin's startup scan pauses active goals whose `boot` id belongs to another process. The idle hook skips paused goals. Concurrent servers that share one data directory can therefore pause each other's goals. In phase 6, L15's goal kickoff returned HTTP 200, the assistant finished with `OK`, and the session reached idle successfully. Goal storage recorded `paused` with the reason "The server restarted while the goal was active" just after L17 booted its destination location. L15's trace shows direct and warming generation, but no goal judge request. | R `core/src/plugin/goal.ts:322-340,145`; L `phase6/run-zqmXOT/L15/trace.jsonl`, `phase6/run-zqmXOT/L17/server.log`, and the L15 session and goal storage rows |
 
+| F63 | OpenCode derives its todo list from the newest completed `todowrite` tool call. The tool does not write a separate list and no hook restores it to model input. | R `core/src/tool/plugin/todo.ts`, `tui/src/util/todo.ts:32-42`; L19 counts the raw call and its omission. |
+| F64 | The goal context hook skips its id-less reminder if the objective is already in the raw request. The built-in goal RPC exposes the active objective. A parent-filtered `session.list` exposes child session agents, titles, and execution times. | R `core/src/plugin/goal.ts:46-52,224-239`, `schema/src/goal.ts`, `schema/src/session.ts:33-75`, `plugin/src/promise/adapter.ts:680-685`; L19 sees the kickoff as the only raw objective before omission. |
+
 ## 4. Pi behavior baseline (the spec)
 
 From the Pi inventory (2026-11-30, `pi-om-extension` at `07907d8`). These are the behaviors to preserve; numbers are the baseline, recalibrated where OpenCode's accounting warrants (§6.5).
@@ -281,7 +284,7 @@ Durable state is in `ctx.storage`. Each logical write is one JSON value at `om/v
 
 ### 6.3 Projection (deterministic)
 
-Built from `(state, visible messages, model, day)` only. Same inputs, same bytes.
+Built from memory, visible messages, host state, and the local day. Same inputs give the same bytes.
 
 1. Drop units covered by live activations, except the protected request.
 2. Keep every id-less message (instruction updates, goal reminder) in its relative order; any that fell inside the dropped head are placed, in order, at the head of the kept tail.
@@ -291,7 +294,9 @@ Built from `(state, visible messages, model, day)` only. Same inputs, same bytes
 
 **Placement of the OM block (D9, decided by the behavioral A/B in §7.2: message placement):** OM renders observations as the first user-role block of the kept tail, not as a system part. Reasons: `claude-agent` drops system parts added after its `pre` hook (F21), and a stable system plus tools prefix is the best cache case on API providers (F7). On `claude-agent` an OM change rewrites the head, which the provider handles as `fresh` or `changed` and replays as a checkpoint (F20), the same moment an API provider loses its cache. The alternative is a system part plus writing `options.claudeCodeInstructions` on `claude-agent` routes, which couples to an internal option key. The A/B measured both; message placement won (§7.2).
 
-The block content, the section cache key (activated ids, reflection id, task, suggestion, day) and relative-time annotation follow Pi (§4 invariant 7).
+The observation section cache key holds the activated IDs, reflection ID, and day. Host state is rendered in that same first user message (D17). The native goal reminder passes through unchanged. If the host had relied on an objective in a row that OM dropped, OM reads the active goal through the host RPC and carries its objective only when no retained copy exists. The latest completed `todowrite` call stays raw when its owner survives. When OM omits that owner, the block shows its input, including an empty list if the user cleared it. OM also lists direct children whose last execution started after their last idle time, sorted by ID. Request-local state may change when host facts or their visibility change.
+
+The todo projection operates on the window the host gives the plugin. After host compaction hides the structured tool call, OM cannot reconstruct the list from the plugin's window. Child execution times report direct executions and do not capture a child waiting for its own background work.
 
 ### 6.4 Lifecycle per `context` call
 
@@ -486,6 +491,7 @@ RULE P10 compares the answer with the fixture constant in the lane's `project/sr
 | D13 | No token calibration until a working system has real-world measurements; every model uses a factor of 1 (lock B8, L3). No toasts (lock B61 dropped, L3). License Apache-2.0 for now. |
 | D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). Measured on 13 real OpenCode and Pi sessions: 30k `tokenx` ≈ 28.8k o200k pooled (crossing median 29.2k); `tokenx` crosses 30k at the same message or up to 8 messages earlier, never later. See [token count evidence](evidence/tokenx-drift.md). Base64 undercounts about 3× (risk, §11). |
 | D16 | Bryan kept the 50 ms non-blocking hook limit and capped the real live runner at four concurrent lanes (F50). The runner records the one-minute host load average and CPU count at the start and end of each run. |
+| D17 | Bryan (2026-12-05) retired model-written current task and suggested response. OpenCode owns goals, todos, and child sessions. OM renders read-only state when projection would hide it and lists running direct children. Keep D9 message placement. Reject a second todo list or task synthesis because it can diverge from the host. Disabling the new rendering is reversible in code. No log migration. |
 
 ### Decisions while Bryan was away (phase 5)
 

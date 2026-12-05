@@ -31,12 +31,7 @@ export type { ChunkRecord, IndexEntry, OmRecord } from "./records.ts";
 type StorageDomain = Plugin.Context["storage"];
 type StorageValue = Parameters<StorageDomain["set"]>[1];
 
-interface TaskFields {
-  readonly task?: string;
-  readonly suggestion?: string;
-}
-
-export interface ObservationText extends TaskFields {
+export interface ObservationText {
   readonly observations: string;
   readonly observationTokens: number;
 }
@@ -51,14 +46,13 @@ export interface ReflectionCandidate extends ObservationText {
   };
 }
 
-export interface SectionInputs extends TaskFields {
+export interface SectionInputs {
   readonly chunks: readonly ChunkRecord[];
   readonly reflection?: ReflectionRecord;
 }
 
 interface Projection {
   readonly engine: EngineState<ChunkRecord>;
-  readonly hint: TaskFields;
   readonly section?: SectionInputs;
   readonly preparation?: PreparationRecord & { readonly published: boolean };
 }
@@ -82,7 +76,6 @@ export interface MemorySnapshot extends Projection {
 
 const EMPTY_PROJECTION: Projection = {
   engine: { ...EMPTY_STATE, buffered: [] },
-  hint: {},
   section: undefined,
   preparation: undefined,
 };
@@ -96,7 +89,7 @@ const EMPTY: MemorySnapshot = {
 };
 
 function foldData(state: Projection, record: DataRecord): Projection {
-  const { engine, hint, section } = state;
+  const { engine, section } = state;
   switch (record.kind) {
     case "unknown":
       return state;
@@ -117,7 +110,6 @@ function foldData(state: Projection, record: DataRecord): Projection {
       return {
         ...state,
         engine: applyBuffer(engine, record),
-        hint: { task: record.task || hint.task, suggestion: record.suggestion || hint.suggestion },
       };
     }
     case "discard":
@@ -133,12 +125,9 @@ function foldData(state: Projection, record: DataRecord): Projection {
             ? { ...state.preparation, published: true }
             : state.preparation,
         engine: applyActivation(engine, chunks, new Set(record.exempt)),
-        hint,
         section: {
           chunks: [...(section?.chunks ?? []), ...chunks],
           reflection: section?.reflection,
-          task: hint.task ?? section?.task,
-          suggestion: hint.suggestion ?? section?.suggestion,
         },
       };
     }
@@ -147,7 +136,6 @@ function foldData(state: Projection, record: DataRecord): Projection {
       const chunks = section?.chunks.filter(({ id }) => !folded.has(id)) ?? [];
       return {
         ...state,
-        hint: { task: record.task || hint.task, suggestion: record.suggestion || hint.suggestion },
         engine: {
           ...applyPrefixChange(engine, new Set(record.exempt)),
           observationTokens:
@@ -157,8 +145,6 @@ function foldData(state: Projection, record: DataRecord): Projection {
         section: {
           chunks,
           reflection: record,
-          task: record.task || section?.task,
-          suggestion: record.suggestion || section?.suggestion,
         },
       };
     }
@@ -394,8 +380,6 @@ function nextRecord(
       const { basis, ...text } = candidate;
       return {
         ...text,
-        task: text.task || undefined,
-        suggestion: text.suggestion || undefined,
         kind: "reflection",
         foldedChunkIds: [
           ...(snapshot.section?.reflection?.foldedChunkIds ?? []),

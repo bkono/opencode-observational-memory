@@ -1,9 +1,6 @@
 import { estimateTokenCount } from "tokenx";
 import type { ModelChain, ModelText } from "./models.ts";
-import {
-  composeObservationExtractors,
-  filterObserverExtractors,
-} from "./upstream/built-in-extractors.ts";
+import { composeObservationExtractors } from "./upstream/built-in-extractors.ts";
 import {
   buildObserverRequestMessage,
   buildObserverSystemPrompt,
@@ -16,19 +13,15 @@ export interface ObserveInput {
   readonly transcript: string;
   readonly active: string;
   readonly buffered: readonly string[];
-  readonly priorTask?: string;
-  readonly priorSuggestion?: string;
   readonly priorTitle?: string;
 }
 
 export type Observed = ModelText & { readonly title?: string };
 
 const PRIOR_TOKENS = 1_000;
-const EXTRACTORS = composeObservationExtractors({ threadTitle: true });
+const EXTRACTORS = composeObservationExtractors({ threadTitle: true, continuationHints: false });
 const HOST_INSTRUCTION =
   'Lines labelled "Host <type>" are injected by OpenCode, not written by the user. Observe what they tell the assistant, but skip repeated reminders and ephemeral guidance.';
-const CONTINUATION_INSTRUCTION =
-  "<current-task> and <suggested-response> describe the primary assistant's work for the user, never your observation work.";
 
 function priorObservations(input: ObserveInput): string {
   const active = input.active.trim();
@@ -45,19 +38,15 @@ export function createObserver(chain: ModelChain) {
       signal.throwIfAborted();
       await chain.refresh();
       signal.throwIfAborted();
-      const buffered = input.mode === "buffer";
-      const extractors = filterObserverExtractors(EXTRACTORS, buffered);
-      const instruction = buffered
-        ? HOST_INSTRUCTION
-        : `${HOST_INSTRUCTION}\n\n${CONTINUATION_INSTRUCTION}`;
-      const system = buildObserverSystemPrompt(false, instruction, true, extractors);
+      const instruction = input.priorTitle
+        ? `${HOST_INSTRUCTION}\n\nCurrent OpenCode session title: ${JSON.stringify(input.priorTitle)}.`
+        : HOST_INSTRUCTION;
+      const system = buildObserverSystemPrompt(false, instruction, true, EXTRACTORS);
       const prior = priorObservations(input);
       const wasTruncated = estimateTokenCount(prior) > PRIOR_TOKENS;
       const context = wasTruncated
         ? truncateObservationsToTokenBudget(prior, PRIOR_TOKENS, estimateTokenCount)
         : prior;
-      const priorTask = buffered ? undefined : input.priorTask;
-      const priorSuggestion = buffered ? undefined : input.priorSuggestion;
       const { content } = buildObserverRequestMessage(
         context,
         {
@@ -66,30 +55,20 @@ export function createObserver(chain: ModelChain) {
           ],
         },
         {
-          skipContinuationHints: buffered,
-          priorCurrentTask: priorTask,
-          priorSuggestedResponse: priorSuggestion,
-          priorThreadTitle: buffered ? undefined : input.priorTitle,
-          priorExtractedValues: {
-            "current-task": priorTask,
-            "suggested-response": priorSuggestion,
-            "thread-title": input.priorTitle,
-          },
+          skipContinuationHints: true,
           wasTruncated,
           includeThreadTitle: true,
-          extractors,
+          extractors: EXTRACTORS,
         },
       );
       const { value, model, attempts } = await chain.run(
         `${system}\n\n---\n\n${content.map(({ text }) => text).join("")}`,
         (text) => {
-          const parsed = parseObserverOutput(text, extractors);
+          const parsed = parseObserverOutput(text, EXTRACTORS);
           if (parsed.degenerate || !parsed.observations.trim()) return;
           return {
             observations: parsed.observations,
             observationTokens: estimateTokenCount(parsed.observations),
-            task: buffered ? undefined : parsed.currentTask,
-            suggestion: buffered ? undefined : parsed.suggestedContinuation,
             title: parsed.threadTitle,
           };
         },

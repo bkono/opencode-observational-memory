@@ -24,6 +24,7 @@ import { phase4, seeds } from "./phase4.mjs";
 import { laneModel, PHASE5, phase5, phase5Fixture, phase5Seed } from "./phase5.mjs";
 import { PHASE6, phase6, phase6Seed } from "./phase6.mjs";
 import { REFLECTION_LANES, reflectionLane, reflectionSeed } from "./reflection.mjs";
+import { STATE_LANES, stateLane } from "./state.mjs";
 
 const PRIMARY = { providerID: "openai", id: "gpt-6.1-sol" };
 const TERRA = "openai/gpt-6.1-terra#medium";
@@ -46,6 +47,7 @@ const ALL_LANES = [
   ...PHASE5,
   ...PHASE6,
   ...REFLECTION_LANES,
+  ...STATE_LANES,
 ];
 const { values } = parseArgs({
   options: {
@@ -158,6 +160,7 @@ async function startServer({ dir, project, config, traceFile, seedFile, lane, fa
         XDG_CACHE_HOME: path.join(dir, "cache"),
         XDG_STATE_HOME: path.join(dir, "state"),
         OPENCODE_CONFIG_DIR: config,
+        OPENCODE_DB: process.env.OPENCODE_DB,
         OPENCODE_CONFIG_PROJECT_DISABLE: "1",
         OPENCODE_DISABLE_CLAUDE_CODE: "1",
         OPENCODE_DISABLE_FILEWATCHER: "1",
@@ -247,7 +250,9 @@ async function run(lane) {
   writeFileSync(traceFile, "", { mode: 0o600 });
   const phaseFive = PHASE5.includes(lane);
   const reflection = REFLECTION_LANES.includes(lane);
-  const model = laneModel(lane, PRIMARY);
+  const state = STATE_LANES.includes(lane);
+  const model =
+    lane === "L19-claude" ? { providerID: "claude-agent", id: "haiku" } : laneModel(lane, PRIMARY);
   const observerCorpus = () =>
     seedInputs(values["seed-dir"] ?? path.join(base, "spikes/s5/run1/jobs")).input;
   const steps =
@@ -269,12 +274,17 @@ async function run(lane) {
     snapshots: false,
     compaction: compactionFixture?.compaction ?? { auto: false, background: false },
     warming: compactionFixture?.warming ?? false,
-    experimental: { full_codemode: false, ...(lane === "L8b" && { sqlite_fts: true }) },
+    experimental: {
+      full_codemode: false,
+      ...(lane === "L8b" && { sqlite_fts: true }),
+      ...(state && { todo: true }),
+    },
     tool_output: { max_bytes: 80_000, max_lines: 1_000 },
     permissions: [
       { action: "om_fixture", resource: "*", effect: "allow" },
       { action: "om_recall", resource: "*", effect: "allow" },
       { action: "subagent", resource: "*", effect: "allow" },
+      ...(state ? [{ action: "todowrite", resource: "*", effect: "allow" }] : []),
     ],
     plugins: [
       {
@@ -371,7 +381,9 @@ async function run(lane) {
       ({ event, ok, model, kind: use }) =>
         event === "generate" && ok && model === TERRA && use === kind;
     let result;
-    if (lane === "L2") {
+    if (state) {
+      result = await stateLane({ api, sessionID, traces, model, project });
+    } else if (lane === "L2") {
       await prompt("Reply with READY. No tools.");
       const generated = await until(realCall("reflect"), "real reflector response");
       await prompt("Reply with DONE. No tools.");
@@ -600,15 +612,15 @@ async function runBatch(batch) {
   );
 }
 const indexedLanes = [...lanes.entries()];
-const goalLane = lanes.indexOf("L15");
-if (goalLane === -1) {
-  await runBatch(indexedLanes);
-} else {
-  // L15 runs alone because another host on the shared data directory can pause its goal (F62).
-  await runBatch(indexedLanes.slice(0, goalLane));
-  await runBatch(indexedLanes.slice(goalLane, goalLane + 1));
-  await runBatch(indexedLanes.slice(goalLane + 1));
+let start = 0;
+for (const [i, lane] of indexedLanes) {
+  if (lane !== "L15" && !STATE_LANES.includes(lane)) continue;
+  // Another host on the shared data directory can pause an active goal (F62).
+  await runBatch(indexedLanes.slice(start, i));
+  await runBatch([[i, lane]]);
+  start = i + 1;
 }
+await runBatch(indexedLanes.slice(start));
 const hostAtEnd = hostLoad();
 for (const outcome of outcomes) {
   const dir = path.join(out, outcome.lane);

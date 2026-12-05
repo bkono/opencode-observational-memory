@@ -240,7 +240,7 @@ test.each([false, true])(
     });
     const kept = f.user("Retained request");
     if (survivingAnchor) await publish(f, "retained", [kept]);
-    const { hint } = await f.store.read(SID);
+    const { section } = await f.store.read(SID);
 
     f.advance(10);
     const boundary = f.user("Deleted request");
@@ -254,7 +254,6 @@ test.each([false, true])(
     work.resolve({
       observations: "Observation from the deleted request",
       observationTokens: 100,
-      task: "Deleted task",
     });
     await flushWork();
     installCheckpoint(f);
@@ -264,7 +263,7 @@ test.each([false, true])(
     expect
       .soft(records)
       .not.toContainEqual(expect.objectContaining({ kind: "chunk", anchor: tip }));
-    expect.soft((await f.store.read(SID)).hint.task).toBe(hint.task);
+    expect.soft((await f.store.read(SID)).section).toEqual(section);
     await f.dispose();
   },
 );

@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L11** (2026-11-30). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L12** (2026-12-05). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -45,8 +45,8 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B16 | Step order: skip buffering when band activation is possible, else maybe buffer; activate at ≥ B1; block at ≥ B4 unless backed off; then decide reflection. | `runtime.ts:359-391` | keep | H | `runtime.test.ts` |
 | B17 | Blocking observation: wait up to 60 s for in-flight buffering, activate everything ready, then observe the remaining read units in about 12k batches at safe boundaries, 4 in parallel. | `runtime.ts:834-896` | keep | H | `runtime.test.ts` |
 | B18 | Buffered observers see earlier buffered chunks (`combineObservationsForBuffering`). | commit `674934d` | keep | H | regression `:376` |
-| B19 | Prompts are exact per path. Buffered calls get no current-task or suggested-response extractors. Synchronous calls get the full extractor set plus prior blocks. | commit `c851956` | keep | H | regressions `:290`, `:300` |
-| B20 | The observer instruction labels host-injected messages and keeps its own job out of current-task. | `observer.ts:34-41`, `870db6d` | change: labels for OpenCode's synthetic, skill, inbox, background-result and shell messages | H | n/a |
+| B19 | Observer and reflector continuation metadata. | commit `c851956` | change: neither buffered nor synchronous calls request, carry forward, or use model-written task and response hints. | D17, L12 | regressions `:290`, `:300` |
+| B20 | The observer instruction labels host-injected messages and keeps its own job out of current-task. | `observer.ts:34-41`, `870db6d` | change: label OpenCode's host-injected rows. Task-specific guidance is retired with the extractor. | D17, L12 | n/a |
 | B21 | Pi `!cmd` bash entries are not observable and stay raw permanently. | `runtime.ts:566-584` | change: OpenCode shell messages are ordinary units and are observable. The Pi limit came from Pi's context-edit rules, which OpenCode lacks. | plan §6.1 | regression 1 |
 | B22 | Images go to observers whose model accepts images, up to 8 per call. | `observer.ts:27` | change: `generate.text` takes text only (F13), so images appear as placeholders naming mime and file. Revisit if S5 adopts the Effect path. | D7 | `parity.test.ts` |
 | B23 | Temporal markers: a reminder line goes before any user message that follows ≥ 10 minutes of silence, computed over the full history. The observer transcript shows the same line. | `runtime.ts:133-147,324-332` | keep | H | `parity.test.ts` |
@@ -66,17 +66,18 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
-| B30 | Memory is rendered as one OM block: context prompt, instructions, recall instructions, `<observations>` with groups and relative time, `<current-task>` and `<suggested-response>`. | `context.ts`, `runtime.ts:279-356` | keep content. change placement: the block goes in the first user message of the kept tail, with the continuation reminder (Pi used a system section). | D9 (behavioral A/B, plan §7.2) | `parity.test.ts:43,65` |
-| B31 | A continuation reminder goes immediately after the OM block whenever memory exists. | `runtime.ts:352-355` | keep | H | `parity.test.ts` |
+| B30 | Memory is rendered as one OM block with observations and continuation state. | `context.ts`, `runtime.ts:279-356` | change: replace the two model-written fields with read-only host state when needed (B69). Keep D9 message placement and the observation and recall instructions. | D9, D17, L12 | `parity.test.ts:43,65` |
+| B31 | A continuation reminder goes immediately after the OM block whenever memory exists. | `runtime.ts:352-355` | keep placement. Remove the instruction to follow a suggested response. | D17, L12 | `parity.test.ts` |
 | B32 | Units covered by activations are omitted from the request. | `runtime.ts:305-323` | change: the omission is request-local, recomputed every call from stored state, instead of Pi `context_edit` entries. An activation applies only after its record is stored. | D3, plan §6.2 | regression 6 |
 | B33 | The newest user request stays raw even after it is observed. Its omission waits until a newer request exists. | `runtime.ts:156-164`, `281e9c4` | keep except on a compaction turn. OpenCode renders the newest request as text inside the checkpoint. OM always returns a text `summary` with `metadata.keepID`, never `result.native`. | H, L10 | regression `:316`, S7 |
-| B34 | The prompt prefix changes only on activation, reflection, or a day rollover while memory exists. Between them every request is an append-only extension of the one before. | `runtime.ts:587-604,1106-1156` | keep | H | `prefix-signal.test.ts:96` (property) |
+| B34 | The prompt prefix changes on activation, reflection, or a day rollover while memory exists. | `runtime.ts:587-604,1106-1156` | change: a change to the rendered host state can also change the prefix. With stable projected host state, the append-only rule still holds. | D17, L12 | `prefix-signal.test.ts:96` (property) |
 | B35 | One run-start activation plus deferred edits changes the prefix on one request, not two. | `c5c0ffc`, `fb6d528` | keep | H | regression A2 |
 | B36 | At run start, activate on a provider change, on idle ≥ the cache TTL, or at ≥ B1, in that order. | `runtime.ts:617-673` | keep | H | `runtime.test.ts` P5, "provider change" |
 | B37 | The cache TTL is the model's prompt-cache lifetime, else Mastra's `activation-ttl.ts` table. Idle cache warming counts as activity. | `upstream/activation-ttl.ts:84-103`, `runtime.ts:532` | change: the TTL comes from OpenCode `model.cache.ttl`, else the table. Activity includes OpenCode warming requests OM shapes. | plan §6.5 | `runtime.test.ts` |
 | B38 | A `context:prefix` signal is emitted for pi-hashline-readmap's stale-mask gate. | `runtime.ts:482-492` | drop: no consumer in OpenCode | plan | `prefix-signal.test.ts` (the property in B34 is kept) |
 | B39 | Requests from OpenCode's own `generate` path (goal judge, cache warming) get the same projection. | n/a (Pi has no equivalent) | change: new | plan §6.4, F23 | new |
 | B40 | Messages that are not units (instruction updates, the goal reminder) are never omitted and keep their relative order. | n/a | change: new, OpenCode-specific | plan §6.3, F6 | new |
+| B69 | Read-only host state accompanies active observations. | n/a | change: show the active objective if OM omitted its only visible copy, the latest completed `todowrite` input if OM omitted its owner, and the running direct children by id, agent, and title. Leave out empty state. | D17, L12 | new |
 
 ## Models and failure handling
 
@@ -157,6 +158,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 - **L9** (2026-11-30, phase 5 lead): B56 prohibits activation on cancel, not buffering. Pi keeps completed observations in the buffer without publishing them under the cancelled compaction (P5-3).
 - **L10** (2026-11-30, phase 5 lead): L4a resolved. Use text checkpoints everywhere (P5-11). In [S7](../spike/s7-native/README.md), C1 to C3 and C5b replayed native windows on the writing model. C4 lost rows when OpenCode reused a background result. C6 showed Claude Agent flattening the request, and C7 looped with a different compaction model. In C5a, the destination provider could not replay the window and loaded the original raw history. Text avoids re-exposing raw history on provider switches.
 - **L11** (2026-11-30, phase 6 lead): B60 ships a TUI footer and RPC. The desktop pill is deferred, and iOS gets the RPC only. B62 ships `/om` and `/om observations` in the TUI. B63 keeps the RPC registered while disabled so it can report the pause (P6-2). B61 still forbids toasts and per-event notices.
+- **L12** (2026-12-05, Bryan): retire observer and reflector task and response hints (B19, B20, B30, B31). Add deterministic host state (B34, B69). B40 still preserves the original reminder. Old v1 records remain readable, and OM ignores the legacy fields.
 - **L4, original proposal.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.

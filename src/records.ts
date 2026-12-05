@@ -21,8 +21,6 @@ export type Envelope = z.infer<typeof envelope>;
 const observations = {
   observations: z.string(),
   observationTokens: z.number(),
-  task: z.string().optional(),
-  suggestion: z.string().optional(),
 };
 const chunk = envelope.extend({
   kind: z.literal("chunk"),

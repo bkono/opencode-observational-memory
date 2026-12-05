@@ -1,9 +1,6 @@
 import { estimateTokenCount } from "tokenx";
 import { type Attempt, ChainError, type ModelChain, type ModelText } from "./models.ts";
-import {
-  composeReflectionExtractors,
-  filterObserverExtractors,
-} from "./upstream/built-in-extractors.ts";
+import { composeReflectionExtractors } from "./upstream/built-in-extractors.ts";
 import {
   buildReflectorPrompt,
   buildReflectorSystemPrompt,
@@ -15,12 +12,10 @@ export interface ReflectInput {
   readonly mode: "buffer" | "sync";
   readonly observations: string;
   readonly targetTokens: number;
-  readonly priorTask?: string;
-  readonly priorSuggestion?: string;
 }
 
 const LEVELS = [1, 2, 3, 4] as const;
-const EXTRACTORS = composeReflectionExtractors({});
+const EXTRACTORS = composeReflectionExtractors({ continuationHints: false });
 
 export type Reflected = ModelText & { readonly level: (typeof LEVELS)[number] };
 
@@ -32,23 +27,11 @@ export function createReflector(chain: ModelChain) {
       signal.throwIfAborted();
       await chain.refresh();
       signal.throwIfAborted();
-      const buffered = input.mode === "buffer";
-      const extractors = filterObserverExtractors(EXTRACTORS, buffered);
-      const system = buildReflectorSystemPrompt(undefined, extractors);
-      const priors = buffered
-        ? undefined
-        : { "current-task": input.priorTask, "suggested-response": input.priorSuggestion };
+      const system = buildReflectorSystemPrompt(undefined, EXTRACTORS);
       const attempts: Attempt[] = [];
       let best: Omit<Reflected, "attempts"> | undefined;
       for (const level of LEVELS) {
-        const prompt = buildReflectorPrompt(
-          input.observations,
-          undefined,
-          level,
-          buffered,
-          extractors,
-          priors,
-        );
+        const prompt = buildReflectorPrompt(input.observations, undefined, level, true, EXTRACTORS);
         const result = await chain
           .run(`${system}\n\n---\n\n${prompt}`, (text) => text, signal)
           .catch((error: unknown) => {
@@ -57,7 +40,7 @@ export function createReflector(chain: ModelChain) {
               : error;
           });
         attempts.push(...result.attempts);
-        const parsed = parseReflectorOutput(result.value, input.observations, extractors);
+        const parsed = parseReflectorOutput(result.value, input.observations, EXTRACTORS);
         if (parsed.degenerate || !parsed.observations.trim()) {
           attempts.push({
             model: result.model,
@@ -67,14 +50,11 @@ export function createReflector(chain: ModelChain) {
           continue;
         }
         const observationTokens = estimateTokenCount(parsed.observations);
-        const task = parsed.extractedValues?.["current-task"];
         const output = {
           observations: parsed.observations,
           observationTokens,
           model: result.model,
           level,
-          task: !buffered && typeof task === "string" ? task.trim() || undefined : undefined,
-          suggestion: buffered ? undefined : parsed.suggestedContinuation,
         };
         if (validateCompression(observationTokens, input.targetTokens))
           return { ...output, attempts };
