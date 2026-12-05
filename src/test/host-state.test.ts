@@ -147,6 +147,56 @@ test("B34/B58/B69: day rollover records state once and restart restores that pub
   expect(restarted.store.records(SID).filter(({ kind }) => kind === "day")).toHaveLength(1);
 });
 
+test("B34/B69: a hook-only ID cannot anchor a rollover record", async () => {
+  const f = fixture();
+  const old = todoCall(f, { todos });
+  const { messages } = await activate(f, [old], "earlier");
+  f.advance(30 * MINUTE);
+  const unknown = {
+    role: "user",
+    id: "hook-only",
+    content: [text("Hook-only request")],
+  } satisfies RequestMessage;
+  const preview = await f.send({ messages: [...f.raw, unknown] });
+  expect(preview.messages[0]).toEqual(messages[0]);
+  expect(f.store.records(SID).filter(({ kind }) => kind === "day")).toHaveLength(0);
+  const anchor = f.user("Durable request");
+  await f.send();
+  expect(f.store.records(SID).at(-1)).toMatchObject({ kind: "day", anchor });
+});
+
+test("B39/B55/B69: checkpoint publication across midnight keeps goal and todo through day rollover", async () => {
+  const f = fixture({
+    host: { activeGoal: async () => "Verify & report" },
+    observer: {
+      available: () => true,
+      run: async () => ({ observations: "- Recorded earlier history", observationTokens: 100 }),
+    },
+  });
+  f.user(`${goal}\n${bulk(3_000)}`, "injected");
+  todoCall(f, { todos });
+  f.assistant(bulk(5_000));
+  f.user(bulk(2_100));
+  const result = await f.compact("state-checkpoint");
+  expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
+  f.finishCompaction("state-checkpoint", result?.metadata);
+  f.advance(30 * MINUTE);
+  f.user("Continue after midnight");
+  const preview = requestEvent(f.raw);
+  await f.generate(preview);
+  const published = (await f.send()).messages;
+  expect(preview.messages[0]).toEqual(published[0]);
+  expect(output(published)).toContain(goal);
+  expect(output(published)).toContain("Publish the result");
+  f.advance(24 * 60 * MINUTE);
+  expect(output((await f.send()).messages)).toContain("Publish the result");
+  expect(f.store.records(SID).at(-1)).toMatchObject({ kind: "day", hostState: { todos } });
+  todoCall(f, { todos: [] });
+  f.assistant();
+  f.advance(24 * 60 * MINUTE);
+  expect(output((await f.send()).messages)).not.toContain("Publish the result");
+});
+
 test("B69: a published reflection refreshes the snapshot from the current transcript", async () => {
   const f = fixture({
     reflector: {

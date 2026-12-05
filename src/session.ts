@@ -23,7 +23,6 @@ import {
   decideReflection,
   decideRunStart,
   decideStep,
-  type EngineState,
   exemptUnitIds,
   isBackedOff,
   omittedUnitIds,
@@ -56,6 +55,7 @@ import {
   type timeFormats,
 } from "./projection.ts";
 import type { RecallAccess, RecallSource } from "./recall.ts";
+import type { HostStateSnapshot } from "./records.ts";
 import type { Reflected, ReflectInput } from "./reflector.ts";
 import type { OmStatus } from "./status.ts";
 import {
@@ -336,11 +336,11 @@ export class Session {
         observedUnitIds: snapshot.engine.observedUnitIds,
         memo: new Map(this.tokens),
       });
+      const at = this.deps.clock();
       const match = matchingPreparation(snapshot, rows);
       const first = rows[0];
       if (match && first && transcript.units[0]?.visibleId === first.id)
-        snapshot = withPublication(snapshot, match, transcript.units);
-      const at = this.deps.clock();
+        snapshot = withPublication(snapshot, match, transcript.units, at);
       const { messages: shaped } = this.project(transcript, snapshot);
       this.lastShapedGenerate = { at, providerID: model.providerID, id: model.id };
       this.deps.traced(this.id, { event: "generate-shaped", ...this.lastShapedGenerate });
@@ -529,13 +529,19 @@ export class Session {
       let snapshot = await this.deps.store.read(this.id);
       const now = this.deps.clock();
       const day = this.deps.time.day;
+      const { anchor, seen } = this.boundary;
       if (
         snapshot.section &&
         day.format(now) > day.format(snapshot.section.at) &&
-        this.boundary.anchor &&
+        anchor &&
+        (snapshot.index.pos.has(anchor) || seen.some(([id]) => id === anchor)) &&
         !this.disposed
       ) {
-        const hostState = await this.captureState(transcript, snapshot.engine);
+        const hostState = await this.captureState(
+          transcript,
+          omittedUnitIds(snapshot.engine),
+          snapshot.section.hostState?.todos,
+        );
         snapshot = await this.commit({ kind: "day", hostState });
       }
       const output = this.project(transcript, snapshot);
@@ -554,12 +560,15 @@ export class Session {
     });
   }
 
-  private async captureState({ entries }: IndexedTranscript, engine: EngineState) {
-    const omitted = omittedUnitIds(engine);
+  private async captureState(
+    { entries }: IndexedTranscript,
+    omitted: ReadonlySet<string>,
+    previousTodos?: HostStateSnapshot["todos"],
+  ) {
     const goal = omittedGoalSource(entries, omitted)
       ? await this.deps.host.activeGoal(this.id).catch(() => undefined)
       : undefined;
-    return captureHostState(entries, omitted, this.deps.clock(), goal);
+    return captureHostState(entries, omitted, this.deps.clock(), goal, previousTodos);
   }
 
   private async publishIfCheckpointed(
@@ -826,6 +835,11 @@ export class Session {
             return [[id, type, created] satisfies IndexEntry];
           });
           const dropped = new Set(units.slice(0, units.indexOf(keep)).map(({ id }) => id));
+          const previousState = plan.prior
+            ? plan.prior.hostState
+            : plan.snapshot.section?.hostState;
+          const hostState = await this.captureState(plan.transcript, dropped, previousState?.todos);
+          if (signal.aborted) return;
           await this.commit(
             {
               kind: "prepare",
@@ -839,7 +853,7 @@ export class Session {
               base: first && (input.aliases.get(first) ?? first),
               mode: "text",
               kept,
-              hostState: captureHostState(plan.transcript.entries, dropped, this.deps.clock()),
+              hostState,
             },
             { anchor, seen: [...seen, ...indexed] },
           );
@@ -1080,10 +1094,11 @@ export class Session {
   ) {
     if (chunks.length === 0 || this.disposed) return;
     const { units } = transcript;
-    const { engine } = await this.deps.store.read(this.id);
+    const { engine, section } = await this.deps.store.read(this.id);
     const hostState = await this.captureState(
       transcript,
-      applyActivation(engine, chunks, exemptUnitIds(units)),
+      omittedUnitIds(applyActivation(engine, chunks, exemptUnitIds(units))),
+      section?.hostState?.todos,
     );
     return this.commit({
       kind: "activate",
@@ -1372,10 +1387,11 @@ export class Session {
   }
 
   private async publishReflection(candidate: ReflectionCandidate, transcript: IndexedTranscript) {
-    const { engine } = await this.deps.store.read(this.id);
+    const { engine, section } = await this.deps.store.read(this.id);
     const hostState = await this.captureState(
       transcript,
-      applyPrefixChange(engine, exemptUnitIds(transcript.units)),
+      omittedUnitIds(applyPrefixChange(engine, exemptUnitIds(transcript.units))),
+      section?.hostState?.todos,
     );
     await this.commit({ kind: "reflect", candidate, visibleUnits: transcript.units, hostState });
   }

@@ -3,6 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  CHILD_FINISHED,
   providerState,
   STATE_ACTIVATIONS,
   STATE_CHILD_TITLE,
@@ -32,6 +33,7 @@ async function claudeRequests(project) {
         const hashes = [...previous.slice(0, record.keep), ...record.tail];
         requests.set(record.id, hashes);
         captures.push({
+          time: record.timestamp,
           ...providerState({
             messages: hashes.map((hash) => blobs.get(hash)),
             system: shapes.get(record.shapeHash)?.system,
@@ -41,7 +43,7 @@ async function claudeRequests(project) {
       }
     }
   }
-  return captures;
+  return captures.sort((a, b) => a.time.localeCompare(b.time));
 }
 
 export async function stateLane({
@@ -97,7 +99,7 @@ export async function stateLane({
     await api("POST", `/api/experimental/session/${child}/wait`);
     const { time: finished } = await api("GET", childRoute);
     assert.ok(finished.idle >= running.busy, "Expected child execution to settle");
-    await send("The child has finished. Reply exactly STATE-CHILD-FINISHED. No tools.");
+    await send(`${CHILD_FINISHED}. Reply exactly DONE. No tools.`);
     await send(activation(STATE_ACTIVATIONS[1]));
     return await grade({ api, route, sessionID, traces, model, project });
   } finally {
@@ -150,21 +152,33 @@ async function grade({ api, route, sessionID, traces, model, project }) {
     model.providerID === "openai"
       ? entries
           .filter(({ event }) => event === "state-wire")
-          .map(({ counts, blocks }) => ({ counts, blocks, complete: true }))
+          .map(({ counts, blocks, childFinished }) => ({
+            counts,
+            blocks,
+            childFinished,
+            complete: true,
+          }))
       : await claudeRequests(project);
   const sameUserBlock = (blocks, prefix = projection.prefix) =>
     blocks?.length === 1 && blocks[0].role === "user" && blocks[0].prefix === prefix;
   const providerInput = requests.find(({ blocks, complete }) => complete && sameUserBlock(blocks));
-  const providerRefresh = requests.find(
+  const refreshIndex = requests.findIndex(
     ({ blocks, complete }) => complete && sameUserBlock(blocks, refreshed.prefix),
   );
+  const providerRefresh = requests[refreshIndex];
   assert.deepEqual(providerInput?.counts, projection.shaped);
   assert.deepEqual(providerRefresh?.counts, refreshed.shaped);
   assert.ok(
-    requests.some(
-      ({ blocks }, i) => sameUserBlock(blocks) && sameUserBlock(requests[i + 1]?.blocks),
-    ),
-    "The provider never reused the stable user block",
+    requests
+      .slice(0, refreshIndex)
+      .some(
+        ({ blocks, counts, childFinished }, i) =>
+          sameUserBlock(blocks) &&
+          counts.updated === 1 &&
+          childFinished &&
+          sameUserBlock(requests[i - 1]?.blocks),
+      ),
+    "No consecutive stable provider requests across the todo update and child completion",
   );
   return {
     model,

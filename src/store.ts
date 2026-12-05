@@ -325,9 +325,10 @@ export function withPublication(
   snapshot: MemorySnapshot,
   preparation: PreparationRecord,
   units: readonly UnitInput[],
+  at = preparation.at,
 ): MemorySnapshot {
   const record = nextRecord(snapshot, {
-    at: preparation.at,
+    at,
     anchor: preparation.keep,
     change: publicationChange(preparation, units),
   });

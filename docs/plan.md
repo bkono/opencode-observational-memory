@@ -298,7 +298,7 @@ Built from memory, visible messages, host state, and the local day. Same inputs 
 
 The first user message can include an OpenCode state snapshot (D17). OM captures it only when it activates observations, publishes a reflection, or rolls over to a new day. The prefix reuses the persisted snapshot between those boundaries. The native goal reminder passes through unchanged. OM copies the active goal only if the exact objective would otherwise be omitted, and the latest completed `todowrite` input only if OM omits its owner. A successful clear is an empty list. A timestamp marks the snapshot as historical, and later goal and todo messages supersede it.
 
-For a text checkpoint, OM captures the todo state that would be lost before `keepID` at preparation time. The host supplies its own goal reminder on the checkpoint. `generate` stays read-only and reuses the published prefix until the next primary hook records a rollover. If a host compaction has already hidden the original todo call, the plugin cannot recover it from the visible window at a later snapshot.
+For a text checkpoint, OM captures goal and todo state that would be lost before `keepID` at preparation time. The activation uses that snapshot when it publishes. A later boundary can carry its saved todo forward if the checkpoint hid the source, until a successful visible `todowrite` supplies a replacement or clear. `generate` stays read-only and reuses the published prefix until the next primary hook records a rollover. When it previews a prepared checkpoint, it uses the same local day as publication. A rollover waits for a stored history anchor so rewind and fork can replay it.
 
 ### 6.4 Lifecycle per `context` call
 

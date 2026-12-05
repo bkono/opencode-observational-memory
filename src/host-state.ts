@@ -4,7 +4,11 @@ import type { IndexedTranscript, RequestMessage } from "./units.ts";
 
 const TODO_INPUT = z.object({ todos: todoList });
 
-function latestOmittedTodos(entries: IndexedTranscript["entries"], omitted: ReadonlySet<string>) {
+function latestOmittedTodos(
+  entries: IndexedTranscript["entries"],
+  omitted: ReadonlySet<string>,
+  previous: HostStateSnapshot["todos"],
+) {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry?.kind !== "head" || entry.owner.role !== "assistant") continue;
@@ -20,6 +24,7 @@ function latestOmittedTodos(entries: IndexedTranscript["entries"], omitted: Read
     if (call?.type === "tool-call")
       return omitted.has(owner.id) ? TODO_INPUT.safeParse(call.input).data?.todos : undefined;
   }
+  return previous;
 }
 
 function hasObjective(message: RequestMessage, objective: string): boolean {
@@ -55,6 +60,7 @@ export function captureHostState(
   omitted: ReadonlySet<string>,
   at: number,
   activeGoal?: string,
+  previousTodos?: HostStateSnapshot["todos"],
 ): HostStateSnapshot | undefined {
   let goal: string | undefined;
   if (activeGoal !== undefined) {
@@ -68,7 +74,7 @@ export function captureHostState(
     );
     if (!retained && omittedGoalSource(entries, omitted, objective)) goal = activeGoal;
   }
-  const todos = latestOmittedTodos(entries, omitted);
+  const todos = latestOmittedTodos(entries, omitted, previousTodos);
   return goal !== undefined || todos
     ? { asOf: new Date(at).toISOString(), goal, todos }
     : undefined;
