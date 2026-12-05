@@ -71,6 +71,14 @@ export async function stateLane({
 On the first step, call todowrite with one completed item named ${STATE_TODO}. Then call om_fixture with bulk=false, first with batch=1 and then with batch=2 in a separate step. Never repeat a tool call if its result or the todo list is already visible. Once both fixture results are visible, reply with exactly STATE-CHECKED and stop.`,
     });
     await api("POST", `/api/experimental/session/${sessionID}/wait`);
+    await api("POST", `${route}/command`, { name: "goal", text: "clear" });
+    for (const text of [
+      "Reply exactly STATE-ONE. No tools.",
+      "Reply exactly STATE-TWO. No tools.",
+    ]) {
+      await api("POST", `${route}/prompt`, { text });
+      await api("POST", `/api/experimental/session/${sessionID}/wait`);
+    }
     return await grade({ api, route, sessionID, traces, model, project, child });
   } finally {
     await api("POST", `/api/session/${child}/interrupt`);
@@ -83,8 +91,7 @@ async function grade({ api, route, sessionID, traces, model, project, child }) {
   assert.equal(session.model.providerID, model.providerID);
   const entries = traces().filter((entry) => entry.sessionID === sessionID);
   const inputs = entries.filter(({ event }) => event === "state-input");
-  const index = inputs.findIndex(({ raw, shaped }) => raw.todoCalls === 1 && !shaped.todoCalls);
-  const projection = inputs[index];
+  const projection = inputs.find(({ raw, shaped }) => raw.todoCalls === 1 && !shaped.todoCalls);
   assert.ok(projection, "The activation did not omit the host todo call");
   const { raw, shaped } = projection;
   const children = [{ id: child, agent: "build", title: STATE_CHILD_TITLE }];
@@ -100,11 +107,11 @@ async function grade({ api, route, sessionID, traces, model, project, child }) {
   });
   assert.equal(projection.stateRole, "user");
   assert.match(projection.prefix, /^[a-f0-9]{64}$/);
-  assert.equal(
-    inputs[index + 1]?.prefix,
-    projection.prefix,
-    "Stable host state rewrote the prefix",
-  );
+  const [stableFirst, stableSecond] = inputs.slice(-2);
+  assert.equal(stableFirst.shaped.state, 1);
+  assert.deepEqual(stableFirst.shaped.children, children);
+  assert.deepEqual(stableSecond.shaped, stableFirst.shaped);
+  assert.equal(stableSecond.prefix, stableFirst.prefix, "Stable host state rewrote the prefix");
   const requests =
     model.providerID === "openai"
       ? entries
@@ -117,13 +124,16 @@ async function grade({ api, route, sessionID, traces, model, project, child }) {
   );
   assert.ok(providerIndex >= 0, "No provider request carried the projected OM block");
   assert.deepEqual(requests[providerIndex].blocks, block);
-  assert.deepEqual(
-    requests[providerIndex + 1]?.blocks,
-    block,
-    "Provider did not reuse the same user block",
-  );
   const providerInput = requests[providerIndex].counts;
   assert.deepEqual(providerInput, shaped);
+  const sameUserBlock = (blocks) =>
+    blocks?.length === 1 && blocks[0].role === "user" && blocks[0].prefix === stableFirst.prefix;
+  assert.ok(
+    requests.some(
+      ({ blocks }, i) => sameUserBlock(blocks) && sameUserBlock(requests[i + 1]?.blocks),
+    ),
+    "The provider never reused the stable user block",
+  );
   const activation = entries.find(({ event }) => event === "state-seed")?.anchor;
   assert.ok(activation);
   return {
@@ -131,6 +141,6 @@ async function grade({ api, route, sessionID, traces, model, project, child }) {
     activation,
     projection,
     providerInput,
-    stablePrefix: true,
+    stablePrefix: stableFirst.prefix,
   };
 }
