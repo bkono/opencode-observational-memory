@@ -2,24 +2,41 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { STATE_CHILD_TITLE, STATE_GOAL, STATE_TODO, stateCounts } from "./state-input.ts";
+import { providerState, STATE_CHILD_TITLE, STATE_GOAL, STATE_TODO } from "./state-input.ts";
 
 export const STATE_LANES = ["L19-openai", "L19-claude"];
 
 async function claudeRequests(project) {
   const directory = join(homedir(), ".claude", "projects", project.replace(/[^a-zA-Z0-9-]/g, "-"));
-  const counts = [];
+  const captures = [];
   for (const file of await readdir(directory)) {
     if (!file.endsWith(".jsonl")) continue;
+    const blobs = new Map();
+    const shapes = new Map();
+    const requests = new Map();
     const lines = (await readFile(join(directory, file), "utf8")).trimEnd().split("\n");
     for (const line of lines) {
-      const { type, message } = JSON.parse(line);
-      if (type !== "api-request-blob") continue;
-      const value = stateCounts(message);
-      if (value.state) counts.push(value);
+      const record = JSON.parse(line);
+      if (record.type === "api-request-blob") blobs.set(record.hash, record.message);
+      else if (record.type === "api-request-shape") shapes.set(record.shapeHash, record.shape);
+      else if (record.type === "api-request") {
+        const previous = record.base ? requests.get(record.base) : [];
+        assert.ok(previous && previous.length >= record.keep, "Missing Claude request base");
+        const hashes = [...previous.slice(0, record.keep), ...record.tail];
+        requests.set(record.id, hashes);
+        captures.push(
+          providerState({
+            messages: hashes.map((hash) => {
+              assert.ok(blobs.has(hash), "Missing Claude request message");
+              return blobs.get(hash);
+            }),
+            system: shapes.get(record.shapeHash)?.system,
+          }),
+        );
+      }
     }
   }
-  return counts;
+  return captures;
 }
 
 export async function stateLane({
@@ -70,6 +87,7 @@ async function grade({ api, route, sessionID, traces, model, project, child }) {
   const projection = inputs[index];
   assert.ok(projection, "The activation did not omit the host todo call");
   const { raw, shaped } = projection;
+  const children = [{ id: child, agent: "build", title: STATE_CHILD_TITLE }];
   assert.equal(raw.goals, 1);
   assert.equal(raw.todos, 1);
   assert.deepEqual(shaped, {
@@ -78,7 +96,7 @@ async function grade({ api, route, sessionID, traces, model, project, child }) {
     todoCalls: 0,
     state: 1,
     oldHints: 0,
-    children: [child],
+    children,
   });
   assert.equal(projection.stateRole, "user");
   assert.match(projection.prefix, /^[a-f0-9]{64}$/);
@@ -89,18 +107,23 @@ async function grade({ api, route, sessionID, traces, model, project, child }) {
   );
   const requests =
     model.providerID === "openai"
-      ? entries.filter(({ event }) => event === "state-wire").map(({ counts }) => counts)
+      ? entries
+          .filter(({ event }) => event === "state-wire")
+          .map(({ counts, blocks }) => ({ counts, blocks }))
       : await claudeRequests(project);
-  const providerInput = requests.find(
-    ({ goals, todos, state, oldHints, children }) =>
-      goals === 1 &&
-      todos === 1 &&
-      state === 1 &&
-      oldHints === 0 &&
-      children.length === 1 &&
-      children[0] === child,
+  const block = [{ role: "user", prefix: projection.prefix }];
+  const providerIndex = requests.findIndex(
+    ({ blocks }) => blocks.length === 1 && blocks[0].prefix === projection.prefix,
   );
-  assert.ok(providerInput, "No provider request carried one copy of projected state");
+  assert.ok(providerIndex >= 0, "No provider request carried the projected OM block");
+  assert.deepEqual(requests[providerIndex].blocks, block);
+  assert.deepEqual(
+    requests[providerIndex + 1]?.blocks,
+    block,
+    "Provider did not reuse the same user block",
+  );
+  const providerInput = requests[providerIndex].counts;
+  assert.deepEqual(providerInput, shaped);
   const activation = entries.find(({ event }) => event === "state-seed")?.anchor;
   assert.ok(activation);
   return {

@@ -13,7 +13,7 @@ import type { OM_RPC } from "../../../src/rpc.ts";
 import { statusSchema } from "../../../src/status.ts";
 import { createStore, type IndexEntry } from "../../../src/store.ts";
 import { indexTranscript, type RequestMessage, transcriptTape } from "../../../src/units.ts";
-import { stateCounts } from "./state-input.ts";
+import { providerState, stateCounts } from "./state-input.ts";
 
 const TOOL = "om_fixture";
 const CITIES = ["Bergen", "Lima", "Kyoto", "Dakar", "Tallinn", "Hobart"];
@@ -112,12 +112,12 @@ export default {
         emit({
           event: "state-wire",
           sessionID,
-          counts: stateCounts(JSON.parse(await request.clone().text())),
+          ...providerState(JSON.parse(await request.clone().text())),
         });
       });
       await ctx.session.hook("experimental.ws.send", ({ sessionID, kind, frame }) => {
         if (kind !== "primary") return;
-        emit({ event: "state-wire", sessionID, counts: stateCounts(JSON.parse(frame)) });
+        emit({ event: "state-wire", sessionID, ...providerState(JSON.parse(frame)) });
       });
     }
     const events = new AbortController();

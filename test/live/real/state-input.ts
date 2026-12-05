@@ -29,14 +29,57 @@ export function stateCounts(input: unknown) {
   visit(input);
   const text = strings.join("\n");
   const count = (pattern: RegExp) => [...text.matchAll(pattern)].length;
+  const children = [...text.matchAll(/<host-state>\n([\s\S]*?)\n<\/host-state>/g)].flatMap(
+    ([, body]) => {
+      const json = body?.split("\n").at(-1);
+      if (!json?.startsWith("{")) return [];
+      const fields: unknown = JSON.parse(json);
+      if (!fields || typeof fields !== "object" || !("runningChildren" in fields)) return [];
+      if (!Array.isArray(fields.runningChildren)) throw new Error("Invalid runningChildren");
+      const list: unknown[] = fields.runningChildren;
+      return list;
+    },
+  );
   return {
     goals: count(/<untrusted_objective>\nP1_STATE_GOAL\b/g),
     todos: structuredTodos + count(/"content":"P1_STATE_TODO","status":"completed"/g),
     todoCalls,
     state: count(/<host-state>/g),
     oldHints: count(/<(?:current-task|suggested-response)>/g),
-    children: [
-      ...text.matchAll(/"id":"(ses[^"]+)","agent":"build","title":"OM state running child"/g),
-    ].map((match) => match[1]),
+    children,
   };
 }
+
+export function providerState(input: unknown) {
+  const blocks: { role: string; prefix: string }[] = [];
+  function visit(node: unknown) {
+    if (!node || typeof node !== "object") return;
+    if ("role" in node && typeof node.role === "string" && "content" in node) {
+      const content =
+        typeof node.content === "string"
+          ? node.content
+          : Array.isArray(node.content)
+            ? node.content
+                .flatMap((part: unknown) =>
+                  part &&
+                  typeof part === "object" &&
+                  "text" in part &&
+                  typeof part.text === "string"
+                    ? [part.text]
+                    : [],
+                )
+                .join("")
+            : "";
+      for (const [block] of content.matchAll(
+        /<observational-memory>[\s\S]*?<\/observational-memory>/g,
+      ))
+        blocks.push({ role: node.role, prefix: createHash("sha256").update(block).digest("hex") });
+      return;
+    }
+    for (const value of Object.values(node)) visit(value);
+  }
+  visit(input);
+  return { counts: stateCounts(input), blocks };
+}
+
+import { createHash } from "node:crypto";
