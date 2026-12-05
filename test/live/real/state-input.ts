@@ -4,7 +4,6 @@ export const STATE_GOAL = "P1_STATE_GOAL";
 export const STATE_TODO = "P1_STATE_TODO";
 export const UPDATED_TODO = "P1_UPDATED_TODO";
 export const STATE_CHILD_TITLE = "OM state running child";
-export const CHILD_FINISHED = "P1_CHILD_FINISHED";
 export const STATE_ACTIVATIONS = ["P1_ACTIVATE_FIRST", "P1_ACTIVATE_SECOND"] as const;
 
 export function stateCounts(input: unknown) {
@@ -63,7 +62,6 @@ export function stateCounts(input: unknown) {
 
 export function providerState(input: unknown) {
   const blocks: { role: string; prefix: string }[] = [];
-  let childFinished = false;
   function visit(node: unknown) {
     if (!node || typeof node !== "object") return;
     if ("role" in node && typeof node.role === "string" && "content" in node) {
@@ -82,7 +80,6 @@ export function providerState(input: unknown) {
                 )
                 .join("")
             : "";
-      if (node.role === "user" && content.includes(CHILD_FINISHED)) childFinished = true;
       for (const [block] of content.matchAll(
         /<observational-memory>[\s\S]*?<\/observational-memory>/g,
       ))
@@ -92,5 +89,5 @@ export function providerState(input: unknown) {
     for (const value of Object.values(node)) visit(value);
   }
   visit(input);
-  return { counts: stateCounts(input), blocks, childFinished };
+  return { counts: stateCounts(input), blocks };
 }

@@ -3,7 +3,6 @@ import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  CHILD_FINISHED,
   providerState,
   STATE_ACTIVATIONS,
   STATE_CHILD_TITLE,
@@ -33,7 +32,7 @@ async function claudeRequests(project) {
         const hashes = [...previous.slice(0, record.keep), ...record.tail];
         requests.set(record.id, hashes);
         captures.push({
-          time: record.timestamp,
+          at: Date.parse(record.timestamp),
           ...providerState({
             messages: hashes.map((hash) => blobs.get(hash)),
             system: shapes.get(record.shapeHash)?.system,
@@ -43,7 +42,7 @@ async function claudeRequests(project) {
       }
     }
   }
-  return captures.sort((a, b) => a.time.localeCompare(b.time));
+  return captures.sort((a, b) => a.at - b.at);
 }
 
 export async function stateLane({
@@ -84,9 +83,10 @@ export async function stateLane({
     });
     await wait();
     await api("POST", `${route}/command`, { name: "goal", text: "clear" });
-    const activation = (marker) =>
-      `${marker}. Reply exactly CHECKPOINT. Do not call tools. Ignore this padding:\n${"state context ".repeat(1_800)}`;
-    await send(activation(STATE_ACTIVATIONS[0]));
+    const reply = "All previous actions are finished. Only reply CHECKPOINT. Do not call tools.";
+    await send(
+      `${STATE_ACTIVATIONS[0]}. ${reply}\nIgnore this padding:\n${"state context ".repeat(900)}`,
+    );
     const { time: running } = await api("GET", childRoute);
     assert.ok(
       running.busy > (running.idle ?? 0),
@@ -99,15 +99,15 @@ export async function stateLane({
     await api("POST", `/api/experimental/session/${child}/wait`);
     const { time: finished } = await api("GET", childRoute);
     assert.ok(finished.idle >= running.busy, "Expected child execution to settle");
-    await send(`${CHILD_FINISHED}. Reply exactly DONE. No tools.`);
-    await send(activation(STATE_ACTIVATIONS[1]));
-    return await grade({ api, route, sessionID, traces, model, project });
+    await send("The child has finished. Reply exactly DONE. No tools.");
+    await send(`${STATE_ACTIVATIONS[1]}. ${reply}`);
+    return await grade({ api, route, sessionID, traces, model, project, settledAt: finished.idle });
   } finally {
     await api("POST", `${childRoute}/interrupt`);
   }
 }
 
-async function grade({ api, route, sessionID, traces, model, project }) {
+async function grade({ api, route, sessionID, traces, model, project, settledAt }) {
   const session = await api("GET", route);
   assert.equal(session.outcome, "succeeded");
   assert.equal(session.model.providerID, model.providerID);
@@ -152,10 +152,10 @@ async function grade({ api, route, sessionID, traces, model, project }) {
     model.providerID === "openai"
       ? entries
           .filter(({ event }) => event === "state-wire")
-          .map(({ counts, blocks, childFinished }) => ({
+          .map(({ counts, blocks, at }) => ({
             counts,
             blocks,
-            childFinished,
+            at,
             complete: true,
           }))
       : await claudeRequests(project);
@@ -172,10 +172,11 @@ async function grade({ api, route, sessionID, traces, model, project }) {
     requests
       .slice(0, refreshIndex)
       .some(
-        ({ blocks, counts, childFinished }, i) =>
+        ({ blocks, counts, at }, i) =>
           sameUserBlock(blocks) &&
           counts.updated === 1 &&
-          childFinished &&
+          at >= settledAt &&
+          requests[i - 1]?.at < settledAt &&
           sameUserBlock(requests[i - 1]?.blocks),
       ),
     "No consecutive stable provider requests across the todo update and child completion",

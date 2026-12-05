@@ -112,12 +112,18 @@ export default {
         emit({
           event: "state-wire",
           sessionID,
+          at: Date.now(),
           ...providerState(JSON.parse(await request.clone().text())),
         });
       });
       await ctx.session.hook("experimental.ws.send", ({ sessionID, kind, frame }) => {
         if (kind !== "primary") return;
-        emit({ event: "state-wire", sessionID, ...providerState(JSON.parse(frame)) });
+        emit({
+          event: "state-wire",
+          sessionID,
+          at: Date.now(),
+          ...providerState(JSON.parse(frame)),
+        });
       });
     }
     const events = new AbortController();

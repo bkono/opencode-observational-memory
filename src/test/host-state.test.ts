@@ -166,8 +166,9 @@ test("B34/B69: a hook-only ID cannot anchor a rollover record", async () => {
 });
 
 test("B39/B55/B69: checkpoint publication across midnight keeps goal and todo through day rollover", async () => {
+  let objective = "Verify & report";
   const f = fixture({
-    host: { activeGoal: async () => "Verify & report" },
+    host: { activeGoal: async () => objective },
     observer: {
       available: () => true,
       run: async () => ({ observations: "- Recorded earlier history", observationTokens: 100 }),
@@ -189,12 +190,20 @@ test("B39/B55/B69: checkpoint publication across midnight keeps goal and todo th
   expect(output(published)).toContain(goal);
   expect(output(published)).toContain("Publish the result");
   f.advance(24 * 60 * MINUTE);
-  expect(output((await f.send()).messages)).toContain("Publish the result");
-  expect(f.store.records(SID).at(-1)).toMatchObject({ kind: "day", hostState: { todos } });
+  const rollover = output((await f.send()).messages);
+  expect(rollover).toContain(goal);
+  expect(rollover).toContain("Publish the result");
+  expect(f.store.records(SID).at(-1)).toMatchObject({
+    kind: "day",
+    hostState: { goal: objective, todos },
+  });
+  objective = "New objective";
   todoCall(f, { todos: [] });
   f.assistant();
   f.advance(24 * 60 * MINUTE);
-  expect(output((await f.send()).messages)).not.toContain("Publish the result");
+  expect(output((await f.send()).messages)).not.toMatch(
+    /Publish the result|Verify &amp; report|New objective/,
+  );
 });
 
 test("B69: a published reflection refreshes the snapshot from the current transcript", async () => {

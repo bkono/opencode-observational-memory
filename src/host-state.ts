@@ -60,7 +60,7 @@ export function captureHostState(
   omitted: ReadonlySet<string>,
   at: number,
   activeGoal?: string,
-  previousTodos?: HostStateSnapshot["todos"],
+  previous?: HostStateSnapshot,
 ): HostStateSnapshot | undefined {
   let goal: string | undefined;
   if (activeGoal !== undefined) {
@@ -72,9 +72,13 @@ export function captureHostState(
           !omitted.has(entry.owner.id) &&
           hasObjective(entry.owner.message, objective)),
     );
-    if (!retained && omittedGoalSource(entries, omitted, objective)) goal = activeGoal;
+    if (
+      !retained &&
+      (previous?.goal === activeGoal || omittedGoalSource(entries, omitted, objective))
+    )
+      goal = activeGoal;
   }
-  const todos = latestOmittedTodos(entries, omitted, previousTodos);
+  const todos = latestOmittedTodos(entries, omitted, previous?.todos);
   return goal !== undefined || todos
     ? { asOf: new Date(at).toISOString(), goal, todos }
     : undefined;

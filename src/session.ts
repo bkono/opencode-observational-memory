@@ -540,7 +540,7 @@ export class Session {
         const hostState = await this.captureState(
           transcript,
           omittedUnitIds(snapshot.engine),
-          snapshot.section.hostState?.todos,
+          snapshot.section.hostState,
         );
         snapshot = await this.commit({ kind: "day", hostState });
       }
@@ -563,12 +563,12 @@ export class Session {
   private async captureState(
     { entries }: IndexedTranscript,
     omitted: ReadonlySet<string>,
-    previousTodos?: HostStateSnapshot["todos"],
+    previous?: HostStateSnapshot,
   ) {
-    const goal = omittedGoalSource(entries, omitted)
+    const goal = previous?.goal !== undefined || omittedGoalSource(entries, omitted)
       ? await this.deps.host.activeGoal(this.id).catch(() => undefined)
       : undefined;
-    return captureHostState(entries, omitted, this.deps.clock(), goal, previousTodos);
+    return captureHostState(entries, omitted, this.deps.clock(), goal, previous);
   }
 
   private async publishIfCheckpointed(
@@ -838,7 +838,7 @@ export class Session {
           const previousState = plan.prior
             ? plan.prior.hostState
             : plan.snapshot.section?.hostState;
-          const hostState = await this.captureState(plan.transcript, dropped, previousState?.todos);
+          const hostState = await this.captureState(plan.transcript, dropped, previousState);
           if (signal.aborted) return;
           await this.commit(
             {
@@ -1098,7 +1098,7 @@ export class Session {
     const hostState = await this.captureState(
       transcript,
       omittedUnitIds(applyActivation(engine, chunks, exemptUnitIds(units))),
-      section?.hostState?.todos,
+      section?.hostState,
     );
     return this.commit({
       kind: "activate",
@@ -1391,7 +1391,7 @@ export class Session {
     const hostState = await this.captureState(
       transcript,
       omittedUnitIds(applyPrefixChange(engine, exemptUnitIds(transcript.units))),
-      section?.hostState?.todos,
+      section?.hostState,
     );
     await this.commit({ kind: "reflect", candidate, visibleUnits: transcript.units, hostState });
   }
