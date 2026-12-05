@@ -565,9 +565,10 @@ export class Session {
     omitted: ReadonlySet<string>,
     previous?: HostStateSnapshot,
   ) {
-    const goal = previous?.goal !== undefined || omittedGoalSource(entries, omitted)
-      ? await this.deps.host.activeGoal(this.id).catch(() => undefined)
-      : undefined;
+    const goal =
+      previous?.goal !== undefined || omittedGoalSource(entries, omitted)
+        ? await this.deps.host.activeGoal(this.id).catch(() => undefined)
+        : undefined;
     return captureHostState(entries, omitted, this.deps.clock(), goal, previous);
   }
 
