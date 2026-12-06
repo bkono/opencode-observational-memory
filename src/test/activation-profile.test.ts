@@ -1,0 +1,176 @@
+import type { SessionContext } from "@opencode/plugin/promise/session";
+import { estimateTokenCount } from "tokenx";
+import { expect, test } from "vitest";
+import { activationProfiles } from "../activation-config.ts";
+import {
+  decideProfileStep,
+  OBSERVER_BATCH_TOKENS,
+  planProfileBlocking,
+  safetyBudget,
+  THRESHOLDS,
+} from "../engine/index.ts";
+import type { ObserveInput } from "../observer.ts";
+import { bulk, fixture, flushWork, MODEL, SID } from "./context-fixtures.ts";
+import { assistant, chunk, OPEN, read, user, withState } from "./engine-fixtures.ts";
+
+const profile = { pendingTokens: 100_000, atWakeOnly: true };
+const wake = { now: 2, lastActivityAt: 1, cacheTtlMs: 100 };
+
+test("B70: only configured agent names receive a valid higher threshold or wake-only mode", () => {
+  const overrides = activationProfiles({
+    leader: profile,
+    builder: { atWakeOnly: true },
+    ordinary: {},
+    invalid: { pendingTokens: 10 },
+  });
+  expect([...overrides]).toEqual([
+    ["leader", profile],
+    ["builder", { pendingTokens: 30_000, atWakeOnly: true }],
+  ]);
+  expect(overrides.get("constructor")).toBeUndefined();
+});
+
+test("B70: wake-only waits for the execution boundary after crossing the threshold", () => {
+  const units = read(assistant("history", 104_000), user("wake", 2_500));
+  const ready = chunk("ready", ["history"], 104_000);
+  const state = withState({ buffered: [ready] });
+  const decide = (run: typeof wake | undefined, atWakeOnly = true, budget = Infinity) =>
+    decideProfileStep(units, state, OPEN, { ...profile, atWakeOnly }, run, budget);
+  expect(decide(undefined)).toEqual([{ kind: "reflect", publish: false }]);
+  expect(decide(wake)).toEqual([
+    { kind: "activate", chunks: [ready], trigger: "threshold" },
+    { kind: "reflect", publish: true },
+  ]);
+  expect(decide(undefined, false)[0]).toMatchObject({ kind: "activate", trigger: "threshold" });
+  expect(decide(undefined, true, safetyBudget(128_000, 0))[0]).toMatchObject({ kind: "block" });
+  expect(
+    decideProfileStep(
+      units,
+      state,
+      { ...OPEN, blockBackedOff: true },
+      profile,
+      undefined,
+      100_000,
+    )[0],
+  ).toMatchObject({ kind: "activate", trigger: "block", chunks: [ready] });
+});
+
+test("B2/B4/B70: deferral keeps buffering even with a large covered backlog, and bounds blocking backlog batches", () => {
+  const buffered = chunk("buffered", ["history"], 87_000);
+  const state = withState({ buffered: [buffered] });
+  const history = assistant("history", 87_000);
+  const units = read(history, assistant("a", 7_000), assistant("b", 7_000), user("tip", 4_000));
+  expect(decideProfileStep(units, state, OPEN, profile, undefined, Infinity)[0]).toMatchObject({
+    kind: "buffer",
+    units: [{ id: "a" }],
+    bounded: true,
+  });
+  const backlog = read(history, ...Array.from({ length: 12 }, (_, i) => assistant(`a${i}`, 6_000)));
+  expect(decideProfileStep(backlog, state, OPEN, profile, undefined, Infinity)[0]).toMatchObject({
+    kind: "block",
+  });
+  const block = planProfileBlocking(backlog, state, true, Infinity);
+  expect(block.activate).toEqual([]);
+  expect(block.publish).toBe(false);
+  expect(block.batches).toHaveLength(6);
+  expect(
+    block.batches.every(
+      (batch) => batch.reduce((sum, unit) => sum + unit.tokens, 0) <= OBSERVER_BATCH_TOKENS,
+    ),
+  ).toBe(true);
+  expect(planProfileBlocking(backlog, state, true, 110_000)).toMatchObject({
+    activate: [buffered],
+    publish: false,
+  });
+});
+
+test("B36/B70: actual agent switch and mid-execution injections do not manufacture a wake", async () => {
+  let busy = 0;
+  let idle = 0;
+  const f = fixture({
+    profiles: new Map([["coordinator", { pendingTokens: 30_000, atWakeOnly: true }]]),
+    host: { executionTime: async () => ({ busy, idle }) },
+  });
+  const asCoordinator = { agent: "coordinator" as SessionContext["agent"] };
+  f.user("Start with the default agent");
+  busy = f.now;
+  await f.send();
+  f.advance(10);
+  const buffered = f.assistant(bulk(35_000));
+  await f.buffer("large", [buffered], 35_000);
+  const inRun = f.user("Delivered during the same execution", "injected");
+  expect((await f.send(asCoordinator)).messages.some(({ id }) => id === buffered)).toBe(true);
+  f.advance(20);
+  f.assistant("Finish this run");
+  idle = f.now;
+  f.advance(10);
+  busy = f.now;
+  f.user("Background result after idle", "injected");
+  const activated = await f.send(asCoordinator);
+  expect(activated.messages.some(({ id }) => id === buffered)).toBe(false);
+  const count = () => f.store.records(SID).filter(({ kind }) => kind === "activation").length;
+  expect(count()).toBe(1);
+  await f.send(asCoordinator);
+  expect(count()).toBe(1);
+  expect(activated.messages.some(({ id }) => id === inRun)).toBe(true);
+  expect((await f.status(SID)).threshold).toBe(30_000);
+});
+
+test("B25/B70: a held reflection waits for a wake without delaying observation", async () => {
+  let busy = 0;
+  let idle = 0;
+  const f = fixture({
+    profiles: new Map([["build", profile]]),
+    host: { executionTime: async () => ({ busy, idle }) },
+    reflector: {
+      available: () => true,
+      run: async () => ({ observations: "- Reflected", observationTokens: 500 }),
+    },
+  });
+  busy = f.now;
+  f.user();
+  const old = f.assistant();
+  await f.buffer("old", [old], 100, THRESHOLDS.reflectionTokens);
+  await f.store.commit({
+    sessionId: SID,
+    at: f.now,
+    anchor: old,
+    change: { kind: "activate", chunkIds: ["old"], trigger: "threshold", visibleUnits: [] },
+  });
+  await f.send();
+  await flushWork();
+  expect(f.store.records(SID).some(({ kind }) => kind === "reflection")).toBe(false);
+  f.user("Another item in the same busy period", "injected");
+  await f.send();
+  expect(f.store.records(SID).some(({ kind }) => kind === "reflection")).toBe(false);
+  f.advance(20);
+  idle = f.now;
+  f.advance(10);
+  busy = f.now;
+  f.user("Wake", "injected");
+  await f.send({ model: MODEL });
+  expect((await f.status(SID)).threshold).toBe(100_000);
+  expect(f.store.records(SID).some(({ kind }) => kind === "reflection")).toBe(true);
+});
+
+test("B7/B70: serialized observer inputs stay bounded when one oversized unit reaches the backlog backstop", async () => {
+  const requests: ObserveInput[] = [];
+  const f = fixture({
+    profiles: new Map([["build", profile]]),
+    observer: {
+      available: () => true,
+      run: async (request) => {
+        requests.push(request);
+        return { observations: "- Observed the oversized unit", observationTokens: 30 };
+      },
+    },
+  });
+  f.user(bulk(71_000));
+  f.assistant();
+  const result = await f.send();
+  expect(requests).toHaveLength(2);
+  for (const { transcript } of requests)
+    expect(estimateTokenCount(transcript)).toBeLessThanOrEqual(OBSERVER_BATCH_TOKENS);
+  expect(result.messages[0]?.id).toBe(f.raw[0]?.id);
+  expect((await f.store.read(SID)).engine.buffered).toHaveLength(2);
+});

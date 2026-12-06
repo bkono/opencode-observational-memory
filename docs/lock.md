@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L12** (2026-12-05). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L13** (2026-12-05). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -22,7 +22,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 
 | # | Behavior | Pi source | Decision | Ref | Pi pin |
 |---|---|---|---|---|---|
-| B1 | Activation threshold: 30,000 pending message tokens. | `src/config.ts:14-83`, `engine.ts:103,112` | keep | H | `units.test.ts:76` |
+| B1 | Default activation threshold: 30,000 pending message tokens. | `src/config.ts:14-83`, `engine.ts:103,112` | keep by default. Configured agents can raise the activation threshold (B70). | H, D18 | `units.test.ts:76` |
 | B2 | Buffer interval 6,000 tokens (1/5 of B1), halving to 3,000 once pending ≥ B1 − 1.1 × interval. | `engine.ts:129-138` | keep | H | `units.test.ts:211` |
 | B3 | Activation keeps a ~2,000-token raw tail (Mastra projected-removal math). | `engine.ts:188-225` | keep | H | `units.test.ts:231` |
 | B4 | Observation blocking backstop at 60,000 (2 × B1). | `engine.ts:114` | keep | H | `runtime.test.ts` "blocks only at blockAfter" |
@@ -78,6 +78,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B39 | Requests from OpenCode's own `generate` path (goal judge, cache warming) get the same projection. | n/a (Pi has no equivalent) | change: new | plan §6.4, F23 | new |
 | B40 | Messages that are not units (instruction updates, the goal reminder) are never omitted and keep their relative order. | n/a | change: new, OpenCode-specific | plan §6.3, F6 | new |
 | B69 | A read-only host snapshot accompanies active observations. | n/a | change: at activation, reflection, and day rollover, snapshot the active objective if OM omitted its only visible copy and the latest completed `todowrite` input if OM omitted its owner. Persist the snapshot at that boundary and label it as historical. Later goal and todo messages supersede it. Leave out empty state and child sessions. | D17, L12 | new |
+| B70 | A primary agent can override when ready observations replace raw history. | n/a | change: use the matching request agent's optional higher threshold, and optionally apply B36 only on the first primary request of a new host execution. Background work keeps the Mastra cadence. For a configured agent, the 60k observation backstop applies to unbuffered backlog. Near the model limit, publish even mid-run to preserve input room. | D18, L13 | new |
 
 ## Models and failure handling
 
@@ -159,6 +160,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 - **L10** (2026-11-30, phase 5 lead): L4a resolved. Use text checkpoints everywhere (P5-11). In [S7](../spike/s7-native/README.md), C1 to C3 and C5b replayed native windows on the writing model. C4 lost rows when OpenCode reused a background result. C6 showed Claude Agent flattening the request, and C7 looped with a different compaction model. In C5a, the destination provider could not replay the window and loaded the original raw history. Text avoids re-exposing raw history on provider switches.
 - **L11** (2026-11-30, phase 6 lead): B60 ships a TUI footer and RPC. The desktop pill is deferred, and iOS gets the RPC only. B62 ships `/om` and `/om observations` in the TUI. B63 keeps the RPC registered while disabled so it can report the pause (P6-2). B61 still forbids toasts and per-event notices.
 - **L12** (2026-12-05, Bryan, revised in PR #11 review): retire observer and reflector task and response hints (B19, B20, B30, B31). Persist historical goal and todo snapshots at the existing prefix boundaries (B34, B69). Exclude children because their state changes between those boundaries. B40 still preserves the original reminder. Old v1 records remain readable, and OM ignores the legacy fields.
+- **L13** (2026-12-05, Bryan): add opt-in, per-agent activation (B70). Keep the default lifecycle and thresholds. With wake-only activation, buffer observations and reflections without rewriting the prefix during the execution, unless the model approaches its context limit. Host compaction remains a separate fallback (B55).
 - **L4, original proposal.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.

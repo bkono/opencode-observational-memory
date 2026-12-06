@@ -13,7 +13,7 @@ import {
 
 export const STATE_LANES = ["L19-openai", "L19-claude"];
 
-async function claudeRequests(project) {
+export async function claudeRequests(project) {
   const directory = join(homedir(), ".claude", "projects", project.replace(/[^a-zA-Z0-9-]/g, "-"));
   const captures = [];
   for (const file of await readdir(directory)) {
@@ -32,6 +32,7 @@ async function claudeRequests(project) {
         const hashes = [...previous.slice(0, record.keep), ...record.tail];
         requests.set(record.id, hashes);
         captures.push({
+          nativeID: file.slice(0, -6),
           at: Date.parse(record.timestamp),
           ...providerState({
             messages: hashes.map((hash) => blobs.get(hash)),

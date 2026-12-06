@@ -101,6 +101,7 @@ export default {
     const seed = seedPath ? seedSchema.parse(JSON.parse(readFileSync(seedPath, "utf8"))) : [];
     const lane = process.env.OPENCODE_OM_LIVE_LANE;
     const stateLane = lane === "L19-openai" || lane === "L19-claude";
+    const orchestratorLane = lane === "L20-openai" || lane === "L20-claude";
     const reflectionLane = lane === "L18" || lane === "L18b";
     if (lane === "L17" && path.basename(ctx.location.directory) === "no-om-location") return;
     const phase5 = lane !== undefined && phase5Lanes.has(lane);
@@ -221,8 +222,23 @@ export default {
             emit({ event: "state-hold", sessionID });
             await delay(120_000, undefined, { signal });
           }
+          if (orchestratorLane && !bulk && (batch === 4 || batch === 5)) {
+            const { parentID } = await ctx.session.get({ sessionID });
+            if (parentID) {
+              const release = path.join(ctx.location.directory, `release-${batch}`);
+              const deadline = Date.now() + 120_000;
+              emit({ event: "orchestrator-child-hold", sessionID, parentID, batch });
+              while (!existsSync(release) && Date.now() < deadline)
+                await delay(100, undefined, { signal });
+              if (!existsSync(release))
+                throw new Error("Orchestrator fixture did not release child");
+            }
+          }
           const content = bulk
-            ? fixtureOutput(batch, lane === "L8b" ? 24 : lane === "L8" ? 60 : 370)
+            ? fixtureOutput(
+                batch,
+                orchestratorLane ? 1_500 : lane === "L8b" ? 24 : lane === "L8" ? 60 : 370,
+              )
             : `Batch ${batch}: ${FACTS[batch - 1]}.`;
           emit({ event: "fixture", sessionID, batch, bulk, tokens: estimateTokenCount(content) });
           return { content };
@@ -476,6 +492,9 @@ export default {
             cursorScans: scans.count,
             cursorScanMs: scans.ms,
             ...observePrefix(event.messages),
+            ...(orchestratorLane && {
+              backgroundResult: raw.some(({ metadata }) => metadata?.source === "subagent"),
+            }),
             checkpoint: raw.some(({ content }) =>
               content.some(
                 (part) => part.type === "text" && part.text.includes("<conversation-checkpoint>"),

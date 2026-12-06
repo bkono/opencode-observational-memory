@@ -59,6 +59,7 @@ export interface ContextHost {
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
   inputWindow(model: ModelRef, sessionID: SessionID): Promise<number | undefined>;
   activeGoal(sessionID: SessionID): Promise<string | undefined>;
+  executionTime(sessionID: SessionID): Promise<{ busy?: number; idle?: number }>;
 }
 
 export function isSessionID(id: string): id is SessionID {
@@ -172,6 +173,7 @@ export function hostFrom(ctx: {
       const result = await goal?.get({ sessionID });
       if (result?.status === "active") return result.objective;
     },
+    executionTime: async (sessionID) => (await ctx.session.get({ sessionID })).time,
     async owns(sessionID, from) {
       if (
         !ctx.location ||

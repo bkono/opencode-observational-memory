@@ -4,8 +4,10 @@ import type {
   SessionContext,
   SessionGenerate,
 } from "@opencode/plugin/promise/session";
+import { estimateTokenCount } from "tokenx";
+import { activationProfiles } from "./activation-config.ts";
 import type { CompactionFallback } from "./compaction.ts";
-import { type BackoffKind, THRESHOLDS } from "./engine/index.ts";
+import { type ActivationProfile, type BackoffKind, THRESHOLDS } from "./engine/index.ts";
 import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
 import { createObserver } from "./observer.ts";
@@ -105,6 +107,7 @@ interface ContextOptions
   readonly disabled?: boolean;
   readonly unsupportedHost?: string;
   readonly changed?: SessionDeps["changed"];
+  readonly profiles?: ReadonlyMap<string, ActivationProfile>;
 }
 
 function summaries(attempts: readonly Attempt[]): AttemptStatus[] {
@@ -286,7 +289,7 @@ export function createContext(options: ContextOptions) {
         v: STATUS_VERSION,
         sessionID,
         at: updated.get(sessionID) ?? 0,
-        threshold: THRESHOLDS.messageTokens,
+        threshold: sessionFor(sessionID).activationThreshold,
         blockAfter: THRESHOLDS.observationBlockAfter,
         reflectionTokens: THRESHOLDS.reflectionTokens,
         models,
@@ -340,7 +343,16 @@ export function createContext(options: ContextOptions) {
           : Object.hasOwn(event.tools, CODE_MODE_TOOL)
             ? "code"
             : undefined;
-        const { messages: output, markEmitted } = await session.shape(input, event.model, access);
+        const profile = options.profiles?.get(event.agent);
+        const overhead = profile
+          ? estimateTokenCount(JSON.stringify([event.system, event.tools]))
+          : 0;
+        const { messages: output, markEmitted } = await session.shape(
+          input,
+          event.model,
+          access,
+          profile && { agent: event.agent, profile, overhead },
+        );
         if (disposed) return;
         if (options.trace && options.models) {
           const models = options.models();
@@ -576,6 +588,7 @@ export async function attachProductionContext(
       observer: createObserver(chain),
       reflector: createReflector(chain),
       models: () => chain.status(),
+      profiles: activationProfiles(ctx.options.activationByAgent),
     });
     notifyModelsChanged = om.modelsChanged;
     void watchReverts(ctx.event, om.revert, events.signal).catch(() => {

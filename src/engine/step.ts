@@ -19,14 +19,14 @@ export type ActivationTrigger = "threshold" | "ttl" | "provider_change" | "block
  * comes last: the runtime calls `decideReflection` on the state the earlier actions produced.
  */
 export type StepAction =
-  | { readonly kind: "buffer"; readonly units: readonly Unit[] }
+  | { readonly kind: "buffer"; readonly units: readonly Unit[]; readonly bounded?: boolean }
   | {
       readonly kind: "activate";
       readonly chunks: readonly Chunk[];
       readonly trigger: ActivationTrigger;
     }
-  | { readonly kind: "block" }
-  | { readonly kind: "reflect" };
+  | { readonly kind: "block"; readonly budget?: number }
+  | { readonly kind: "reflect"; readonly publish?: boolean };
 
 /** What the runtime knows that the units do not. */
 export interface Gates {

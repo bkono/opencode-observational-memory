@@ -8,6 +8,7 @@ import {
   retainedTailFits,
 } from "./compaction.ts";
 import {
+  type ActivationProfile,
   type ActivationTrigger,
   activatableChunks,
   applyActivation,
@@ -20,18 +21,23 @@ import {
   computeStatus,
   continueRunStart,
   conversationTokens,
+  decideProfileStep,
   decideReflection,
   decideRunStart,
   decideStep,
   exemptUnitIds,
   isBackedOff,
+  OBSERVER_BATCH_TOKENS,
   omittedUnitIds,
   planBlocking,
+  planProfileBlocking,
   protectedRequestId,
+  type RunStart,
   recordFailure,
   recordSuccess,
   runAnchorId,
   type StepAction,
+  safetyBudget,
   staleChunkIds,
   THRESHOLDS,
   type Unit,
@@ -70,7 +76,7 @@ import {
   type SectionInputs,
   withPublication,
 } from "./store.ts";
-import { renderTranscript } from "./transcript.ts";
+import { renderBoundedTranscript, renderTranscript } from "./transcript.ts";
 import {
   type IndexedTranscript,
   indexTranscript,
@@ -103,6 +109,16 @@ type SessionTrace =
     }
   | { event: "published"; id: string; checkpoint: string; chunkIds: readonly string[] }
   | { event: "generate-raw"; reason: "fork" | "rewind" | "read-only" }
+  | {
+      event: "activation-policy";
+      agent: string;
+      threshold: number;
+      atWakeOnly: boolean;
+      runStart: boolean;
+      busy?: number;
+      safetyBudget: number | null;
+      actions: readonly StepAction["kind"][];
+    }
   | ({ event: "generate-shaped"; at: number } & ModelRef);
 
 export interface SessionDeps {
@@ -141,6 +157,11 @@ type Candidate = Pick<ReflectionCandidate, "id" | "basis">;
 type ModelOutcome<Output> =
   | { readonly ok: true; readonly text: Output }
   | { readonly ok: false; readonly attempts: readonly Attempt[] };
+type ProfiledRequest = {
+  readonly agent: string;
+  readonly profile: ActivationProfile;
+  readonly overhead: number;
+};
 
 const IDLE: Idle = { kind: "idle" };
 
@@ -279,6 +300,9 @@ export class Session {
   private visibleIds = new Set<string>();
   private checkedAnchor?: string;
   private lastRunStart?: string;
+  private lastExecution?: { busy: number; idle?: number };
+  private profileWindow?: { key: string; tokens: number | undefined };
+  activationThreshold = THRESHOLDS.messageTokens;
   private lastShapedGenerate?: ModelRef & { at: number };
   private boundary: Anchor = { seen: [] };
   private aliases?: MemorySnapshot["aliases"];
@@ -304,8 +328,13 @@ export class Session {
     this.project = createProjection(deps.time.day);
   }
 
-  shape(messages: readonly RequestMessage[], model: ModelRef, access?: RecallAccess) {
-    return this.turns.run(() => this.shapeTurn(messages, model, access));
+  shape(
+    messages: readonly RequestMessage[],
+    model: ModelRef,
+    access?: RecallAccess,
+    profile?: ProfiledRequest,
+  ) {
+    return this.turns.run(() => this.shapeTurn(messages, model, access, profile));
   }
 
   shapeGenerate(messages: RequestMessage[], model: ModelRef): Promise<RequestMessage[]> {
@@ -408,6 +437,7 @@ export class Session {
     messages: readonly RequestMessage[],
     model: ModelRef,
     access?: RecallAccess,
+    profiled?: ProfiledRequest,
   ) {
     const prepared = await this.lock.run(async () => {
       if (this.disposed) return;
@@ -477,7 +507,7 @@ export class Session {
       let { engine } = snapshot;
       this.boundary = boundary;
       const anchor = runAnchorId(transcript.units);
-      const runStart = anchor !== undefined && anchor !== this.lastRunStart;
+      const newAnchor = anchor !== undefined && anchor !== this.lastRunStart;
       const now = this.deps.clock();
       const generate = this.lastShapedGenerate;
       const assistantAt = transcript.lastAssistant?.createdAt;
@@ -485,6 +515,35 @@ export class Session {
         generate?.providerID === model.providerID && generate.id === model.id
           ? Math.max(assistantAt ?? 0, generate.at)
           : assistantAt;
+      let execution: Awaited<ReturnType<ContextHost["executionTime"]>> | undefined;
+      let runStart = newAnchor;
+      let budget = Infinity;
+      this.activationThreshold = profiled?.profile.pendingTokens ?? THRESHOLDS.messageTokens;
+      if (profiled) {
+        const modelKey = JSON.stringify(model);
+        const [window, time] = await Promise.all([
+          this.profileWindow?.key === modelKey
+            ? this.profileWindow.tokens
+            : this.deps.host.inputWindow(model, this.id).catch(() => undefined),
+          profiled.profile.atWakeOnly && anchor
+            ? this.deps.host.executionTime(this.id).catch(() => undefined)
+            : undefined,
+        ]);
+        if (window !== undefined) this.profileWindow = { key: modelKey, tokens: window };
+        budget = safetyBudget(window, profiled.overhead);
+        execution = time;
+        if (profiled.profile.atWakeOnly) {
+          const busy = time?.busy;
+          runStart =
+            busy !== undefined &&
+            busy > (time?.idle ?? 0) &&
+            (busy !== this.lastExecution?.busy || time?.idle !== this.lastExecution.idle) &&
+            (assistantAt === undefined || assistantAt < busy);
+          if (runStart && busy !== undefined) this.lastExecution = { busy, idle: time?.idle };
+        }
+      } else {
+        this.profileWindow = undefined;
+      }
       if (runStart)
         this.cacheTtlMs =
           lastActivityAt !== undefined ? await this.deps.host.cacheTtlMs(model) : undefined;
@@ -497,24 +556,52 @@ export class Session {
           change: { kind: "discard", chunkIds },
         }));
       }
+      const timing: RunStart | undefined = runStart
+        ? {
+            now,
+            provider: model.providerID,
+            lastProvider: transcript.lastAssistant?.provider,
+            lastActivityAt,
+            cacheTtlMs: this.cacheTtlMs,
+          }
+        : undefined;
       const actions = !boundary.anchor
         ? []
-        : runStart
-          ? decideRunStart(transcript.units, engine, {
-              now,
-              provider: model.providerID,
-              lastProvider: transcript.lastAssistant?.provider,
-              lastActivityAt,
-              cacheTtlMs: this.cacheTtlMs,
-            })
-          : decideStep(transcript.units, engine, this.gates(now));
-      return { transcript, actions, runStart: runStart ? anchor : undefined };
+        : profiled
+          ? decideProfileStep(
+              transcript.units,
+              engine,
+              this.gates(now),
+              profiled.profile,
+              timing,
+              budget,
+            )
+          : timing
+            ? decideRunStart(transcript.units, engine, timing)
+            : decideStep(transcript.units, engine, this.gates(now));
+      if (profiled)
+        this.deps.traced(this.id, {
+          event: "activation-policy",
+          agent: profiled.agent,
+          threshold: this.activationThreshold,
+          atWakeOnly: profiled.profile.atWakeOnly,
+          runStart,
+          busy: execution?.busy,
+          safetyBudget: Number.isFinite(budget) ? budget : null,
+          actions: actions.map(({ kind }) => kind),
+        });
+      return {
+        transcript,
+        actions,
+        runStart: runStart && !profiled,
+        anchor: newAnchor ? anchor : undefined,
+      };
     });
 
     if (!prepared) return { messages: messages.slice(), markEmitted: () => {} };
-    const { transcript, actions, runStart } = prepared;
+    const { transcript, actions, runStart, anchor: runAnchor } = prepared;
     await this.perform(actions, transcript);
-    if (runStart !== undefined) {
+    if (runStart) {
       const next = await this.lock.run(async () =>
         continueRunStart(
           transcript.units,
@@ -525,7 +612,7 @@ export class Session {
       await this.perform(next, transcript);
     }
     return this.lock.run(async () => {
-      if (runStart !== undefined) this.lastRunStart = runStart;
+      if (runAnchor !== undefined) this.lastRunStart = runAnchor;
       let snapshot = await this.deps.store.read(this.id);
       const now = this.deps.clock();
       const day = this.deps.time.day;
@@ -1064,13 +1151,13 @@ export class Session {
           await this.lock.run(() => this.activate(action.chunks, action.trigger, transcript));
           break;
         case "buffer":
-          await this.lock.run(() => this.startBuffer(action.units, transcript));
+          await this.lock.run(() => this.startBuffer(action.units, transcript, action.bounded));
           break;
         case "block":
-          await this.block(transcript);
+          await this.block(transcript, action.budget);
           break;
         case "reflect":
-          await this.reflect(transcript);
+          await this.reflect(transcript, action.publish);
           break;
       }
     }
@@ -1194,7 +1281,11 @@ export class Session {
     return this.deps.host.titleOf(this.id).catch(() => undefined);
   }
 
-  private async startBuffer(units: readonly Unit[], transcript: IndexedTranscript) {
+  private async startBuffer(
+    units: readonly Unit[],
+    transcript: IndexedTranscript,
+    bounded = false,
+  ) {
     const port = this.deps.observer;
     if (!port || this.observation.kind !== "idle" || this.disposed) return;
     const snapshot = await this.deps.store.read(this.id);
@@ -1205,14 +1296,22 @@ export class Session {
       port,
       async () => ({
         ...observerMemory(snapshot, "buffer"),
-        transcript: renderTranscript(transcript, units, facts, this.deps.time.zone),
+        transcript: bounded
+          ? renderBoundedTranscript(
+              transcript,
+              units,
+              facts,
+              this.deps.time.zone,
+              OBSERVER_BATCH_TOKENS,
+            )
+          : renderTranscript(transcript, units, facts, this.deps.time.zone),
         priorTitle: await this.title(),
       }),
       (text) => this.commit({ kind: "buffer", chunk: { ...text, ...chunk } }),
     );
   }
 
-  private async block(transcript: IndexedTranscript) {
+  private async block(transcript: IndexedTranscript, budget?: number) {
     const pending = await this.lock.run(() =>
       this.observation.kind === "buffer" ? this.observation : undefined,
     );
@@ -1231,22 +1330,38 @@ export class Session {
       if (this.disposed || this.observation.kind === "block") return;
       if (pending && this.observation === pending) this.retire("observation");
       const { engine } = await this.deps.store.read(this.id);
-      const plan = planBlocking(transcript.units, engine, port?.available() ?? false);
+      const canObserve = port?.available() ?? false;
+      const plan =
+        budget === undefined
+          ? { ...planBlocking(transcript.units, engine, canObserve), publish: true }
+          : planProfileBlocking(transcript.units, engine, canObserve, budget);
       await this.activate(plan.activate, "block", transcript);
       if (!port || plan.batches.length === 0 || this.disposed) return;
-      const memory = observerMemory(await this.deps.store.read(this.id), "block");
+      const memory = observerMemory(
+        await this.deps.store.read(this.id),
+        plan.publish ? "block" : "buffer",
+      );
       const batches = plan.batches.map((units) => ({
         chunk: observationChunk(units),
         request: {
           ...memory,
-          transcript: renderTranscript(transcript, units, this.facts, this.deps.time.zone),
+          transcript:
+            budget === undefined
+              ? renderTranscript(transcript, units, this.facts, this.deps.time.zone)
+              : renderBoundedTranscript(
+                  transcript,
+                  units,
+                  this.facts,
+                  this.deps.time.zone,
+                  OBSERVER_BATCH_TOKENS,
+                ),
         },
       }));
       const work = this.reserveBlock(
         batches.reduce((sum, { chunk }) => sum + chunk.messageTokens, 0),
       );
       this.setSlot("observation", work);
-      return { port, work, batches };
+      return { port, work, batches, publish: plan.publish };
     });
     if (!plan) return;
     const { work, batches } = plan;
@@ -1281,8 +1396,10 @@ export class Session {
           if (!this.isCurrent("observation", work)) return;
           await this.commit({ kind: "buffer", chunk });
         }
-        const { engine } = await this.deps.store.read(this.id);
-        await this.activate(activatableChunks(engine, transcript.units), "block", transcript);
+        if (plan.publish) {
+          const { engine } = await this.deps.store.read(this.id);
+          await this.activate(activatableChunks(engine, transcript.units), "block", transcript);
+        }
         this.backoff = recordSuccess(this.backoff, "block");
         this.deps.succeeded(this.id, "block");
       });
@@ -1293,7 +1410,7 @@ export class Session {
     }
   }
 
-  private async reflect(transcript: IndexedTranscript) {
+  private async reflect(transcript: IndexedTranscript, publish = true) {
     const port = this.deps.reflector;
     const decision = await this.lock.run(async () => {
       const { engine, section } = await this.deps.store.read(this.id);
@@ -1305,9 +1422,12 @@ export class Session {
         reflectionInFlight: this.reflection.kind !== "idle",
       });
       if (action === "activate-buffer") {
-        await this.activateReflection(transcript);
+        if (publish) await this.activateReflection(transcript);
       } else if (port?.available() && !isBackedOff(this.backoff, "reflect", this.deps.clock())) {
-        if (action === "start-buffer") {
+        if (
+          action === "start-buffer" ||
+          (!publish && action === "sync" && this.reflection.kind === "idle")
+        ) {
           const { request, candidate } = this.reflectionJob(section, "buffer");
           this.detach(
             "reflect",
@@ -1319,7 +1439,7 @@ export class Session {
               if (!this.disposed && reflectionIsLive(result, section)) this.reflected = result;
             },
           );
-        } else if (action === "sync" && this.reflection.kind !== "block") {
+        } else if (publish && action === "sync" && this.reflection.kind !== "block") {
           return {
             port,
             pending: this.reflection.kind === "buffer" ? this.reflection : undefined,
