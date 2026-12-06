@@ -49,8 +49,9 @@ function projectedTokens(
   units: readonly Unit[],
   state: EngineState,
   pendingTokens: number,
+  hostStateTokens: number,
 ): number {
-  let tokens = pendingTokens + state.observationTokens;
+  let tokens = pendingTokens + state.observationTokens + hostStateTokens;
   for (const unit of units)
     if (
       !unit.observable ||
@@ -67,10 +68,11 @@ export function decideProfileStep(
   profile: ActivationProfile,
   runStart: RunStart | undefined,
   budget: number,
+  hostStateTokens = 0,
 ): StepAction[] {
   const actions: StepAction[] = [];
   let status = computeStatus(units, state);
-  const emergency = projectedTokens(units, state, status.pendingTokens) >= budget;
+  const emergency = projectedTokens(units, state, status.pendingTokens, hostStateTokens) >= budget;
   const canPublish = runStart !== undefined || !profile.atWakeOnly;
   const atThreshold = status.pendingTokens >= profile.pendingTokens;
   const trigger = runStart
@@ -110,13 +112,14 @@ export function planProfileBlocking(
   state: EngineState,
   canObserve: boolean,
   budget: number,
+  hostStateTokens = 0,
 ) {
   const before = computeStatus(units, state);
-  const emergency = projectedTokens(units, state, before.pendingTokens) >= budget;
+  const emergency = projectedTokens(units, state, before.pendingTokens, hostStateTokens) >= budget;
   const activate = emergency ? activatableChunks(state, units) : [];
   const projected = applyActivation(state, activate, exemptUnitIds(units));
   const after = computeStatus(units, projected);
-  const publish = projectedTokens(units, projected, after.pendingTokens) >= budget;
+  const publish = projectedTokens(units, projected, after.pendingTokens, hostStateTokens) >= budget;
   const batches =
     canObserve && (publish || after.unbufferedTokens >= THRESHOLDS.observationBlockAfter)
       ? observationBatches(selectSafePrefix(after.unbuffered.filter((unit) => unit.read)))

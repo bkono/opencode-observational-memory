@@ -100,6 +100,30 @@ test("B30/B40/B69: activation carries an omitted todo and passes the native remi
   expect(generate.messages).toEqual((await f.send()).messages);
 });
 
+test("B69/B70: wake-only safety accounts for a large todo snapshot carried by the prefix", async () => {
+  const f = fixture({
+    profiles: new Map([["build", { pendingTokens: 100_000, atWakeOnly: true }]]),
+    host: { activationModel: async () => ({ window: 128_000, ttl: 300_000 }) },
+  });
+  const content = `Preserve the large todo\n${bulk(60_000)}`;
+  const todo = todoCall(f, { todos: [{ content, status: "pending" }] });
+  f.assistant(bulk(3_000));
+  await f.buffer("todo", [todo], 60_000);
+  await f.send({ agent: "plan" as ReturnType<typeof requestEvent>["agent"] });
+  expect((await f.store.read(SID)).section?.hostState?.todos?.[0]?.content).toBe(content);
+
+  const history = f.assistant(bulk(70_000));
+  await f.buffer("ready", [history], 70_000);
+  const { messages } = await f.send();
+  expect(messages.some(({ id }) => id === history)).toBe(false);
+  expect(output(messages)).toContain("Preserve the large todo");
+  expect(f.store.records(SID).at(-1)).toMatchObject({
+    kind: "activation",
+    trigger: "block",
+    chunkIds: ["ready"],
+  });
+});
+
 test("B69: a failed call cannot replace the snapshot and a successful clear refreshes at activation", async () => {
   const f = fixture();
   const old = todoCall(f, { todos });

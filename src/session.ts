@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SessionCompactionResult } from "@opencode/plugin/promise/session";
+import { estimateTokenCount } from "tokenx";
 import {
   type CompactionFallback,
   chooseKeep,
@@ -52,7 +53,7 @@ import {
   type ModelRef,
   type SessionID,
 } from "./host.ts";
-import { captureHostState, omittedGoalSource } from "./host-state.ts";
+import { captureHostState, omittedGoalSource, renderHostState } from "./host-state.ts";
 import { type Attempt, ChainError, type ModelText } from "./models.ts";
 import type { Observed, ObserveInput } from "./observer.ts";
 import {
@@ -166,6 +167,10 @@ type ProfiledRequest = {
 };
 
 const IDLE: Idle = { kind: "idle" };
+
+function hostStateTokens(section?: SectionInputs): number {
+  return section?.hostState ? estimateTokenCount(renderHostState(section.hostState)) : 0;
+}
 
 function latestUnits(
   tape: ReturnType<typeof transcriptTape>,
@@ -582,6 +587,7 @@ export class Session {
               profiled.profile,
               timing,
               budget,
+              hostStateTokens(snapshot.section),
             )
           : timing
             ? decideRunStart(transcript.units, engine, timing)
@@ -1353,13 +1359,28 @@ export class Session {
     const plan = await this.lock.run(async () => {
       if (this.disposed || this.observation.kind === "block") return;
       if (pending && this.observation === pending) this.retire("observation");
-      const { engine } = await this.deps.store.read(this.id);
+      const { engine, section } = await this.deps.store.read(this.id);
       const canObserve = port?.available() ?? false;
-      const plan =
+      let plan =
         budget === undefined
           ? { ...planBlocking(transcript.units, engine, canObserve), publish: true }
-          : planProfileBlocking(transcript.units, engine, canObserve, budget);
-      await this.activate(plan.activate, "block", transcript);
+          : planProfileBlocking(
+              transcript.units,
+              engine,
+              canObserve,
+              budget,
+              hostStateTokens(section),
+            );
+      const activated = await this.activate(plan.activate, "block", transcript);
+      if (budget !== undefined && activated) {
+        plan = planProfileBlocking(
+          transcript.units,
+          activated.engine,
+          canObserve,
+          budget,
+          hostStateTokens(activated.section),
+        );
+      }
       if (!port || plan.batches.length === 0 || this.disposed) return;
       const memory = observerMemory(
         await this.deps.store.read(this.id),
