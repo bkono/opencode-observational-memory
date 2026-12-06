@@ -314,6 +314,16 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 
 ### 6.5 Tokens and calibration
 
+#### Per-agent activation (D18)
+
+`activationByAgent` matches the primary context hook's `agent`. Every request uses its actual agent, including after a switch. An unconfigured agent immediately uses the original engine path. Switching into wake-only during an execution does not grant a wake.
+
+The runner writes `session.execution.started` before draining an idle session and one terminal event after it finishes. `ctx.session.get` exposes these projected `time.busy` and `time.idle` values. Wake-only requires a new unfinished execution, a trailing user or synthetic unit, and no assistant from that execution. Each execution is admitted at most once. This uses the committed state rather than racing the Promise event subscription. The existing B36 priority applies at that boundary. An event delivered mid-execution cannot open it. If the read fails, OM does not assume a wake.
+
+The 6k buffer interval and its existing ramp still use Mastra's values. For an override, the 60k blocking backstop measures unbuffered work rather than buffered raw history waiting for activation. One background slot drains safe batches in order. Batches target at most 12k local input tokens, and their rendered transcript is capped at 12k, including oversized individual units. The previous-observation excerpt remains capped at 1k. Backlog observation does not publish while the request still fits. Reflection starts at the same active-memory thresholds. Wake-only holds its result until a wake or a safety publication.
+
+Safety applies when projected visible input approaches the request model's input window. OM counts pending history, active memory and its rendered goal and todo snapshot, pinned raw units, and passthrough messages, plus estimated system and tool definitions. It reserves the greater of 20% or 16k, capped at half the window. It can publish ready chunks mid-run, then recheck the updated snapshot before deciding whether more blocking observation is necessary. These are local estimates; the host's own automatic compaction runs before the context hook and still has the final say.
+
 - Cache `tokenx@1.6.0` counts by unit id (D15, F36). Skip counting activated units. Mastra Code's thresholds use `tokenx` estimates. Exact BPE stalls the hook on long pre-tokens.
 - Count each unit as one Mastra message: `round(E(role) + payload + 3.8 × (1 + extra) − 12 × jsonAdjustments)`. `E` is the `tokenx` estimate. Include owned tool results in the assistant unit, with one `extra` per outcome and one adjustment per structured argument or successful structured result. A nonempty conversation adds 24 once to the sum of its unit counts.
 - Retain a flat 256-token cost per attachment. Count a text compaction checkpoint as text and skip encrypted checkpoints, reasoning, and effort controls. OpenCode encodes denial as a tool error rather than a separate approval part. Host-only instructions and id-less messages are not OM units.
@@ -475,6 +485,25 @@ Offline regrading matched all 15 H counting grades, all 10 H recall grades, and 
 
 RULE P10 compares the answer with the fixture constant in the lane's `project/src/modules/m04.mjs`. P7 reconstructs the writes from saved tool results and patch diffs. The replay does not execute captured commands.
 
+### Orchestrator activation replay
+
+Run `node scripts/replay-activation.mjs ~/.cache/sbd-orch-analysis`. Add `--one-hour` to give both arms the one-hour OM TTL observed in the traces. The installed Fable model has no configured TTL, so OM's Mastra fallback is five minutes. The OpenAI trace uses the one-hour fallback. The raw cache-cost model considers a gap of one hour or a trace with under 5% cache reads a cold request in both runs.
+
+| OM TTL | Policy | Activations | Reflections | Weighted primary input |
+|---|---|---:|---:|---:|
+| Catalog fallback | Default | 198 | 10 | 44.07M |
+| Catalog fallback | 100k, any step | 106 | 9 | 36.62M |
+| Catalog fallback | 100k, wake only | 99 | 9 | 36.27M |
+| Catalog fallback | 150k, wake only | 94 | 9 | 36.69M |
+| One hour | Default | 159 | 7 | 39.37M |
+| One hour | 100k, any step | 41 | 5 | 30.88M |
+| One hour | 100k, wake only | 35 | 5 | 30.64M |
+| One hour | 150k, wake only | 25 | 4 | 32.56M |
+
+The replay uses 1,492 measured successful calls across 12 traces. It excludes 18 error or unmeasured rows and finds 336 executions from the stored idle markers. It runs the engine over one approximate unit of new provider input per call. It assumes ready batches finish between calls, summaries are 10% of observed input, and every publication invalidates the reusable prompt. It weights Claude cache reads at 0.1 and writes at 2, and OpenAI reads at 0.1 and writes at 1. The results compare policies under those assumptions. They are neither invoices nor a measurement of production savings, native sync, or observer latency. Observer input stayed within 0.2% across policies.
+
+Use 100k and wake-only for the orchestrator. It uses 18% to 22% less weighted primary input than default and about 1% less than 100k at any step in both replay arms. The any-step option also allows in-run resyncs. A 150k wake-only threshold further reduces activation count but costs more in both TTL arms. The live L20 lanes use 30k to exercise the same wake and buffering rules on shorter fixtures.
+
 ## 9. Test plan
 
 - Unit and property tests run against a fake host (`ctx` with in-memory storage, recorded hooks, scripted `generate.text`). Test behavior, not prompt wording.
@@ -494,6 +523,7 @@ RULE P10 compares the answer with the fixture constant in the lane's `project/sr
 | D15 | Local counts use `tokenx@1.6.0` with Mastra's per-message formula (Bryan). Measured on 13 real OpenCode and Pi sessions: 30k `tokenx` ≈ 28.8k o200k pooled (crossing median 29.2k); `tokenx` crosses 30k at the same message or up to 8 messages earlier, never later. See [token count evidence](evidence/tokenx-drift.md). Base64 undercounts about 3× (risk, §11). |
 | D16 | Bryan kept the 50 ms non-blocking hook limit and capped the real live runner at four concurrent lanes (F50). The runner records the one-minute host load average and CPU count at the start and end of each run. |
 | D17 | Bryan (2026-12-05, revised in PR #11 review) retired model-written task and response hints. Persist omitted goal and todo state at activation, reflection, and day rollover. Keep D9 message placement and the append-only rule. Reject per-request snapshots because they invalidate provider cache and force Claude Agent resyncs. Omit child state because it changes too often for a historical snapshot to help. v1 readers skip the rollover record and ignore the added fields. No log migration. |
+| D18 | Bryan (2026-12-05) kept Mastra's default observation, reflection, and activation settings. Allow an opt-in threshold and wake-only publication per primary agent. Read the agent from the primary request and use OpenCode's durable execution times to identify a wake. Reject changing the global thresholds or treating each injected row as a new run. Disable the override to restore default policy. No storage migration. |
 
 ### Decisions while Bryan was away (phase 5)
 

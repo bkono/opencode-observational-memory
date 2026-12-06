@@ -20,6 +20,13 @@ import { parseArgs } from "node:util";
 import { estimateTokenCount } from "tokenx";
 import { parseObservationGroups } from "../../../src/upstream/observation-groups.ts";
 import { parseObserverOutput } from "../../../src/upstream/observer-agent.ts";
+import {
+  LIVE_THRESHOLD,
+  ORCHESTRATOR,
+  ORCHESTRATOR_LANES,
+  orchestratorLane,
+  WORKER,
+} from "./orchestrator.mjs";
 import { phase4, seeds } from "./phase4.mjs";
 import { laneModel, PHASE5, phase5, phase5Fixture, phase5Seed } from "./phase5.mjs";
 import { PHASE6, phase6, phase6Seed } from "./phase6.mjs";
@@ -48,6 +55,7 @@ const ALL_LANES = [
   ...PHASE6,
   ...REFLECTION_LANES,
   ...STATE_LANES,
+  ...ORCHESTRATOR_LANES,
 ];
 const { values } = parseArgs({
   options: {
@@ -251,8 +259,10 @@ async function run(lane) {
   const phaseFive = PHASE5.includes(lane);
   const reflection = REFLECTION_LANES.includes(lane);
   const state = STATE_LANES.includes(lane);
-  const model =
-    lane === "L19-claude" ? { providerID: "claude-agent", id: "haiku" } : laneModel(lane, PRIMARY);
+  const orchestrator = ORCHESTRATOR_LANES.includes(lane);
+  const model = lane.endsWith("-claude")
+    ? { providerID: "claude-agent", id: "haiku" }
+    : laneModel(lane, PRIMARY);
   const observerCorpus = () =>
     seedInputs(values["seed-dir"] ?? path.join(base, "spikes/s5/run1/jobs")).input;
   const steps =
@@ -279,7 +289,25 @@ async function run(lane) {
       ...(lane === "L8b" && { sqlite_fts: true }),
       ...(state && { todo: true }),
     },
-    tool_output: { max_bytes: 80_000, max_lines: 1_000 },
+    tool_output: orchestrator
+      ? { max_bytes: 400_000, max_lines: 2_500 }
+      : { max_bytes: 80_000, max_lines: 1_000 },
+    ...(orchestrator && {
+      agents: {
+        [ORCHESTRATOR]: {
+          mode: "primary",
+          system:
+            "You run a scripted test. Follow the latest request exactly. Treat completed tool calls in the conversation as finished. A background-result only needs the requested acknowledgment.",
+        },
+        [WORKER]: {
+          mode: "subagent",
+          model: `${PRIMARY.providerID}/${PRIMARY.id}`,
+          description: "An OpenAI worker for the orchestrator live fixture.",
+          system:
+            "Follow the parent prompt. Run only the specified fixture call, then return the requested short text.",
+        },
+      },
+    }),
     permissions: [
       { action: "om_fixture", resource: "*", effect: "allow" },
       { action: "om_recall", resource: "*", effect: "allow" },
@@ -291,6 +319,13 @@ async function run(lane) {
         package: import.meta.dirname,
         ...(failing && { options: { model: BROKEN } }),
         ...(compactionFixture?.options && { options: compactionFixture.options }),
+        ...(orchestrator && {
+          options: {
+            activationByAgent: {
+              [ORCHESTRATOR]: { pendingTokens: LIVE_THRESHOLD, atWakeOnly: true },
+            },
+          },
+        }),
       },
     ],
     ...(compactionFixture?.providers && { providers: compactionFixture.providers }),
@@ -334,7 +369,7 @@ async function run(lane) {
   const create = () =>
     api("POST", "/api/session", {
       title: `Observational Memory live ${lane}`,
-      agent: "build",
+      agent: orchestrator ? ORCHESTRATOR : "build",
       model,
       location: { directory: project },
     }).then(own);
@@ -381,7 +416,9 @@ async function run(lane) {
       ({ event, ok, model, kind: use }) =>
         event === "generate" && ok && model === TERRA && use === kind;
     let result;
-    if (state) {
+    if (orchestrator) {
+      result = await orchestratorLane({ api, project, sessionID, traces, until, archive, model });
+    } else if (state) {
       result = await stateLane({
         api,
         own,
@@ -546,9 +583,11 @@ async function run(lane) {
         tokens.every(
           ([pending, active]) =>
             pending <
-              (phase3 || phaseFive || PHASE6.includes(lane) || reflection || state
-                ? 60_000
-                : 6_000) && active < (phase3 || reflection ? 44_000 : 20_000),
+              (orchestrator
+                ? 120_000
+                : phase3 || phaseFive || PHASE6.includes(lane) || reflection || state
+                  ? 60_000
+                  : 6_000) && active < (phase3 || reflection ? 44_000 : 20_000),
         ),
       `A non-blocking fixture crossed a threshold: ${JSON.stringify(tokens)}`,
     );
@@ -624,7 +663,7 @@ async function runBatch(batch) {
 const indexedLanes = [...lanes.entries()];
 let start = 0;
 for (const [i, lane] of indexedLanes) {
-  if (lane !== "L15" && !STATE_LANES.includes(lane)) continue;
+  if (lane !== "L15" && !STATE_LANES.includes(lane) && !ORCHESTRATOR_LANES.includes(lane)) continue;
   // Another host on the shared data directory can pause an active goal (F62).
   await runBatch(indexedLanes.slice(start, i));
   await runBatch([[i, lane]]);

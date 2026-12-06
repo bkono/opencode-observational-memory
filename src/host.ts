@@ -59,6 +59,8 @@ export interface ContextHost {
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
   inputWindow(model: ModelRef, sessionID: SessionID): Promise<number | undefined>;
   activeGoal(sessionID: SessionID): Promise<string | undefined>;
+  executionTime(sessionID: SessionID): Promise<{ busy?: number; idle?: number }>;
+  activationModel(model: ModelRef): Promise<{ window?: number; ttl: number }>;
 }
 
 export function isSessionID(id: string): id is SessionID {
@@ -162,6 +164,12 @@ export function hostFrom(ctx: {
     const { input, context } = limit;
     return (input && context ? Math.min(input, context) : input || context) || Infinity;
   }
+  function modelTtl(ref: ModelRef, model: Awaited<ReturnType<typeof lookup>>) {
+    return (
+      parseTtl(model?.settings?.cache?.ttl) ??
+      resolveAutoActivationTTL({ provider: ref.providerID, modelId: ref.id })
+    );
+  }
   return {
     parentOf: async (sessionID) => (await ctx.session.get({ sessionID })).parentID ?? undefined,
     titleOf: async (sessionID) => (await ctx.session.get({ sessionID })).title ?? undefined,
@@ -171,6 +179,15 @@ export function hostFrom(ctx: {
     async activeGoal(sessionID) {
       const result = await goal?.get({ sessionID });
       if (result?.status === "active") return result.objective;
+    },
+    executionTime: async (sessionID) => (await ctx.session.get({ sessionID })).time,
+    async activationModel(ref) {
+      const model = await lookup(ref);
+      const window = model && inputWindow(model.limit);
+      return {
+        window: window !== undefined && Number.isFinite(window) ? window : undefined,
+        ttl: modelTtl(ref, model),
+      };
     },
     async owns(sessionID, from) {
       if (
@@ -192,13 +209,7 @@ export function hostFrom(ctx: {
     async hasTool(name) {
       return (await ctx.tool?.list())?.some(({ id }) => id === name) ?? false;
     },
-    cacheTtlMs: async (ref) => {
-      const model = await lookup(ref);
-      return (
-        parseTtl(model?.settings?.cache?.ttl) ??
-        resolveAutoActivationTTL({ provider: ref.providerID, modelId: ref.id })
-      );
-    },
+    cacheTtlMs: async (ref) => modelTtl(ref, await lookup(ref)),
     async inputWindow(ref, sessionID) {
       const [selected, { data }] = await Promise.all([
         ctx.session.get({ sessionID }),

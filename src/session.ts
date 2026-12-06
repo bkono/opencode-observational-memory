@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SessionCompactionResult } from "@opencode/plugin/promise/session";
+import { estimateTokenCount } from "tokenx";
 import {
   type CompactionFallback,
   chooseKeep,
@@ -8,6 +9,7 @@ import {
   retainedTailFits,
 } from "./compaction.ts";
 import {
+  type ActivationProfile,
   type ActivationTrigger,
   activatableChunks,
   applyActivation,
@@ -20,18 +22,24 @@ import {
   computeStatus,
   continueRunStart,
   conversationTokens,
+  decideProfileStep,
   decideReflection,
   decideRunStart,
   decideStep,
   exemptUnitIds,
   isBackedOff,
+  OBSERVER_BATCH_TOKENS,
+  observationBatches,
   omittedUnitIds,
   planBlocking,
+  planProfileBlocking,
   protectedRequestId,
+  type RunStart,
   recordFailure,
   recordSuccess,
   runAnchorId,
   type StepAction,
+  safetyBudget,
   staleChunkIds,
   THRESHOLDS,
   type Unit,
@@ -45,7 +53,7 @@ import {
   type ModelRef,
   type SessionID,
 } from "./host.ts";
-import { captureHostState, omittedGoalSource } from "./host-state.ts";
+import { captureHostState, omittedGoalSource, renderHostState } from "./host-state.ts";
 import { type Attempt, ChainError, type ModelText } from "./models.ts";
 import type { Observed, ObserveInput } from "./observer.ts";
 import {
@@ -70,7 +78,7 @@ import {
   type SectionInputs,
   withPublication,
 } from "./store.ts";
-import { renderTranscript } from "./transcript.ts";
+import { renderBoundedTranscript, renderTranscript } from "./transcript.ts";
 import {
   type IndexedTranscript,
   indexTranscript,
@@ -103,6 +111,17 @@ type SessionTrace =
     }
   | { event: "published"; id: string; checkpoint: string; chunkIds: readonly string[] }
   | { event: "generate-raw"; reason: "fork" | "rewind" | "read-only" }
+  | {
+      event: "activation-policy";
+      agent: string;
+      threshold: number;
+      pendingTokens: number;
+      atWakeOnly: boolean;
+      runStart: boolean;
+      busy?: number;
+      safetyBudget: number | null;
+      actions: readonly StepAction["kind"][];
+    }
   | ({ event: "generate-shaped"; at: number } & ModelRef);
 
 export interface SessionDeps {
@@ -141,8 +160,17 @@ type Candidate = Pick<ReflectionCandidate, "id" | "basis">;
 type ModelOutcome<Output> =
   | { readonly ok: true; readonly text: Output }
   | { readonly ok: false; readonly attempts: readonly Attempt[] };
+type ProfiledRequest = {
+  readonly agent: string;
+  readonly profile: ActivationProfile;
+  readonly overhead: number;
+};
 
 const IDLE: Idle = { kind: "idle" };
+
+function hostStateTokens(section?: SectionInputs): number {
+  return section?.hostState ? estimateTokenCount(renderHostState(section.hostState)) : 0;
+}
 
 function latestUnits(
   tape: ReturnType<typeof transcriptTape>,
@@ -279,6 +307,9 @@ export class Session {
   private visibleIds = new Set<string>();
   private checkedAnchor?: string;
   private lastRunStart?: string;
+  private lastExecution?: { busy: number; idle?: number };
+  private profileModel?: { key: string; window?: number; ttl: number };
+  activationThreshold = THRESHOLDS.messageTokens;
   private lastShapedGenerate?: ModelRef & { at: number };
   private boundary: Anchor = { seen: [] };
   private aliases?: MemorySnapshot["aliases"];
@@ -304,8 +335,13 @@ export class Session {
     this.project = createProjection(deps.time.day);
   }
 
-  shape(messages: readonly RequestMessage[], model: ModelRef, access?: RecallAccess) {
-    return this.turns.run(() => this.shapeTurn(messages, model, access));
+  shape(
+    messages: readonly RequestMessage[],
+    model: ModelRef,
+    access?: RecallAccess,
+    profile?: ProfiledRequest,
+  ) {
+    return this.turns.run(() => this.shapeTurn(messages, model, access, profile));
   }
 
   shapeGenerate(messages: RequestMessage[], model: ModelRef): Promise<RequestMessage[]> {
@@ -408,6 +444,7 @@ export class Session {
     messages: readonly RequestMessage[],
     model: ModelRef,
     access?: RecallAccess,
+    profiled?: ProfiledRequest,
   ) {
     const prepared = await this.lock.run(async () => {
       if (this.disposed) return;
@@ -466,6 +503,7 @@ export class Session {
       if (this.disposed) return;
       const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
         observedUnitIds: snapshot.engine.observedUnitIds,
+        rawPins: profiled ? snapshot.engine.exemptUnitIds : undefined,
         memo: this.tokens,
       });
       snapshot = await this.publishIfCheckpointed(
@@ -477,7 +515,7 @@ export class Session {
       let { engine } = snapshot;
       this.boundary = boundary;
       const anchor = runAnchorId(transcript.units);
-      const runStart = anchor !== undefined && anchor !== this.lastRunStart;
+      const newAnchor = anchor !== undefined && anchor !== this.lastRunStart;
       const now = this.deps.clock();
       const generate = this.lastShapedGenerate;
       const assistantAt = transcript.lastAssistant?.createdAt;
@@ -485,9 +523,42 @@ export class Session {
         generate?.providerID === model.providerID && generate.id === model.id
           ? Math.max(assistantAt ?? 0, generate.at)
           : assistantAt;
+      let execution: Awaited<ReturnType<ContextHost["executionTime"]>> | undefined;
+      let runStart = newAnchor;
+      let budget = Infinity;
+      this.activationThreshold = profiled?.profile.pendingTokens ?? THRESHOLDS.messageTokens;
+      if (profiled) {
+        const modelKey = JSON.stringify(model);
+        const [limits, time] = await Promise.all([
+          this.profileModel?.key === modelKey
+            ? this.profileModel
+            : this.deps.host.activationModel(model).catch(() => undefined),
+          profiled.profile.atWakeOnly && anchor
+            ? this.deps.host.executionTime(this.id).catch(() => undefined)
+            : undefined,
+        ]);
+        this.profileModel = limits && { key: modelKey, ...limits };
+        budget = safetyBudget(limits?.window, profiled.overhead);
+        execution = time;
+        if (profiled.profile.atWakeOnly) {
+          const busy = time?.busy;
+          runStart =
+            busy !== undefined &&
+            busy > (time?.idle ?? 0) &&
+            (busy !== this.lastExecution?.busy || time?.idle !== this.lastExecution.idle) &&
+            (assistantAt === undefined || assistantAt < busy);
+          if (runStart && busy !== undefined) this.lastExecution = { busy, idle: time?.idle };
+        }
+      } else {
+        this.profileModel = undefined;
+      }
       if (runStart)
         this.cacheTtlMs =
-          lastActivityAt !== undefined ? await this.deps.host.cacheTtlMs(model) : undefined;
+          lastActivityAt === undefined
+            ? undefined
+            : profiled
+              ? this.profileModel?.ttl
+              : await this.deps.host.cacheTtlMs(model);
       const chunkIds = staleChunkIds(engine, new Set(tape.heads.keys()));
       if (chunkIds.length > 0) {
         ({ engine } = await this.save({
@@ -497,24 +568,54 @@ export class Session {
           change: { kind: "discard", chunkIds },
         }));
       }
+      const timing: RunStart | undefined = runStart
+        ? {
+            now,
+            provider: model.providerID,
+            lastProvider: transcript.lastAssistant?.provider,
+            lastActivityAt,
+            cacheTtlMs: this.cacheTtlMs,
+          }
+        : undefined;
       const actions = !boundary.anchor
         ? []
-        : runStart
-          ? decideRunStart(transcript.units, engine, {
-              now,
-              provider: model.providerID,
-              lastProvider: transcript.lastAssistant?.provider,
-              lastActivityAt,
-              cacheTtlMs: this.cacheTtlMs,
-            })
-          : decideStep(transcript.units, engine, this.gates(now));
-      return { transcript, actions, runStart: runStart ? anchor : undefined };
+        : profiled
+          ? decideProfileStep(
+              transcript.units,
+              engine,
+              this.gates(now),
+              profiled.profile,
+              timing,
+              budget,
+              hostStateTokens(snapshot.section),
+            )
+          : timing
+            ? decideRunStart(transcript.units, engine, timing)
+            : decideStep(transcript.units, engine, this.gates(now));
+      if (profiled)
+        this.deps.traced(this.id, {
+          event: "activation-policy",
+          agent: profiled.agent,
+          threshold: this.activationThreshold,
+          pendingTokens: computeStatus(transcript.units, engine).pendingTokens,
+          atWakeOnly: profiled.profile.atWakeOnly,
+          runStart,
+          busy: execution?.busy,
+          safetyBudget: Number.isFinite(budget) ? budget : null,
+          actions: actions.map(({ kind }) => kind),
+        });
+      return {
+        transcript,
+        actions,
+        runStart: runStart && !profiled,
+        anchor: newAnchor ? anchor : undefined,
+      };
     });
 
     if (!prepared) return { messages: messages.slice(), markEmitted: () => {} };
-    const { transcript, actions, runStart } = prepared;
+    const { transcript, actions, runStart, anchor: runAnchor } = prepared;
     await this.perform(actions, transcript);
-    if (runStart !== undefined) {
+    if (runStart) {
       const next = await this.lock.run(async () =>
         continueRunStart(
           transcript.units,
@@ -525,7 +626,7 @@ export class Session {
       await this.perform(next, transcript);
     }
     return this.lock.run(async () => {
-      if (runStart !== undefined) this.lastRunStart = runStart;
+      if (runAnchor !== undefined) this.lastRunStart = runAnchor;
       let snapshot = await this.deps.store.read(this.id);
       const now = this.deps.clock();
       const day = this.deps.time.day;
@@ -938,6 +1039,10 @@ export class Session {
     this.counts = undefined;
   }
 
+  invalidateModelLimits() {
+    this.profileModel = undefined;
+  }
+
   private async readStatusSnapshot() {
     if (this.statusSnapshot) return this.statusSnapshot;
     const snapshot = await this.deps.store.inspect(this.id);
@@ -1064,13 +1169,13 @@ export class Session {
           await this.lock.run(() => this.activate(action.chunks, action.trigger, transcript));
           break;
         case "buffer":
-          await this.lock.run(() => this.startBuffer(action.units, transcript));
+          await this.lock.run(() => this.startBuffer(action.units, transcript, action.bounded));
           break;
         case "block":
-          await this.block(transcript);
+          await this.block(transcript, action.budget);
           break;
         case "reflect":
-          await this.reflect(transcript);
+          await this.reflect(transcript, action.publish);
           break;
       }
     }
@@ -1139,6 +1244,7 @@ export class Session {
     port: ModelPort<Input, Output>,
     prepare: () => Input | Promise<Input>,
     accept: (text: Omit<Output, "attempts">) => Promise<unknown> | undefined,
+    continued?: () => Promise<void>,
   ): void {
     const { promise, resolve } = Promise.withResolvers<void>();
     const key = kind === "reflect" ? "reflection" : "observation";
@@ -1154,12 +1260,16 @@ export class Session {
     const finish = (outcome?: ModelOutcome<Output>) =>
       this.lock.run(async () => {
         if (!isCurrent()) return;
+        let committed = false;
         try {
           if (!outcome) {
             this.deps.fail(this.id, "context");
           } else if (outcome.ok) {
             await accept(forRecord(outcome.text));
-            if (isCurrent()) this.modelServed(kind, outcome.text);
+            if (isCurrent()) {
+              this.modelServed(kind, outcome.text);
+              committed = true;
+            }
           } else {
             this.modelFailed(kind, outcome.attempts);
           }
@@ -1169,6 +1279,8 @@ export class Session {
           if (isCurrent()) this.setSlot(key, IDLE);
           work.settle();
         }
+        if (committed && continued && !this.preparing && this.waitingFor !== work)
+          await continued().catch(() => this.deps.fail(this.id, "context"));
       });
     setImmediate(() => {
       if (!isCurrent()) return;
@@ -1194,9 +1306,17 @@ export class Session {
     return this.deps.host.titleOf(this.id).catch(() => undefined);
   }
 
-  private async startBuffer(units: readonly Unit[], transcript: IndexedTranscript) {
+  private startBuffer(units: readonly Unit[], transcript: IndexedTranscript, bounded = false) {
+    return this.bufferBatches(bounded ? observationBatches(units) : [units], transcript, bounded);
+  }
+
+  private async bufferBatches(
+    [units, ...remaining]: readonly (readonly Unit[])[],
+    transcript: IndexedTranscript,
+    bounded: boolean,
+  ) {
     const port = this.deps.observer;
-    if (!port || this.observation.kind !== "idle" || this.disposed) return;
+    if (!units || !port || this.observation.kind !== "idle" || this.disposed) return;
     const snapshot = await this.deps.store.read(this.id);
     const facts = this.facts;
     const chunk = observationChunk(units);
@@ -1205,14 +1325,23 @@ export class Session {
       port,
       async () => ({
         ...observerMemory(snapshot, "buffer"),
-        transcript: renderTranscript(transcript, units, facts, this.deps.time.zone),
+        transcript: bounded
+          ? renderBoundedTranscript(
+              transcript,
+              units,
+              facts,
+              this.deps.time.zone,
+              OBSERVER_BATCH_TOKENS,
+            )
+          : renderTranscript(transcript, units, facts, this.deps.time.zone),
         priorTitle: await this.title(),
       }),
       (text) => this.commit({ kind: "buffer", chunk: { ...text, ...chunk } }),
+      remaining.length ? () => this.bufferBatches(remaining, transcript, bounded) : undefined,
     );
   }
 
-  private async block(transcript: IndexedTranscript) {
+  private async block(transcript: IndexedTranscript, budget?: number) {
     const pending = await this.lock.run(() =>
       this.observation.kind === "buffer" ? this.observation : undefined,
     );
@@ -1230,23 +1359,54 @@ export class Session {
     const plan = await this.lock.run(async () => {
       if (this.disposed || this.observation.kind === "block") return;
       if (pending && this.observation === pending) this.retire("observation");
-      const { engine } = await this.deps.store.read(this.id);
-      const plan = planBlocking(transcript.units, engine, port?.available() ?? false);
-      await this.activate(plan.activate, "block", transcript);
+      const { engine, section } = await this.deps.store.read(this.id);
+      const canObserve = port?.available() ?? false;
+      let plan =
+        budget === undefined
+          ? { ...planBlocking(transcript.units, engine, canObserve), publish: true }
+          : planProfileBlocking(
+              transcript.units,
+              engine,
+              canObserve,
+              budget,
+              hostStateTokens(section),
+            );
+      const activated = await this.activate(plan.activate, "block", transcript);
+      if (budget !== undefined && activated) {
+        plan = planProfileBlocking(
+          transcript.units,
+          activated.engine,
+          canObserve,
+          budget,
+          hostStateTokens(activated.section),
+        );
+      }
       if (!port || plan.batches.length === 0 || this.disposed) return;
-      const memory = observerMemory(await this.deps.store.read(this.id), "block");
+      const memory = observerMemory(
+        await this.deps.store.read(this.id),
+        plan.publish ? "block" : "buffer",
+      );
       const batches = plan.batches.map((units) => ({
         chunk: observationChunk(units),
         request: {
           ...memory,
-          transcript: renderTranscript(transcript, units, this.facts, this.deps.time.zone),
+          transcript:
+            budget === undefined
+              ? renderTranscript(transcript, units, this.facts, this.deps.time.zone)
+              : renderBoundedTranscript(
+                  transcript,
+                  units,
+                  this.facts,
+                  this.deps.time.zone,
+                  OBSERVER_BATCH_TOKENS,
+                ),
         },
       }));
       const work = this.reserveBlock(
         batches.reduce((sum, { chunk }) => sum + chunk.messageTokens, 0),
       );
       this.setSlot("observation", work);
-      return { port, work, batches };
+      return { port, work, batches, publish: plan.publish };
     });
     if (!plan) return;
     const { work, batches } = plan;
@@ -1281,8 +1441,10 @@ export class Session {
           if (!this.isCurrent("observation", work)) return;
           await this.commit({ kind: "buffer", chunk });
         }
-        const { engine } = await this.deps.store.read(this.id);
-        await this.activate(activatableChunks(engine, transcript.units), "block", transcript);
+        if (plan.publish) {
+          const { engine } = await this.deps.store.read(this.id);
+          await this.activate(activatableChunks(engine, transcript.units), "block", transcript);
+        }
         this.backoff = recordSuccess(this.backoff, "block");
         this.deps.succeeded(this.id, "block");
       });
@@ -1293,7 +1455,7 @@ export class Session {
     }
   }
 
-  private async reflect(transcript: IndexedTranscript) {
+  private async reflect(transcript: IndexedTranscript, publish = true) {
     const port = this.deps.reflector;
     const decision = await this.lock.run(async () => {
       const { engine, section } = await this.deps.store.read(this.id);
@@ -1305,9 +1467,12 @@ export class Session {
         reflectionInFlight: this.reflection.kind !== "idle",
       });
       if (action === "activate-buffer") {
-        await this.activateReflection(transcript);
+        if (publish) await this.activateReflection(transcript);
       } else if (port?.available() && !isBackedOff(this.backoff, "reflect", this.deps.clock())) {
-        if (action === "start-buffer") {
+        if (
+          action === "start-buffer" ||
+          (!publish && action === "sync" && this.reflection.kind === "idle")
+        ) {
           const { request, candidate } = this.reflectionJob(section, "buffer");
           this.detach(
             "reflect",
@@ -1319,7 +1484,7 @@ export class Session {
               if (!this.disposed && reflectionIsLive(result, section)) this.reflected = result;
             },
           );
-        } else if (action === "sync" && this.reflection.kind !== "block") {
+        } else if (publish && action === "sync" && this.reflection.kind !== "block") {
           return {
             port,
             pending: this.reflection.kind === "buffer" ? this.reflection : undefined,

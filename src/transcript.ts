@@ -242,6 +242,23 @@ export function renderTranscript(
   );
 }
 
+export function renderBoundedTranscript(
+  transcript: IndexedTranscript,
+  units: readonly Unit[],
+  facts: RowFactIndex,
+  timeZone: string,
+  budget: number,
+): string {
+  const text = renderTranscript(transcript, units, facts, timeZone);
+  if (estimateTokenCount(text) <= budget) return text;
+  const render = unitRenderer(transcript, facts, timeZone, OBSERVER_CAPS);
+  const perUnit = Math.floor(budget / units.length) - 2;
+  return truncateByTokens(
+    units.map(({ id }) => truncateByTokens(render(id), perUnit)).join("\n\n"),
+    budget,
+  );
+}
+
 export function unitRenderer(
   transcript: IndexedTranscript,
   facts: RowFactIndex,

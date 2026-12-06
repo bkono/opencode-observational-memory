@@ -92,6 +92,14 @@ function fixtureOutput(batch: number, count: number) {
   return [`Batch ${batch}. The only fact to remember is: ${fact}.`, ...lines].join("\n");
 }
 
+function orchestratorOutput(batch: number) {
+  const lines = Array.from({ length: 1_500 }, (_, i) => {
+    const row = batch * 1_500 + i;
+    return `ledger:${row}|${(row * 7691) % 1000037},${(row * 547) % 970021},${(row * 3097) % 270029};state:${row % 9}!row#${(row * 173) % 140009}`;
+  });
+  return [`Batch ${batch}. Check the ledger only once.`, ...lines].join("\n");
+}
+
 export default {
   id: "om.live.real",
   async setup(ctx) {
@@ -101,6 +109,7 @@ export default {
     const seed = seedPath ? seedSchema.parse(JSON.parse(readFileSync(seedPath, "utf8"))) : [];
     const lane = process.env.OPENCODE_OM_LIVE_LANE;
     const stateLane = lane === "L19-openai" || lane === "L19-claude";
+    const orchestratorLane = lane === "L20-openai" || lane === "L20-claude";
     const reflectionLane = lane === "L18" || lane === "L18b";
     if (lane === "L17" && path.basename(ctx.location.directory) === "no-om-location") return;
     const phase5 = lane !== undefined && phase5Lanes.has(lane);
@@ -221,8 +230,42 @@ export default {
             emit({ event: "state-hold", sessionID });
             await delay(120_000, undefined, { signal });
           }
+          if (orchestratorLane && !bulk && (batch === 4 || batch === 5)) {
+            const { parentID } = await ctx.session.get({ sessionID });
+            if (parentID) {
+              const release = path.join(ctx.location.directory, `release-${batch}`);
+              const deadline = Date.now() + 120_000;
+              emit({ event: "orchestrator-child-hold", sessionID, parentID, batch });
+              while (!existsSync(release) && Date.now() < deadline)
+                await delay(100, undefined, { signal });
+              if (!existsSync(release))
+                throw new Error("Orchestrator fixture did not release child");
+            }
+          }
+          if (orchestratorLane && !bulk && batch === 6) {
+            const deadline = Date.now() + 60_000;
+            while (Date.now() < deadline) {
+              const { engine } = await store.read(sessionID);
+              const ready = engine.buffered.find(({ messageTokens }) => messageTokens >= 30_000);
+              if (ready) {
+                emit({
+                  event: "orchestrator-buffer-ready",
+                  sessionID,
+                  call: hookCount.get(sessionID),
+                  chunkID: ready.id,
+                });
+                return {
+                  content: `The ledger is ready. End the turn.\n${"keep the recent tail ".repeat(900)}`,
+                };
+              }
+              await delay(100, undefined, { signal });
+            }
+            throw new Error("Orchestrator fixture did not finish observing the ledger");
+          }
           const content = bulk
-            ? fixtureOutput(batch, lane === "L8b" ? 24 : lane === "L8" ? 60 : 370)
+            ? orchestratorLane
+              ? orchestratorOutput(batch)
+              : fixtureOutput(batch, lane === "L8b" ? 24 : lane === "L8" ? 60 : 370)
             : `Batch ${batch}: ${FACTS[batch - 1]}.`;
           emit({ event: "fixture", sessionID, batch, bulk, tokens: estimateTokenCount(content) });
           return { content };
@@ -468,6 +511,7 @@ export default {
           });
           const { engine: projected } = await store.read(sessionID);
           if (isChild && lane === "L9-off") emit({ sessionID, lane: "child" });
+          const tail = orchestratorLane ? raw.findLast(({ id }) => id !== undefined) : undefined;
           emit({
             event: "hook",
             sessionID,
@@ -476,6 +520,9 @@ export default {
             cursorScans: scans.count,
             cursorScanMs: scans.ms,
             ...observePrefix(event.messages),
+            ...(tail?.metadata?.source === "subagent" && {
+              backgroundChild: tail.metadata.childID,
+            }),
             checkpoint: raw.some(({ content }) =>
               content.some(
                 (part) => part.type === "text" && part.text.includes("<conversation-checkpoint>"),
