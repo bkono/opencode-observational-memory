@@ -322,7 +322,7 @@ The runner writes `session.execution.started` before draining an idle session an
 
 The 6k buffer interval and its existing ramp still use Mastra's values. For an override, the 60k blocking backstop measures unbuffered work rather than buffered raw history waiting for activation. One background slot drains safe batches in order. Batches target at most 12k local input tokens, and their rendered transcript is capped at 12k, including oversized individual units. The previous-observation excerpt remains capped at 1k. Backlog observation does not publish while the request still fits. Reflection starts at the same active-memory thresholds. Wake-only holds its result until a wake or a safety publication.
 
-Safety applies when local pending plus active memory approaches the actual request model's input window. OM subtracts the request's estimated system and tool definitions and reserves the greater of 20% or 16k, capped at half the window. It can publish ready chunks mid-run, then use the existing blocking path if still necessary. These are local estimates; the host's own automatic compaction runs before the context hook and still has the final say.
+Safety applies when projected visible input approaches the request model's input window. OM counts pending history, active memory, pinned raw units, and passthrough messages, plus estimated system and tool definitions. It reserves the greater of 20% or 16k, capped at half the window. It can publish ready chunks mid-run, then use the existing blocking path if still necessary. These are local estimates; the host's own automatic compaction runs before the context hook and still has the final say.
 
 - Cache `tokenx@1.6.0` counts by unit id (D15, F36). Skip counting activated units. Mastra Code's thresholds use `tokenx` estimates. Exact BPE stalls the hook on long pre-tokens.
 - Count each unit as one Mastra message: `round(E(role) + payload + 3.8 × (1 + extra) − 12 × jsonAdjustments)`. `E` is the `tokenx` estimate. Include owned tool results in the assistant unit, with one `extra` per outcome and one adjustment per structured argument or successful structured result. A nonempty conversation adds 24 once to the sum of its unit counts.
@@ -492,7 +492,7 @@ Run `node scripts/replay-activation.mjs ~/.cache/sbd-orch-analysis`. Add `--one-
 | OM TTL | Policy | Activations | Reflections | Weighted primary input |
 |---|---|---:|---:|---:|
 | Catalog fallback | Default | 198 | 10 | 44.07M |
-| Catalog fallback | 100k, any step | 103 | 9 | 36.21M |
+| Catalog fallback | 100k, any step | 106 | 9 | 36.62M |
 | Catalog fallback | 100k, wake only | 99 | 9 | 36.27M |
 | Catalog fallback | 150k, wake only | 94 | 9 | 36.69M |
 | One hour | Default | 159 | 7 | 39.37M |
@@ -502,7 +502,7 @@ Run `node scripts/replay-activation.mjs ~/.cache/sbd-orch-analysis`. Add `--one-
 
 The replay uses 1,492 measured successful calls across 12 traces. It excludes 18 error or unmeasured rows and finds 336 executions from the stored idle markers. It runs the engine over one approximate unit of new provider input per call. It assumes ready batches finish between calls, summaries are 10% of observed input, and every publication invalidates the reusable prompt. It weights Claude cache reads at 0.1 and writes at 2, and OpenAI reads at 0.1 and writes at 1. The results compare policies under those assumptions. They are neither invoices nor a measurement of production savings, native sync, or observer latency. Observer input stayed within 0.2% across policies.
 
-Use 100k and wake-only for the orchestrator. It uses 18% to 22% less weighted primary input than default in both replay arms. It uses fewer activations than 100k at any step, with cost within 0.8% of that alternative. The any-step option allows in-run resyncs. A 150k wake-only threshold further reduces activation count but costs more in both TTL arms. The live L20 lanes use 30k to exercise the same wake and buffering rules on shorter fixtures.
+Use 100k and wake-only for the orchestrator. It uses 18% to 22% less weighted primary input than default and about 1% less than 100k at any step in both replay arms. The any-step option also allows in-run resyncs. A 150k wake-only threshold further reduces activation count but costs more in both TTL arms. The live L20 lanes use 30k to exercise the same wake and buffering rules on shorter fixtures.
 
 ## 9. Test plan
 

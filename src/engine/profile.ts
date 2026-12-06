@@ -13,7 +13,7 @@ import {
   type StepAction,
   shouldBuffer,
 } from "./step.ts";
-import { selectSafePrefix, type Unit } from "./units.ts";
+import { exemptUnitIds, selectSafePrefix, type Unit } from "./units.ts";
 
 export interface ActivationProfile {
   readonly pendingTokens: number;
@@ -45,6 +45,21 @@ export function safetyBudget(window: number | undefined, overhead: number): numb
   return Math.max(0, Math.floor(window - reserve - overhead));
 }
 
+function projectedTokens(
+  units: readonly Unit[],
+  state: EngineState,
+  pendingTokens: number,
+): number {
+  let tokens = pendingTokens + state.observationTokens;
+  for (const unit of units)
+    if (
+      !unit.observable ||
+      (state.observedUnitIds.has(unit.id) && state.exemptUnitIds.has(unit.id))
+    )
+      tokens += unit.tokens;
+  return tokens;
+}
+
 export function decideProfileStep(
   units: readonly Unit[],
   state: EngineState,
@@ -55,7 +70,7 @@ export function decideProfileStep(
 ): StepAction[] {
   const actions: StepAction[] = [];
   let status = computeStatus(units, state);
-  const emergency = status.pendingTokens + status.observationTokens >= budget;
+  const emergency = projectedTokens(units, state, status.pendingTokens) >= budget;
   const canPublish = runStart !== undefined || !profile.atWakeOnly;
   const atThreshold = status.pendingTokens >= profile.pendingTokens;
   const trigger = runStart
@@ -69,7 +84,7 @@ export function decideProfileStep(
     const chunks = ready.slice(0, count);
     if (chunks.length) {
       actions.push({ kind: "activate", chunks, trigger });
-      state = applyActivation(state, chunks, state.exemptUnitIds);
+      state = applyActivation(state, chunks, exemptUnitIds(units));
       status = computeStatus(units, state);
     }
   }
@@ -97,10 +112,11 @@ export function planProfileBlocking(
   budget: number,
 ) {
   const before = computeStatus(units, state);
-  const emergency = before.pendingTokens + before.observationTokens >= budget;
+  const emergency = projectedTokens(units, state, before.pendingTokens) >= budget;
   const activate = emergency ? activatableChunks(state, units) : [];
-  const after = computeStatus(units, applyActivation(state, activate, state.exemptUnitIds));
-  const publish = after.pendingTokens + after.observationTokens >= budget;
+  const projected = applyActivation(state, activate, exemptUnitIds(units));
+  const after = computeStatus(units, projected);
+  const publish = projectedTokens(units, projected, after.pendingTokens) >= budget;
   const batches =
     canObserve && (publish || after.unbufferedTokens >= THRESHOLDS.observationBlockAfter)
       ? observationBatches(selectSafePrefix(after.unbuffered.filter((unit) => unit.read)))

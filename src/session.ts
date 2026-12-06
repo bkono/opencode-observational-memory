@@ -114,6 +114,7 @@ type SessionTrace =
       event: "activation-policy";
       agent: string;
       threshold: number;
+      pendingTokens: number;
       atWakeOnly: boolean;
       runStart: boolean;
       busy?: number;
@@ -497,6 +498,7 @@ export class Session {
       if (this.disposed) return;
       const transcript = indexTranscript(tape, this.facts, this.deps.time.timestamp, this.markers, {
         observedUnitIds: snapshot.engine.observedUnitIds,
+        rawPins: profiled ? snapshot.engine.exemptUnitIds : undefined,
         memo: this.tokens,
       });
       snapshot = await this.publishIfCheckpointed(
@@ -589,6 +591,7 @@ export class Session {
           event: "activation-policy",
           agent: profiled.agent,
           threshold: this.activationThreshold,
+          pendingTokens: computeStatus(transcript.units, engine).pendingTokens,
           atWakeOnly: profiled.profile.atWakeOnly,
           runStart,
           busy: execution?.busy,

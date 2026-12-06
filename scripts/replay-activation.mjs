@@ -170,11 +170,10 @@ function simulate(calls, profile) {
         }
       }
     }
-    if (profile)
-      perform(
-        decideProfileStep(view, state, gates, profile, call.wake ? timing : undefined, budget),
-      );
-    else if (call.pseudoStart) {
+    if (profile) {
+      const start = profile.atWakeOnly ? call.wake : call.pseudoStart;
+      perform(decideProfileStep(view, state, gates, profile, start ? timing : undefined, budget));
+    } else if (call.pseudoStart) {
       perform(decideRunStart(view, state, timing));
       perform(continueRunStart(view, state, gates));
     } else perform(decideStep(view, state, gates));

@@ -1,6 +1,6 @@
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { estimateTokenCount } from "tokenx";
-import { applyReadRule, type Unit } from "./engine/index.ts";
+import { applyReadRule, exemptUnitIds, type Unit } from "./engine/index.ts";
 import type { RowFact } from "./host.ts";
 import { formatTemporalGap } from "./upstream/date-utils.ts";
 
@@ -203,7 +203,11 @@ export function indexTranscript(
   facts: RowFactIndex,
   timestamp: Intl.DateTimeFormat,
   emittedMarkers: ReadonlyMap<string, string | undefined>,
-  counts: { readonly observedUnitIds: ReadonlySet<string>; readonly memo: Map<string, number> },
+  counts: {
+    readonly observedUnitIds: ReadonlySet<string>;
+    readonly memo: Map<string, number>;
+    readonly rawPins?: ReadonlySet<string>;
+  },
 ): IndexedTranscript {
   let lastAssistant: IndexedTranscript["lastAssistant"];
   let previousEnd: number | undefined;
@@ -215,7 +219,7 @@ export function indexTranscript(
     const injected = fact?.kind === "injected";
     const assistant = fact?.kind === "assistant" ? fact : undefined;
     const observed = counts.observedUnitIds.has(head.id);
-    if (observed) counts.memo.delete(head.id);
+    if (observed && !counts.rawPins) counts.memo.delete(head.id);
     if (role === "assistant") lastAssistant = assistant;
     const gap =
       role === "user" && !injected && createdAt !== undefined && previousEnd !== undefined
@@ -239,6 +243,16 @@ export function indexTranscript(
           ? `${gap} — ${timestamp.format(createdAt)}`
           : undefined,
     });
+  }
+  if (counts.rawPins && counts.observedUnitIds.size) {
+    const nextPins = exemptUnitIds(inputs);
+    for (const unit of inputs) {
+      if (!counts.observedUnitIds.has(unit.id)) continue;
+      if (counts.rawPins.has(unit.id) || nextPins.has(unit.id)) {
+        const head = tape.heads.get(unit.id);
+        if (head) unit.tokens = memoizedTokens(head, counts.memo);
+      } else counts.memo.delete(unit.id);
+    }
   }
   const units = applyReadRule(inputs);
   return {

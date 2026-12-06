@@ -77,9 +77,10 @@ export async function orchestratorLane({ api, project, sessionID, traces, until,
       assert.ok(activation.busy > time.idle, "The activation was not in a new execution");
       const hooks = parent().filter(({ event }) => event === "hook");
       const hook = hooks.find((event) => event.call === call);
-      assert.ok(
-        hook.backgroundResult,
-        "The host did not deliver a child completion to this request",
+      assert.equal(
+        hook.backgroundChild,
+        child.sessionID,
+        "The activating request did not carry the released child result",
       );
       assert.ok(hook.pendingTokens >= LIVE_THRESHOLD);
       assert.ok(hook.prefix);

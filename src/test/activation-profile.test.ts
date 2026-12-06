@@ -84,6 +84,44 @@ test("B2/B4/B70: deferral keeps buffering even with a large covered backlog, and
   });
 });
 
+test.each(["pinned request", "passthrough system message"])(
+  "B70: the safety cutoff counts a large %s still visible to the model",
+  async (kind) => {
+    const f = fixture({
+      profiles: new Map([["build", profile]]),
+      host: { activationModel: async () => ({ window: 128_000, ttl: 300_000 }) },
+    });
+    if (kind === "pinned request") {
+      const pinned = f.user(bulk(60_000));
+      const first = f.assistant();
+      await f.buffer("first", [pinned], 60_000);
+      await f.store.commit({
+        sessionId: SID,
+        at: f.now,
+        anchor: first,
+        change: {
+          kind: "activate",
+          chunkIds: ["first"],
+          trigger: "threshold",
+          visibleUnits: [user(pinned, 60_000)],
+        },
+      });
+    } else {
+      f.raw.push({ role: "system", content: [{ type: "text", text: bulk(60_000) }] });
+    }
+    const ready = f.assistant(bulk(70_000));
+    await f.buffer("ready", [ready], 70_000);
+    const result = await f.send();
+    expect(result.messages.some(({ id }) => id === ready)).toBe(false);
+    expect(result.messages).toContain(f.raw[0]);
+    expect(f.store.records(SID).at(-1)).toMatchObject({
+      kind: "activation",
+      trigger: "block",
+      chunkIds: ["ready"],
+    });
+  },
+);
+
 test("B36/B70: actual agent switch and mid-execution injections do not manufacture a wake", async () => {
   let busy = 0;
   let idle = 0;

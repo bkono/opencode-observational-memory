@@ -511,6 +511,7 @@ export default {
           });
           const { engine: projected } = await store.read(sessionID);
           if (isChild && lane === "L9-off") emit({ sessionID, lane: "child" });
+          const tail = orchestratorLane ? raw.findLast(({ id }) => id !== undefined) : undefined;
           emit({
             event: "hook",
             sessionID,
@@ -519,8 +520,8 @@ export default {
             cursorScans: scans.count,
             cursorScanMs: scans.ms,
             ...observePrefix(event.messages),
-            ...(orchestratorLane && {
-              backgroundResult: raw.some(({ metadata }) => metadata?.source === "subagent"),
+            ...(tail?.metadata?.source === "subagent" && {
+              backgroundChild: tail.metadata.childID,
             }),
             checkpoint: raw.some(({ content }) =>
               content.some(

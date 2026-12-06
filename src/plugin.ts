@@ -348,7 +348,14 @@ export function createContext(options: ContextOptions) {
             : undefined;
         const profile = options.profiles?.get(event.agent);
         const overhead = profile
-          ? estimateTokenCount(JSON.stringify([event.system, event.tools]))
+          ? estimateTokenCount(JSON.stringify([event.system, event.tools])) +
+            input.reduce(
+              (tokens, message) =>
+                message.role !== "tool" && (message.role === "system" || !message.id)
+                  ? tokens + estimateTokenCount(JSON.stringify(message.content))
+                  : tokens,
+              0,
+            )
           : 0;
         const { messages: output, markEmitted } = await session.shape(
           input,
