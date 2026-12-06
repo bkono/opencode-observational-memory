@@ -92,6 +92,14 @@ function fixtureOutput(batch: number, count: number) {
   return [`Batch ${batch}. The only fact to remember is: ${fact}.`, ...lines].join("\n");
 }
 
+function orchestratorOutput(batch: number) {
+  const lines = Array.from({ length: 1_500 }, (_, i) => {
+    const row = batch * 1_500 + i;
+    return `ledger:${row}|${(row * 7691) % 1000037},${(row * 547) % 970021},${(row * 3097) % 270029};state:${row % 9}!row#${(row * 173) % 140009}`;
+  });
+  return [`Batch ${batch}. Check the ledger only once.`, ...lines].join("\n");
+}
+
 export default {
   id: "om.live.real",
   async setup(ctx) {
@@ -235,10 +243,9 @@ export default {
             }
           }
           const content = bulk
-            ? fixtureOutput(
-                batch,
-                orchestratorLane ? 1_500 : lane === "L8b" ? 24 : lane === "L8" ? 60 : 370,
-              )
+            ? orchestratorLane
+              ? orchestratorOutput(batch)
+              : fixtureOutput(batch, lane === "L8b" ? 24 : lane === "L8" ? 60 : 370)
             : `Batch ${batch}: ${FACTS[batch - 1]}.`;
           emit({ event: "fixture", sessionID, batch, bulk, tokens: estimateTokenCount(content) });
           return { content };

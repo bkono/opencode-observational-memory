@@ -71,6 +71,21 @@ export async function orchestratorLane({ api, project, sessionID, traces, until,
       assert.ok(hook.pendingTokens >= LIVE_THRESHOLD);
       assert.ok(hook.prefix);
       assert.ok(requests.some(({ runStart, actions }) => !runStart && actions.includes("buffer")));
+      const messages = await api("GET", `${route}/message?limit=80&order=asc`);
+      const resultAt = messages.findIndex(
+        ({ type, metadata }) =>
+          type === "synthetic" &&
+          metadata?.source === "subagent" &&
+          metadata.childID === child.sessionID,
+      );
+      assert.ok(resultAt >= 0);
+      const beforeWake = messages
+        .slice(0, resultAt)
+        .findLast(({ type, tokens }) => type === "assistant" && tokens);
+      const afterWake = messages
+        .slice(resultAt + 1)
+        .find(({ type, tokens }) => type === "assistant" && tokens);
+      assert.ok(beforeWake && afterWake, "Expected provider usage around the wake");
       evidence.push({
         call,
         busy: activation.busy,
@@ -78,6 +93,7 @@ export async function orchestratorLane({ api, project, sessionID, traces, until,
         pendingTokens: hook.pendingTokens,
         chunkIDs: record.chunkIds,
         prefix: hook.prefix,
+        usage: { beforeWake: beforeWake.tokens, onWake: afterWake.tokens },
       });
     } finally {
       writeFileSync(release, "");

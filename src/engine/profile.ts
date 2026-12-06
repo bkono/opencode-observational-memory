@@ -83,8 +83,8 @@ export function decideProfileStep(
     !gates.bufferBackedOff &&
     shouldBuffer({ ...status, mustBlock: false })
   ) {
-    const [batch] = observationBatches(selectSafePrefix(status.unbuffered));
-    if (batch?.length) actions.push({ kind: "buffer", units: batch, bounded: true });
+    const units = selectSafePrefix(status.unbuffered);
+    if (units.length) actions.push({ kind: "buffer", units, bounded: true });
   }
   actions.push({ kind: "reflect", publish: canPublish || emergency });
   return actions;

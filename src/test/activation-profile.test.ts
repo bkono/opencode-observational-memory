@@ -62,7 +62,7 @@ test("B2/B4/B70: deferral keeps buffering even with a large covered backlog, and
   const units = read(history, assistant("a", 7_000), assistant("b", 7_000), user("tip", 4_000));
   expect(decideProfileStep(units, state, OPEN, profile, undefined, Infinity)[0]).toMatchObject({
     kind: "buffer",
-    units: [{ id: "a" }],
+    units: [{ id: "a" }, { id: "b" }, { id: "tip" }],
     bounded: true,
   });
   const backlog = read(history, ...Array.from({ length: 12 }, (_, i) => assistant(`a${i}`, 6_000)));

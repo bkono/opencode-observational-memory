@@ -28,6 +28,7 @@ import {
   exemptUnitIds,
   isBackedOff,
   OBSERVER_BATCH_TOKENS,
+  observationBatches,
   omittedUnitIds,
   planBlocking,
   planProfileBlocking,
@@ -1226,6 +1227,7 @@ export class Session {
     port: ModelPort<Input, Output>,
     prepare: () => Input | Promise<Input>,
     accept: (text: Omit<Output, "attempts">) => Promise<unknown> | undefined,
+    continued?: () => Promise<void>,
   ): void {
     const { promise, resolve } = Promise.withResolvers<void>();
     const key = kind === "reflect" ? "reflection" : "observation";
@@ -1241,12 +1243,16 @@ export class Session {
     const finish = (outcome?: ModelOutcome<Output>) =>
       this.lock.run(async () => {
         if (!isCurrent()) return;
+        let committed = false;
         try {
           if (!outcome) {
             this.deps.fail(this.id, "context");
           } else if (outcome.ok) {
             await accept(forRecord(outcome.text));
-            if (isCurrent()) this.modelServed(kind, outcome.text);
+            if (isCurrent()) {
+              this.modelServed(kind, outcome.text);
+              committed = true;
+            }
           } else {
             this.modelFailed(kind, outcome.attempts);
           }
@@ -1256,6 +1262,8 @@ export class Session {
           if (isCurrent()) this.setSlot(key, IDLE);
           work.settle();
         }
+        if (committed && continued && !this.preparing && this.waitingFor !== work)
+          await continued().catch(() => this.deps.fail(this.id, "context"));
       });
     setImmediate(() => {
       if (!isCurrent()) return;
@@ -1281,13 +1289,17 @@ export class Session {
     return this.deps.host.titleOf(this.id).catch(() => undefined);
   }
 
-  private async startBuffer(
-    units: readonly Unit[],
+  private startBuffer(units: readonly Unit[], transcript: IndexedTranscript, bounded = false) {
+    return this.bufferBatches(bounded ? observationBatches(units) : [units], transcript, bounded);
+  }
+
+  private async bufferBatches(
+    [units, ...remaining]: readonly (readonly Unit[])[],
     transcript: IndexedTranscript,
-    bounded = false,
+    bounded: boolean,
   ) {
     const port = this.deps.observer;
-    if (!port || this.observation.kind !== "idle" || this.disposed) return;
+    if (!units || !port || this.observation.kind !== "idle" || this.disposed) return;
     const snapshot = await this.deps.store.read(this.id);
     const facts = this.facts;
     const chunk = observationChunk(units);
@@ -1308,6 +1320,7 @@ export class Session {
         priorTitle: await this.title(),
       }),
       (text) => this.commit({ kind: "buffer", chunk: { ...text, ...chunk } }),
+      remaining.length ? () => this.bufferBatches(remaining, transcript, bounded) : undefined,
     );
   }
 

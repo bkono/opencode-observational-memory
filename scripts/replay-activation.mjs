@@ -13,6 +13,7 @@ import {
   decideStep,
   EMPTY_STATE,
   exemptUnitIds,
+  observationBatches,
   planBlocking,
   planProfileBlocking,
   safetyBudget,
@@ -129,8 +130,10 @@ function simulate(calls, profile) {
     };
     function perform(actions) {
       for (const action of actions) {
-        if (action.kind === "buffer") observe(action.units);
-        else if (action.kind === "activate") activate(action.chunks);
+        if (action.kind === "buffer") {
+          for (const batch of action.bounded ? observationBatches(action.units) : [action.units])
+            observe(batch);
+        } else if (action.kind === "activate") activate(action.chunks);
         else if (action.kind === "block") {
           const plan =
             action.budget === undefined
