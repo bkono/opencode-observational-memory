@@ -174,3 +174,28 @@ test("B7/B70: serialized observer inputs stay bounded when one oversized unit re
   expect(result.messages[0]?.id).toBe(f.raw[0]?.id);
   expect((await f.store.read(SID)).engine.buffered).toHaveLength(2);
 });
+
+test("B12/B70: one background slot drains separate bounded batches without another request", async () => {
+  const calls: ObserveInput[] = [];
+  const completed = Promise.withResolvers<void>();
+  const f = fixture({
+    profiles: new Map([["build", profile]]),
+    observer: {
+      available: () => true,
+      run: async (request) => {
+        calls.push(request);
+        if (calls.length === 2) completed.resolve();
+        return { observations: "- Buffered history", observationTokens: 30 };
+      },
+    },
+  });
+  f.user();
+  f.tool(34_000);
+  const res = await f.send();
+  expect(res.messages).toEqual(f.raw);
+  await completed.promise;
+  await flushWork();
+  expect(calls.map(({ mode }) => mode)).toEqual(["buffer", "buffer"]);
+  expect((await f.store.read(SID)).engine.buffered).toHaveLength(2);
+  expect(f.store.records(SID).map(({ kind }) => kind)).toEqual(["chunk", "chunk"]);
+});

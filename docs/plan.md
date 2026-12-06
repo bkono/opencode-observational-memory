@@ -485,6 +485,25 @@ Offline regrading matched all 15 H counting grades, all 10 H recall grades, and 
 
 RULE P10 compares the answer with the fixture constant in the lane's `project/src/modules/m04.mjs`. P7 reconstructs the writes from saved tool results and patch diffs. The replay does not execute captured commands.
 
+### Orchestrator activation replay
+
+Run `node scripts/replay-activation.mjs ~/.cache/sbd-orch-analysis`. Add `--one-hour` to give both arms the one-hour OM TTL observed in the traces. The installed Fable model has no configured TTL, so OM's Mastra fallback is five minutes. The OpenAI trace uses the one-hour fallback. The raw cache-cost model considers a gap of one hour or a trace with under 5% cache reads a cold request in both runs.
+
+| OM TTL | Policy | Activations | Reflections | Weighted primary input |
+|---|---|---:|---:|---:|
+| Catalog fallback | Default | 198 | 10 | 44.07M |
+| Catalog fallback | 100k, any step | 103 | 9 | 36.21M |
+| Catalog fallback | 100k, wake only | 99 | 9 | 36.27M |
+| Catalog fallback | 150k, wake only | 94 | 9 | 36.69M |
+| One hour | Default | 159 | 7 | 39.37M |
+| One hour | 100k, any step | 41 | 5 | 30.88M |
+| One hour | 100k, wake only | 35 | 5 | 30.64M |
+| One hour | 150k, wake only | 25 | 4 | 32.56M |
+
+The replay uses 1,492 measured successful calls across 12 traces. It excludes 18 error or unmeasured rows and finds 336 executions from the stored idle markers. It runs the engine over one approximate unit of new provider input per call. It assumes ready batches finish between calls, summaries are 10% of observed input, and every publication invalidates the reusable prompt. It weights Claude cache reads at 0.1 and writes at 2, and OpenAI reads at 0.1 and writes at 1. The results compare policies under those assumptions. They are neither invoices nor a measurement of production savings, native sync, or observer latency. Observer input stayed within 0.2% across policies.
+
+Use 100k and wake-only for the orchestrator. It uses 18% to 22% less weighted primary input than default in both replay arms. It uses fewer activations than 100k at any step, with cost within 0.8% of that alternative. The any-step option allows in-run resyncs. A 150k wake-only threshold further reduces activation count but costs more in both TTL arms. The live L20 lanes use 30k to exercise the same wake and buffering rules on shorter fixtures.
+
 ## 9. Test plan
 
 - Unit and property tests run against a fake host (`ctx` with in-memory storage, recorded hooks, scripted `generate.text`). Test behavior, not prompt wording.

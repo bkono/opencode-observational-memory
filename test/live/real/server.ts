@@ -254,7 +254,9 @@ export default {
                   call: hookCount.get(sessionID),
                   chunkID: ready.id,
                 });
-                return { content: "The ledger is ready. End the turn." };
+                return {
+                  content: `The ledger is ready. End the turn.\n${"keep the recent tail ".repeat(900)}`,
+                };
               }
               await delay(100, undefined, { signal });
             }
