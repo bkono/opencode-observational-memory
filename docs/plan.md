@@ -314,6 +314,16 @@ Background buffering and reflection run as owned promises, cancelled on plugin c
 
 ### 6.5 Tokens and calibration
 
+#### Per-agent activation (D18)
+
+`activationByAgent` matches the primary context hook's `agent`. Every request uses its actual agent, including after a switch. An unconfigured agent immediately uses the original engine path. Switching into wake-only during an execution does not grant a wake.
+
+The runner writes `session.execution.started` before draining an idle session and one terminal event after it finishes. `ctx.session.get` exposes these projected `time.busy` and `time.idle` values. Wake-only requires a new unfinished execution, a trailing user or synthetic unit, and no assistant from that execution. Each execution is admitted at most once. This uses the committed state rather than racing the Promise event subscription. The existing B36 priority applies at that boundary. An event delivered mid-execution cannot open it. If the read fails, OM does not assume a wake.
+
+The 6k buffer interval and its existing ramp still use Mastra's values. For an override, the 60k blocking backstop measures unbuffered work rather than buffered raw history waiting for activation. One background slot drains safe batches in order. Batches target at most 12k local input tokens, and their rendered transcript is capped at 12k, including oversized individual units. The previous-observation excerpt remains capped at 1k. Backlog observation does not publish while the request still fits. Reflection starts at the same active-memory thresholds. Wake-only holds its result until a wake or a safety publication.
+
+Safety applies when local pending plus active memory approaches the actual request model's input window. OM subtracts the request's estimated system and tool definitions and reserves the greater of 20% or 16k, capped at half the window. It can publish ready chunks mid-run, then use the existing blocking path if still necessary. These are local estimates; the host's own automatic compaction runs before the context hook and still has the final say.
+
 - Cache `tokenx@1.6.0` counts by unit id (D15, F36). Skip counting activated units. Mastra Code's thresholds use `tokenx` estimates. Exact BPE stalls the hook on long pre-tokens.
 - Count each unit as one Mastra message: `round(E(role) + payload + 3.8 × (1 + extra) − 12 × jsonAdjustments)`. `E` is the `tokenx` estimate. Include owned tool results in the assistant unit, with one `extra` per outcome and one adjustment per structured argument or successful structured result. A nonempty conversation adds 24 once to the sum of its unit counts.
 - Retain a flat 256-token cost per attachment. Count a text compaction checkpoint as text and skip encrypted checkpoints, reasoning, and effort controls. OpenCode encodes denial as a tool error rather than a separate approval part. Host-only instructions and id-less messages are not OM units.

@@ -317,7 +317,10 @@ export function createContext(options: ContextOptions) {
   return {
     ...statusSource,
     modelsChanged() {
-      for (const id of sessions.keys()) changed(id);
+      for (const [id, session] of sessions) {
+        session.invalidateModelLimits();
+        changed(id);
+      }
     },
     placementChanged(sessionID: SessionID) {
       scopes.delete(sessionID);

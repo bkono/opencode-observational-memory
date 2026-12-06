@@ -302,7 +302,7 @@ export class Session {
   private checkedAnchor?: string;
   private lastRunStart?: string;
   private lastExecution?: { busy: number; idle?: number };
-  private profileWindow?: { key: string; tokens: number | undefined };
+  private profileModel?: { key: string; window?: number; ttl: number };
   activationThreshold = THRESHOLDS.messageTokens;
   private lastShapedGenerate?: ModelRef & { at: number };
   private boundary: Anchor = { seen: [] };
@@ -522,16 +522,16 @@ export class Session {
       this.activationThreshold = profiled?.profile.pendingTokens ?? THRESHOLDS.messageTokens;
       if (profiled) {
         const modelKey = JSON.stringify(model);
-        const [window, time] = await Promise.all([
-          this.profileWindow?.key === modelKey
-            ? this.profileWindow.tokens
-            : this.deps.host.inputWindow(model, this.id).catch(() => undefined),
+        const [limits, time] = await Promise.all([
+          this.profileModel?.key === modelKey
+            ? this.profileModel
+            : this.deps.host.activationModel(model).catch(() => undefined),
           profiled.profile.atWakeOnly && anchor
             ? this.deps.host.executionTime(this.id).catch(() => undefined)
             : undefined,
         ]);
-        if (window !== undefined) this.profileWindow = { key: modelKey, tokens: window };
-        budget = safetyBudget(window, profiled.overhead);
+        this.profileModel = limits && { key: modelKey, ...limits };
+        budget = safetyBudget(limits?.window, profiled.overhead);
         execution = time;
         if (profiled.profile.atWakeOnly) {
           const busy = time?.busy;
@@ -543,11 +543,15 @@ export class Session {
           if (runStart && busy !== undefined) this.lastExecution = { busy, idle: time?.idle };
         }
       } else {
-        this.profileWindow = undefined;
+        this.profileModel = undefined;
       }
       if (runStart)
         this.cacheTtlMs =
-          lastActivityAt !== undefined ? await this.deps.host.cacheTtlMs(model) : undefined;
+          lastActivityAt === undefined
+            ? undefined
+            : profiled
+              ? this.profileModel?.ttl
+              : await this.deps.host.cacheTtlMs(model);
       const chunkIds = staleChunkIds(engine, new Set(tape.heads.keys()));
       if (chunkIds.length > 0) {
         ({ engine } = await this.save({
@@ -1024,6 +1028,10 @@ export class Session {
   invalidateStatus() {
     this.statusSnapshot = undefined;
     this.counts = undefined;
+  }
+
+  invalidateModelLimits() {
+    this.profileModel = undefined;
   }
 
   private async readStatusSnapshot() {

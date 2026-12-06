@@ -21,7 +21,7 @@ export async function orchestratorLane({ api, project, sessionID, traces, until,
   for (let i = 1; i <= 2; i++) {
     const before = parent().length;
     const release = join(project, `release-${i + 3}`);
-    const dispatch = `In this round, call om_fixture with batch=${i} and bulk=true to load the ledger. After the tool returns, call subagent with agent="${WORKER}", description="Check the fixture ledger", and prompt="Call om_fixture with batch=${i + 3} and bulk=false. Wait for its result, then reply CHILD-${i}." Dispatch exactly one worker, then immediately finish the turn. When a new background-result arrives, reply exactly PROCESSED and call no tools.`;
+    const dispatch = `Call om_fixture with batch=${i} and bulk=true once to load the ledger. Then call subagent with agent="${WORKER}", description="Check the fixture ledger", and prompt="Call om_fixture with batch=${i + 3} and bulk=false. Wait for its result, then reply CHILD-${i}." Dispatch exactly one worker. Then call om_fixture with batch=6 and bulk=false once to confirm the ledger is ready. Finish the turn without waiting for the child. When a new background-result arrives, reply exactly PROCESSED and call no tools.`;
     await api("POST", `${route}/prompt`, { text: dispatch });
     const child = await until(
       ({ event, parentID, batch }) =>
@@ -48,9 +48,22 @@ export async function orchestratorLane({ api, project, sessionID, traces, until,
         `round ${i} oversized unit buffered`,
         90_000,
       );
+      const barrier = parent()
+        .slice(before)
+        .find(({ event }) => event === "orchestrator-buffer-ready");
+      assert.equal(
+        barrier?.chunkID,
+        ready.record.id,
+        "No ready oversized chunk before a mid-run model request",
+      );
+      assert.ok(parent().some(({ event, call }) => event === "hook" && call > barrier.call));
       writeFileSync(release, "");
       const landed = await until(
-        () => observed(i - 1),
+        ({ event, sessionID: owner, record }) =>
+          owner === sessionID &&
+          event === "record" &&
+          record.kind === "activation" &&
+          record.chunkIds.includes(ready.record.id),
         `wake ${i} activates ready observations`,
         90_000,
       );

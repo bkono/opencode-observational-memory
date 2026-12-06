@@ -242,6 +242,24 @@ export default {
                 throw new Error("Orchestrator fixture did not release child");
             }
           }
+          if (orchestratorLane && !bulk && batch === 6) {
+            const deadline = Date.now() + 60_000;
+            while (Date.now() < deadline) {
+              const { engine } = await store.read(sessionID);
+              const ready = engine.buffered.find(({ messageTokens }) => messageTokens >= 30_000);
+              if (ready) {
+                emit({
+                  event: "orchestrator-buffer-ready",
+                  sessionID,
+                  call: hookCount.get(sessionID),
+                  chunkID: ready.id,
+                });
+                return { content: "The ledger is ready. End the turn." };
+              }
+              await delay(100, undefined, { signal });
+            }
+            throw new Error("Orchestrator fixture did not finish observing the ledger");
+          }
           const content = bulk
             ? orchestratorLane
               ? orchestratorOutput(batch)

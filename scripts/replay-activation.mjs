@@ -18,9 +18,11 @@ import {
   planProfileBlocking,
   safetyBudget,
 } from "../src/engine/index.ts";
+import { resolveAutoActivationTTL } from "../src/upstream/activation-ttl.ts";
 
 const root = process.argv[2];
-assert.ok(root, "Usage: node scripts/replay-activation.mjs <trace directory>");
+assert.ok(root, "Usage: node scripts/replay-activation.mjs <trace directory> [--one-hour]");
+assert.ok(process.argv[3] === undefined || process.argv[3] === "--one-hour");
 const files = readdirSync(root)
   .filter((name) => /^m_.*\.json$/.test(name))
   .sort();
@@ -31,7 +33,7 @@ const gates = {
   bufferBackedOff: false,
   blockBackedOff: false,
 };
-const ttl = 3_600_000;
+const simulatedCacheLifetime = 3_600_000;
 
 function trace(file) {
   let idle = true;
@@ -82,8 +84,12 @@ function simulate(calls, profile) {
   const fixed = calls[0].context;
   const provider = calls[0].provider;
   const writes = provider === "claude-agent" ? 2 : 1;
-  // Inferred from the 594k peak for Fable and the catalog limit for the OpenAI trace.
-  const window = provider === "claude-agent" ? 1_000_000 : 400_000;
+  const ttl =
+    process.argv[3] === "--one-hour"
+      ? simulatedCacheLifetime
+      : resolveAutoActivationTTL({ provider, modelId: calls[0].scope });
+  // Local `model.list` input windows for the two models in these traces.
+  const window = provider === "claude-agent" ? 1_000_000 : 500_000;
   const budget = safetyBudget(window, fixed);
   let state = EMPTY_STATE;
   let seq = 0;
@@ -181,7 +187,10 @@ function simulate(calls, profile) {
       pendingTokens +
       state.observationTokens +
       pinned.reduce((sum, u) => sum + u.tokens, 0);
-    const cold = call.cold || call.gap >= ttl || activations + reflections !== previousActivations;
+    const cold =
+      call.cold ||
+      call.gap >= simulatedCacheLifetime ||
+      activations + reflections !== previousActivations;
     const uncached = cold ? projected : Math.min(projected, call.added);
     cost += uncached * writes + (projected - uncached) * 0.1;
     maxInput = Math.max(maxInput, projected);

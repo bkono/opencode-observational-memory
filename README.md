@@ -50,6 +50,28 @@ To override the server's local time zone for OM dates and timestamps, set `optio
 }
 ```
 
+## Delay activation for selected agents
+
+Set `options.activationByAgent` on the OM plugin to change when selected primary agents replace raw history with ready observations. The keys are OpenCode agent names.
+
+```json
+{
+	"package": "/absolute/path/to/opencode-observational-memory",
+	"options": {
+		"activationByAgent": {
+			"sbd-orchestrator": {
+				"pendingTokens": 100000,
+				"atWakeOnly": true
+			}
+		}
+	}
+}
+```
+
+`pendingTokens` defaults to 30,000 and accepts integers at or above that value. `atWakeOnly` defaults to `false`. When enabled, a user prompt or background result can activate ready observations on the first model request of a new OpenCode execution. Results delivered to an execution already in progress do not trigger a new wake. OM can still publish near the model's input limit, and host compaction remains available.
+
+The override follows the agent selected for each request. It applies only to named primary agents and keeps the default observation and reflection thresholds. Remove an entry to return that agent to the default 30,000-token activation behavior.
+
 ## Use OM
 
 OM runs automatically in primary sessions. The background observer records older messages as dated observations. At 30,000 pending tokens, OM can activate ready observations in place of the covered messages. At 40,000 observation tokens, OM can apply a buffered reflection that condenses older observations. When OM can safely handle compaction, including `/compact`, it updates memory and supplies a text checkpoint instead of running a second summarizer. Reverting restores earlier memory, and a fork inherits memory at its fork point. The model can call `om_recall` with an observation's range or a search query to look up details in the raw history.
