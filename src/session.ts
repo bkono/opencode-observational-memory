@@ -662,7 +662,7 @@ export class Session {
             : undefined,
         ]);
         this.profileModel = limits && { key: modelKey, ...limits };
-        budget = safetyBudget(limits?.window, profiled.overhead);
+        budget = safetyBudget(limits?.window, profiled.overhead, profiled.profile.midTurnTokens);
         execution = time;
         if (profiled.profile.atWakeOnly) {
           const busy = time?.busy;

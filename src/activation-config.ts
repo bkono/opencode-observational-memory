@@ -13,6 +13,7 @@ const profile = z.object({
   enabled: z.boolean().optional(),
   pendingTokens: z.int().min(THRESHOLDS.messageTokens).default(THRESHOLDS.messageTokens),
   atWakeOnly: z.boolean().default(false),
+  midTurnTokens: z.int().min(THRESHOLDS.messageTokens).optional(),
 });
 
 export function parseActivationConfig(input: unknown): ActivationConfig {
@@ -34,18 +35,27 @@ export function parseActivationConfig(input: unknown): ActivationConfig {
   if (byAgent && typeof byAgent === "object" && !Array.isArray(byAgent)) {
     for (const [agent, value] of Object.entries(byAgent)) {
       const parsed = profile.safeParse(value);
-      if (!parsed.success) {
+      if (
+        !parsed.success ||
+        (parsed.data.midTurnTokens !== undefined &&
+          parsed.data.midTurnTokens < parsed.data.pendingTokens)
+      ) {
         process.stderr.write(
           `[opencode-om] ignored invalid activation override for ${JSON.stringify(agent)}\n`,
         );
         continue;
       }
-      const { enabled: agentEnabled, pendingTokens, atWakeOnly } = parsed.data;
-      const configured = atWakeOnly || pendingTokens > THRESHOLDS.messageTokens;
+      const { enabled: agentEnabled, pendingTokens, atWakeOnly, midTurnTokens } = parsed.data;
+      const configured =
+        atWakeOnly || pendingTokens > THRESHOLDS.messageTokens || midTurnTokens !== undefined;
       if (agentEnabled === undefined && !configured) continue;
       overrides.set(agent, {
         ...(agentEnabled !== undefined && { enabled: agentEnabled }),
-        profile: { pendingTokens, atWakeOnly },
+        profile: {
+          pendingTokens,
+          atWakeOnly,
+          ...(midTurnTokens !== undefined && { midTurnTokens }),
+        },
       });
     }
   }
@@ -54,8 +64,8 @@ export function parseActivationConfig(input: unknown): ActivationConfig {
       const override = agent === undefined ? undefined : overrides.get(agent);
       if (!(override?.enabled ?? enabled)) return { enabled: false };
       if (!override) return { enabled: true };
-      const { atWakeOnly, pendingTokens } = override.profile;
-      return atWakeOnly || pendingTokens > THRESHOLDS.messageTokens
+      const { atWakeOnly, pendingTokens, midTurnTokens } = override.profile;
+      return atWakeOnly || pendingTokens > THRESHOLDS.messageTokens || midTurnTokens !== undefined
         ? { enabled: true, profile: override.profile }
         : { enabled: true };
     },

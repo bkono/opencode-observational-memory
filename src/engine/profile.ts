@@ -18,6 +18,7 @@ import { exemptUnitIds, selectSafePrefix, type Unit } from "./units.ts";
 export interface ActivationProfile {
   readonly pendingTokens: number;
   readonly atWakeOnly: boolean;
+  readonly midTurnTokens?: number;
 }
 
 export const OBSERVER_BATCH_TOKENS = THRESHOLDS.bufferTokens * BLOCKING_BATCH_FACTOR;
@@ -39,10 +40,15 @@ export function observationBatches(units: readonly Unit[]): Unit[][] {
   return batches;
 }
 
-export function safetyBudget(window: number | undefined, overhead: number): number {
-  if (window === undefined) return Infinity;
-  const reserve = Math.min(window / 2, Math.max(16_000, window * 0.2));
-  return Math.max(0, Math.floor(window - reserve - overhead));
+export function safetyBudget(
+  window: number | undefined,
+  overhead: number,
+  midTurnTokens?: number,
+): number {
+  const windowLimit =
+    window === undefined ? Infinity : window - Math.min(window / 2, Math.max(16_000, window * 0.2));
+  const limit = Math.min(windowLimit, midTurnTokens ?? Infinity);
+  return limit === Infinity ? Infinity : Math.max(0, Math.floor(limit - overhead));
 }
 
 function projectedTokens(
