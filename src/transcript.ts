@@ -94,7 +94,7 @@ function resultContent(content: Readonly<z.infer<typeof toolError>["content"]>):
     .join("\n");
 }
 
-function resultBody(result: ToolResult): string {
+export function resultBody(result: ToolResult): string {
   if (result.type === "content") return resultContent(result.value);
   if (result.type === "error") {
     const parsed = toolError.safeParse(result.value);
