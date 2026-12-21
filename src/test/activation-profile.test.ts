@@ -10,7 +10,7 @@ import {
   THRESHOLDS,
 } from "../engine/index.ts";
 import type { ObserveInput } from "../observer.ts";
-import { bulk, fixture, flushWork, MODEL, SID } from "./context-fixtures.ts";
+import { bulk, fixture, flushWork, MODEL, SID, text } from "./context-fixtures.ts";
 import { assistant, chunk, OPEN, read, user, withState } from "./engine-fixtures.ts";
 
 const profile = { pendingTokens: 100_000, atWakeOnly: true };
@@ -35,7 +35,7 @@ test("B70: only configured agent names receive a valid higher threshold or wake-
   expect(config.resolve("constructor")).toEqual({ enabled: true });
 });
 
-test("B72: midTurnTokens is parsed per enabled agent and can create a profile alone", () => {
+test("B72: midTurnTokens is parsed per agent and can create a profile alone", () => {
   const config = parseActivationConfig({
     activationByAgent: {
       lead: { pendingTokens: 100_000, atWakeOnly: true, midTurnTokens: 175_000 },
@@ -57,6 +57,18 @@ test("B72: midTurnTokens is parsed per enabled agent and can create a profile al
     profile: { pendingTokens: 100_000, atWakeOnly: true },
   });
   expect(config.resolve("ordinary")).toEqual({ enabled: true });
+});
+
+test("B72: midTurnTokens equal to pendingTokens is accepted", () => {
+  const config = parseActivationConfig({
+    activationByAgent: {
+      lead: { pendingTokens: 175_000, atWakeOnly: true, midTurnTokens: 175_000 },
+    },
+  });
+  expect(config.resolve("lead")).toEqual({
+    enabled: true,
+    profile: { pendingTokens: 175_000, atWakeOnly: true, midTurnTokens: 175_000 },
+  });
 });
 
 test("B72: invalid midTurnTokens entries are ignored with the stderr line", () => {
@@ -294,6 +306,138 @@ test("B72: a mid-turn wake-only request publishes only after the ceiling is cros
   const unlimited = await noCeiling.send();
   expect(unlimited.messages).toEqual(raw);
   expect(noCeiling.store.records(SID).filter(({ kind }) => kind === "activation")).toEqual([]);
+});
+
+test("B72: after the ceiling fires and input drops below budget, further requests wait until it crosses again", async () => {
+  const run = vi.fn(async () => ({
+    observations: "- Observed later backlog",
+    observationTokens: 100,
+  }));
+  const f = fixture({
+    activation: parseActivationConfig({
+      activationByAgent: {
+        build: { pendingTokens: 30_000, atWakeOnly: true, midTurnTokens: 80_000 },
+      },
+    }),
+    host: { activationModel: async () => ({ window: 1_000_000, ttl: 300_000 }) },
+    observer: { available: () => true, run },
+  });
+  const first = f.assistant(bulk(80_000));
+  f.assistant(bulk(1_000));
+  await f.buffer("ready", [first], 80_000);
+  const activations = () => f.store.records(SID).filter(({ kind }) => kind === "activation").length;
+  const fired = await f.send();
+  expect(fired.messages.some(({ id }) => id === first)).toBe(false);
+  expect(activations()).toBe(1);
+  expect(run).not.toHaveBeenCalled();
+
+  await f.send();
+  expect(activations()).toBe(1);
+  f.assistant(bulk(1_000));
+  await f.send();
+  expect(activations()).toBe(1);
+  expect(run).not.toHaveBeenCalled();
+
+  f.assistant(bulk(80_000));
+  await f.send();
+  expect(run).toHaveBeenCalled();
+  expect(activations()).toBeGreaterThan(1);
+});
+
+test("B72: a ceiling triggers observation and publication of read unbuffered backlog", async () => {
+  const observed = { observations: "- Observed backlog", observationTokens: 100 };
+  const ceilingRun = vi.fn(async () => observed);
+  const ceiling = fixture({
+    activation: parseActivationConfig({
+      activationByAgent: {
+        build: { pendingTokens: 30_000, atWakeOnly: true, midTurnTokens: 80_000 },
+      },
+    }),
+    host: { activationModel: async () => ({ window: 1_000_000, ttl: 300_000 }) },
+    observer: { available: () => true, run: ceilingRun },
+  });
+  ceiling.assistant(bulk(100_000));
+  const result = await ceiling.send();
+  expect(ceilingRun).toHaveBeenCalled();
+  expect(ceiling.store.records(SID).filter(({ kind }) => kind === "activation")).toMatchObject([
+    { trigger: "block" },
+  ]);
+  expect(JSON.stringify(result.messages)).toContain("Observed backlog");
+
+  const plainRun = vi.fn(async () => observed);
+  const plain = fixture({
+    activation: parseActivationConfig({
+      activationByAgent: { build: { pendingTokens: 30_000, atWakeOnly: true } },
+    }),
+    host: { activationModel: async () => ({ window: 1_000_000, ttl: 300_000 }) },
+    observer: { available: () => true, run: plainRun },
+  });
+  plain.assistant(bulk(100_000));
+  await plain.send();
+  expect(plain.store.records(SID).filter(({ kind }) => kind === "activation")).toEqual([]);
+  await flushWork();
+  expect(plain.store.records(SID).filter(({ kind }) => kind === "activation")).toEqual([]);
+});
+
+test("B72: large system prompt and tool definitions count toward crossing the ceiling", async () => {
+  const f = fixture({
+    activation: parseActivationConfig({
+      activationByAgent: {
+        build: { pendingTokens: 30_000, atWakeOnly: true, midTurnTokens: 80_000 },
+      },
+    }),
+    host: { activationModel: async () => ({ window: 1_000_000, ttl: 300_000 }) },
+  });
+  const ready = f.assistant(bulk(60_000));
+  await f.buffer("ready", [ready], 60_000);
+  const small = await f.send();
+  expect(small.messages.some(({ id }) => id === ready)).toBe(true);
+  expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toEqual([]);
+
+  const large = await f.send({
+    system: [text(bulk(15_000))],
+    tools: { run: { description: bulk(15_000), input: { type: "object" } } },
+  });
+  expect(large.messages.some(({ id }) => id === ready)).toBe(false);
+  expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toMatchObject([
+    { trigger: "block", chunkIds: ["ready"] },
+  ]);
+});
+
+// Characterization of current behavior, not a requirement: with no cooldown, each new
+// read unit can trigger another mid-turn observation and publication.
+test("B72: low headroom repeats mid-turn observation and publication for one new unit", async () => {
+  const run = vi.fn(async (_input: ObserveInput) => ({
+    observations: "- Observed the small unit",
+    observationTokens: 100,
+  }));
+  const f = fixture({
+    activation: parseActivationConfig({
+      activationByAgent: {
+        build: { pendingTokens: 30_000, atWakeOnly: true, midTurnTokens: 30_000 },
+      },
+    }),
+    host: { activationModel: async () => ({ window: 1_000_000, ttl: 300_000 }) },
+    observer: { available: () => true, run },
+  });
+  const old = f.user("Old request");
+  const answer = f.assistant("Old answer");
+  const anchor = f.user("Anchor request");
+  await f.buffer("memory", [old, answer, anchor], 100, 25_000);
+  await f.store.commit({
+    sessionId: SID,
+    anchor,
+    at: f.now,
+    change: { kind: "activate", chunkIds: ["memory"], trigger: "threshold", visibleUnits: [] },
+  });
+  f.assistant("Small new unit");
+  const result = await f.send({ system: [text(bulk(10_000))] });
+  expect(run).toHaveBeenCalledTimes(1);
+  const transcripts = run.mock.calls.map(([input]) => input.transcript).join("\n");
+  expect(transcripts).toContain("Small new unit");
+  expect(transcripts).not.toContain("Old request");
+  expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toHaveLength(2);
+  expect(JSON.stringify(result.messages)).toContain("Observed the small unit");
 });
 
 test("B7/B70: serialized observer inputs stay bounded when one oversized unit reaches the backlog backstop", async () => {
