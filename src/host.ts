@@ -59,6 +59,7 @@ export interface ContextHost {
   cacheTtlMs(model: ModelRef): Promise<number | undefined>;
   inputWindow(model: ModelRef, sessionID: SessionID): Promise<number | undefined>;
   activeGoal(sessionID: SessionID): Promise<string | undefined>;
+  agentOf(sessionID: SessionID): Promise<string | undefined>;
   executionTime(sessionID: SessionID): Promise<{ busy?: number; idle?: number }>;
   activationModel(model: ModelRef): Promise<{ window?: number; ttl: number }>;
 }
@@ -172,6 +173,7 @@ export function hostFrom(ctx: {
   }
   return {
     parentOf: async (sessionID) => (await ctx.session.get({ sessionID })).parentID ?? undefined,
+    agentOf: async (sessionID) => (await ctx.session.get({ sessionID })).agent,
     titleOf: async (sessionID) => (await ctx.session.get({ sessionID })).title ?? undefined,
     directoryOf: async (sessionID) => (await ctx.session.get({ sessionID })).location.directory,
     rows: async (sessionID) =>

@@ -5,9 +5,9 @@ import type {
   SessionGenerate,
 } from "@opencode/plugin/promise/session";
 import { estimateTokenCount } from "tokenx";
-import { activationProfiles } from "./activation-config.ts";
+import { type ActivationConfig, parseActivationConfig } from "./activation-config.ts";
 import type { CompactionFallback } from "./compaction.ts";
-import { type ActivationProfile, type BackoffKind, THRESHOLDS } from "./engine/index.ts";
+import { type BackoffKind, THRESHOLDS } from "./engine/index.ts";
 import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
 import { createObserver } from "./observer.ts";
@@ -73,7 +73,7 @@ const COMPACTION_REASONS = {
 
 type Trace = (
   entry: { sessionID: SessionID } & (
-    | { lane: "primary" | "child" }
+    | { lane: "primary" | "child" | "disabled" }
     | ({ event: "chain" } & ModelsStatus)
     | ({ event: "failover" } & Failover)
     | ({ event: "model-error" } & ModelError)
@@ -107,7 +107,7 @@ interface ContextOptions
   readonly disabled?: boolean;
   readonly unsupportedHost?: string;
   readonly changed?: SessionDeps["changed"];
-  readonly profiles?: ReadonlyMap<string, ActivationProfile>;
+  readonly activation?: ActivationConfig;
 }
 
 function summaries(attempts: readonly Attempt[]): AttemptStatus[] {
@@ -122,6 +122,7 @@ function summaries(attempts: readonly Attempt[]): AttemptStatus[] {
 
 export function createContext(options: ContextOptions) {
   const clock = options.clock ?? Date.now;
+  const activation = options.activation ?? parseActivationConfig({});
   const childLookups = new Map<SessionID, Promise<boolean>>();
   const sessions = new Map<SessionID, Session>();
   const errors = new Map<SessionID, Map<FailureStage, ModelError>>();
@@ -129,6 +130,7 @@ export function createContext(options: ContextOptions) {
   const tracedChains = new Map<SessionID, string>();
   const recent = new Map<SessionID, OmEvent[]>();
   const updated = new Map<SessionID, number>();
+  const lastRequests = new Map<SessionID, { readonly agent: string; readonly enabled: boolean }>();
   const scopes = new Map<SessionID, ReturnType<StatusSource["scope"]>>();
   let disposed = false;
   let cleanup: Promise<void> | undefined;
@@ -156,6 +158,18 @@ export function createContext(options: ContextOptions) {
 
   function latestFailure(sessionID: SessionID) {
     return [...(errors.get(sessionID)?.values() ?? [])].at(-1);
+  }
+
+  function noteRequest(sessionID: SessionID, agent: string) {
+    const policy = activation.resolve(agent);
+    const previous = lastRequests.get(sessionID);
+    lastRequests.set(sessionID, { agent, enabled: policy.enabled });
+    if (previous && previous.enabled !== policy.enabled) changed(sessionID);
+    return policy;
+  }
+
+  async function sessionAgent(sessionID: SessionID): Promise<string | undefined> {
+    return lastRequests.get(sessionID)?.agent ?? (await options.host.agentOf(sessionID));
   }
 
   const deps: SessionDeps = {
@@ -263,11 +277,21 @@ export function createContext(options: ContextOptions) {
     },
     async status(id) {
       const sessionID = requireID(id);
-      const { readOnly, ...facts } = await sessionFor(sessionID).statusFacts();
+      const session = sessionFor(sessionID);
+      const agent = await sessionAgent(sessionID);
+      const policyPaused =
+        !options.disabled && !options.unsupportedHost && !activation.resolve(agent).enabled;
+      if (policyPaused && !(await session.hasPublishedMemory())) return null;
+      const { readOnly, ...facts } = await session.statusFacts();
       const { chain = [], available = [], reason } = options.models?.() ?? {};
       const models = { chain, available, ...(reason && { reason }) };
       const disabledReason =
-        options.unsupportedHost ?? (options.disabled ? "OPENCODE_OM_DISABLE is set." : undefined);
+        options.unsupportedHost ??
+        (options.disabled
+          ? "OPENCODE_OM_DISABLE is set."
+          : policyPaused
+            ? `OM is off for agent ${agent ?? "unknown"}.`
+            : undefined);
       const paused: OmStatus["paused"] = disabledReason
         ? { kind: "disabled", reason: disabledReason }
         : reason && available.length === 0
@@ -289,7 +313,7 @@ export function createContext(options: ContextOptions) {
         v: STATUS_VERSION,
         sessionID,
         at: updated.get(sessionID) ?? 0,
-        threshold: sessionFor(sessionID).activationThreshold,
+        threshold: session.activationThreshold,
         blockAfter: THRESHOLDS.observationBlockAfter,
         reflectionTokens: THRESHOLDS.reflectionTokens,
         models,
@@ -309,8 +333,15 @@ export function createContext(options: ContextOptions) {
         recent: recent.get(sessionID) ?? [],
       };
     },
-    observations(id) {
-      return sessionFor(requireID(id)).observations();
+    async observations(id) {
+      const sessionID = requireID(id);
+      const session = sessionFor(sessionID);
+      if (!options.disabled && !options.unsupportedHost) {
+        const agent = await sessionAgent(sessionID);
+        if (!activation.resolve(agent).enabled && !(await session.hasPublishedMemory()))
+          return null;
+      }
+      return session.observations();
     },
   };
 
@@ -341,12 +372,25 @@ export function createContext(options: ContextOptions) {
         stage = "context";
         const session = sessionFor(sessionID);
         const input = event.messages;
+        const policy = noteRequest(sessionID, event.agent);
+        if (!policy.enabled) {
+          const { memory, messages: output } = await session.shapeDisabled(input, event.model);
+          if (disposed) return;
+          emit({ sessionID, lane: "disabled" });
+          if (!memory) {
+            if (Object.hasOwn(event.tools, RECALL_TOOL)) delete event.tools[RECALL_TOOL];
+            return;
+          }
+          if (input.length !== output.length || input.some((message, i) => message !== output[i]))
+            event.messages = output;
+          return;
+        }
         const access = Object.hasOwn(event.tools, HISTORY_READ_TOOL)
           ? "direct"
           : Object.hasOwn(event.tools, CODE_MODE_TOOL)
             ? "code"
             : undefined;
-        const profile = options.profiles?.get(event.agent);
+        const profile = policy.profile;
         const overhead = profile
           ? estimateTokenCount(JSON.stringify([event.system, event.tools])) +
             input.reduce(
@@ -387,6 +431,7 @@ export function createContext(options: ContextOptions) {
       const { sessionID } = event;
       try {
         if ((await childOf(sessionID)) || disposed) return;
+        if (!activation.resolve(await sessionAgent(sessionID)).enabled || disposed) return;
         const result = await sessionFor(sessionID).prepareCompaction(
           event.messages,
           event.model,
@@ -409,7 +454,21 @@ export function createContext(options: ContextOptions) {
           return;
         }
         stage = "context";
-        const shaped = await sessionFor(sessionID).shapeGenerate(event.messages, event.model);
+        const session = sessionFor(sessionID);
+        const policy = noteRequest(sessionID, event.agent);
+        if (!policy.enabled) {
+          const input = event.messages;
+          const { memory, messages: output } = await session.shapeDisabled(input, event.model);
+          if (disposed) return;
+          if (!memory) {
+            if (Object.hasOwn(event.tools, RECALL_TOOL)) delete event.tools[RECALL_TOOL];
+            return;
+          }
+          if (input.length !== output.length || input.some((message, i) => message !== output[i]))
+            event.messages = output;
+          return;
+        }
+        const shaped = await session.shapeGenerate(event.messages, event.model);
         if (!disposed) {
           event.messages = shaped;
           deps.succeeded(sessionID, "context");
@@ -507,6 +566,7 @@ export function createContext(options: ContextOptions) {
       tracedChains.clear();
       recent.clear();
       updated.clear();
+      lastRequests.clear();
       scopes.clear();
       return cleanup;
     },
@@ -598,7 +658,7 @@ export async function attachProductionContext(
       observer: createObserver(chain),
       reflector: createReflector(chain),
       models: () => chain.status(),
-      profiles: activationProfiles(ctx.options.activationByAgent),
+      activation: parseActivationConfig(ctx.options),
     });
     notifyModelsChanged = om.modelsChanged;
     void watchReverts(ctx.event, om.revert, events.signal).catch(() => {

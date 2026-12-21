@@ -50,27 +50,26 @@ To override the server's local time zone for OM dates and timestamps, set `optio
 }
 ```
 
-## Delay activation for selected agents
+## Enable OM and configure agents
 
-Set `options.activationByAgent` on the OM plugin to change when selected primary agents replace raw history with ready observations. The keys are OpenCode agent names.
+OM is on by default for every primary agent. Set `options.enabled` to `false` to turn it off by default, and set `options.activationByAgent.<agent>.enabled` to override the default for one agent. `OPENCODE_OM_DISABLE=1` still turns OM off completely.
 
 ```json
 {
 	"package": "/absolute/path/to/opencode-observational-memory",
 	"options": {
+		"enabled": false,
 		"activationByAgent": {
-			"sbd-orchestrator": {
-				"pendingTokens": 100000,
-				"atWakeOnly": true
-			}
+			"sbd-lead": { "enabled": true },
+			"sbd-orchestrator": { "enabled": true, "pendingTokens": 100000, "atWakeOnly": true }
 		}
 	}
 }
 ```
 
-`pendingTokens` defaults to 30,000 and accepts integers at or above that value. `atWakeOnly` defaults to `false`. When enabled, a user prompt or background result can activate ready observations on the first model request of a new OpenCode execution. Results delivered to an execution already in progress do not trigger a new wake. OM can still publish near the model's input limit, and host compaction remains available.
+The agent comes from each request, so switching agents mid-session follows the new agent. When OM is off for an agent, a session without published memory sends its messages unchanged and does not offer `om_recall`. A session with published memory keeps showing its observations in place of the covered messages and keeps `om_recall`, but it starts no new observing or reflection and writes no new memory. Compaction is left to OpenCode. Turning the agent back on catches up on what arrived while it was off.
 
-The override follows the agent selected for each request. It applies only to named primary agents and keeps the default observation and reflection thresholds. Remove an entry to return that agent to the default 30,000-token activation behavior.
+Each entry in `activationByAgent` can also change when that primary agent replaces raw history with ready observations. `pendingTokens` defaults to 30,000 and accepts integers at or above that value. `atWakeOnly` defaults to `false`. When enabled, a user prompt or background result can activate ready observations on the first model request of a new OpenCode execution. Results delivered to an execution already in progress do not trigger a new wake. OM can still publish near the model's input limit, and host compaction remains available. These fields apply only when the agent is enabled. Remove an entry to return that agent to the global default and the default 30,000-token activation behavior.
 
 ## Use OM
 
@@ -82,7 +81,7 @@ The OpenCode terminal UI shows a footer like `OM 12.0k/30.0k Â· mem 6.0k/40.0k Â
 
 ## Disable or trace OM
 
-Set `OPENCODE_OM_DISABLE=1` in the OpenCode server's environment before it starts. OM registers no hooks or tools, but its status RPC stays available and reports that OM is disabled. To stop loading OM altogether, remove its entry from `plugins`.
+Use `options.enabled` and `options.activationByAgent` to turn OM off for all agents or for selected agents. `OPENCODE_OM_DISABLE=1` in the OpenCode server's environment before it starts is the hard off. It wins over those options, OM registers no hooks or tools, and its status RPC stays available and reports that OM is disabled. To stop loading OM altogether, remove its entry from `plugins`.
 
 To debug OM, set `OPENCODE_OM_TRACE=/path/to/trace.jsonl` in the server's environment. OM appends events to that file.
 

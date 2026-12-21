@@ -1,7 +1,7 @@
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { estimateTokenCount } from "tokenx";
 import { expect, test } from "vitest";
-import { activationProfiles } from "../activation-config.ts";
+import { parseActivationConfig } from "../activation-config.ts";
 import {
   decideProfileStep,
   OBSERVER_BATCH_TOKENS,
@@ -17,17 +17,22 @@ const profile = { pendingTokens: 100_000, atWakeOnly: true };
 const wake = { now: 2, lastActivityAt: 1, cacheTtlMs: 100 };
 
 test("B70: only configured agent names receive a valid higher threshold or wake-only mode", () => {
-  const overrides = activationProfiles({
-    leader: profile,
-    builder: { atWakeOnly: true },
-    ordinary: {},
-    invalid: { pendingTokens: 10 },
+  const config = parseActivationConfig({
+    activationByAgent: {
+      leader: profile,
+      builder: { atWakeOnly: true },
+      ordinary: {},
+      invalid: { pendingTokens: 10 },
+    },
   });
-  expect([...overrides]).toEqual([
-    ["leader", profile],
-    ["builder", { pendingTokens: 30_000, atWakeOnly: true }],
-  ]);
-  expect(overrides.get("constructor")).toBeUndefined();
+  expect(config.resolve("leader")).toEqual({ enabled: true, profile });
+  expect(config.resolve("builder")).toEqual({
+    enabled: true,
+    profile: { pendingTokens: 30_000, atWakeOnly: true },
+  });
+  expect(config.resolve("ordinary")).toEqual({ enabled: true });
+  expect(config.resolve("invalid")).toEqual({ enabled: true });
+  expect(config.resolve("constructor")).toEqual({ enabled: true });
 });
 
 test("B70: wake-only waits for the execution boundary after crossing the threshold", () => {
@@ -88,7 +93,7 @@ test.each(["pinned request", "passthrough system message"])(
   "B70: the safety cutoff counts a large %s still visible to the model",
   async (kind) => {
     const f = fixture({
-      profiles: new Map([["build", profile]]),
+      activation: parseActivationConfig({ activationByAgent: { build: profile } }),
       host: { activationModel: async () => ({ window: 128_000, ttl: 300_000 }) },
     });
     if (kind === "pinned request") {
@@ -126,7 +131,9 @@ test("B36/B70: actual agent switch and mid-execution injections do not manufactu
   let busy = 0;
   let idle = 0;
   const f = fixture({
-    profiles: new Map([["coordinator", { pendingTokens: 30_000, atWakeOnly: true }]]),
+    activation: parseActivationConfig({
+      activationByAgent: { coordinator: { pendingTokens: 30_000, atWakeOnly: true } },
+    }),
     host: { executionTime: async () => ({ busy, idle }) },
   });
   const asCoordinator = { agent: "coordinator" as SessionContext["agent"] };
@@ -151,14 +158,14 @@ test("B36/B70: actual agent switch and mid-execution injections do not manufactu
   await f.send(asCoordinator);
   expect(count()).toBe(1);
   expect(activated.messages.some(({ id }) => id === inRun)).toBe(true);
-  expect((await f.status(SID)).threshold).toBe(30_000);
+  expect((await f.status(SID))?.threshold).toBe(30_000);
 });
 
 test("B25/B70: a held reflection waits for a wake without delaying observation", async () => {
   let busy = 0;
   let idle = 0;
   const f = fixture({
-    profiles: new Map([["build", profile]]),
+    activation: parseActivationConfig({ activationByAgent: { build: profile } }),
     host: { executionTime: async () => ({ busy, idle }) },
     reflector: {
       available: () => true,
@@ -187,14 +194,14 @@ test("B25/B70: a held reflection waits for a wake without delaying observation",
   busy = f.now;
   f.user("Wake", "injected");
   await f.send({ model: MODEL });
-  expect((await f.status(SID)).threshold).toBe(100_000);
+  expect((await f.status(SID))?.threshold).toBe(100_000);
   expect(f.store.records(SID).some(({ kind }) => kind === "reflection")).toBe(true);
 });
 
 test("B7/B70: serialized observer inputs stay bounded when one oversized unit reaches the backlog backstop", async () => {
   const requests: ObserveInput[] = [];
   const f = fixture({
-    profiles: new Map([["build", profile]]),
+    activation: parseActivationConfig({ activationByAgent: { build: profile } }),
     observer: {
       available: () => true,
       run: async (request) => {
@@ -217,7 +224,7 @@ test("B12/B70: one background slot drains separate bounded batches without anoth
   const calls: ObserveInput[] = [];
   const completed = Promise.withResolvers<void>();
   const f = fixture({
-    profiles: new Map([["build", profile]]),
+    activation: parseActivationConfig({ activationByAgent: { build: profile } }),
     observer: {
       available: () => true,
       run: async (request) => {

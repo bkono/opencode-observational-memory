@@ -826,13 +826,13 @@ test("B60/B44/B46: a stage success clears its failure and a clean success clears
     },
     backoff: { buffer: { ms: MINUTE, until: f.now + MINUTE } },
   });
-  expect((await f.status(SID)).lastFallback).toBeUndefined();
+  expect((await f.status(SID))?.lastFallback).toBeUndefined();
   f.advance(MINUTE - 1);
   await send();
   expect(run).toHaveBeenCalledTimes(1);
   f.advance(1);
   await send();
-  expect((await f.status(SID)).backoff).toEqual({
+  expect((await f.status(SID))?.backoff).toEqual({
     buffer: { ms: 2 * MINUTE, until: f.now + 2 * MINUTE },
   });
   f.advance(2 * MINUTE);
@@ -841,8 +841,8 @@ test("B60/B44/B46: a stage success clears its failure and a clean success clears
     backoff: {},
     lastFallback: { kind: "buffer", servedBy: success.model, attempts: [{ model: attempt.model }] },
   });
-  expect((await f.status(SID)).lastFailure).toBeUndefined();
-  expect((await f.status(SID)).backoff).toEqual({});
+  expect((await f.status(SID))?.lastFailure).toBeUndefined();
+  expect((await f.status(SID))?.backoff).toEqual({});
   expect(f.store.records(SID)).toMatchObject([{ kind: "chunk", model: success.model }]);
   expect(f.store.records(SID)[0]).not.toHaveProperty("attempts");
   expect(trace.mock.calls.map(([entry]) => entry)).toEqual(
@@ -856,7 +856,7 @@ test("B60/B44/B46: a stage success clears its failure and a clean success clears
   f.assistant(bulk(7_000));
   await send();
   expect(run).toHaveBeenCalledTimes(4);
-  expect((await f.status(SID)).lastFallback).toBeUndefined();
+  expect((await f.status(SID))?.lastFallback).toBeUndefined();
 });
 
 function blockingSiblings() {
@@ -893,7 +893,7 @@ test("B46: parallel block successes update failover in completion order", async 
   await flushWork();
   first.resolve(FALLBACK_OBSERVATION);
   await turn;
-  expect((await f.status(SID)).lastFallback).toMatchObject({
+  expect((await f.status(SID))?.lastFallback).toMatchObject({
     kind: "block",
     servedBy: FALLBACK_OBSERVATION.model,
   });
@@ -909,7 +909,9 @@ test("B46: a failed block sibling does not erase a successful batch's failover",
   await flushWork();
   first.reject(new ChainError([FALLBACK_ATTEMPT]));
   expect(hasOM((await turn).messages)).toBe(false);
-  const { lastFallback, lastFailure, backoff } = await f.status(SID);
+  const snapshot = await f.status(SID);
+  if (!snapshot) throw new Error("Expected status");
+  const { lastFallback, lastFailure, backoff } = snapshot;
   expect(lastFailure?.stage).toBe("block");
   expect(lastFailure?.attempts.map(({ tag }) => tag)).toEqual([FALLBACK_ATTEMPT.tag]);
   expect(backoff.block).toEqual({ ms: MINUTE, until: f.now + MINUTE });
@@ -937,8 +939,11 @@ test("B45: unavailable models stop new calls but keep committed memory in the re
   expect(hasOM((await f.send({ model: OTHER })).messages)).toBe(true);
   await flushWork();
   expect(run).not.toHaveBeenCalled();
-  expect((await f.status(SID)).models).toMatchObject({ available: [], reason: expect.any(String) });
-  expect((await f.status(SID)).paused?.kind).toBe("no-model");
+  expect((await f.status(SID))?.models).toMatchObject({
+    available: [],
+    reason: expect.any(String),
+  });
+  expect((await f.status(SID))?.paused?.kind).toBe("no-model");
 });
 
 test.each(["provider_change", "ttl", "threshold"] as const)(
@@ -1305,11 +1310,11 @@ test("B58: a restart drops the buffered reflection and backoff", async () => {
   await failure.buffer("first", [ask, old], 6_100, 20_100);
   await failure.send({ model: OTHER, messages: f.raw.slice(0, 3) });
   await flushWork();
-  expect(Object.keys((await failure.status(SID)).backoff)).toContain("reflect");
+  expect(Object.keys((await failure.status(SID))?.backoff ?? {})).toContain("reflect");
   failure.dispose();
   const afterFailure = fixture({ storage: failureStorage, host: { rows: async () => f.rows } });
   await afterFailure.send({ model: OTHER, messages: f.raw.slice(0, 3) });
-  expect((await afterFailure.status(SID)).backoff).toEqual({});
+  expect((await afterFailure.status(SID))?.backoff).toEqual({});
 });
 
 test("B60/B57: a status read after a move does not consume the next hook's store-reload signal", async () => {
@@ -1359,7 +1364,7 @@ test("B60/B57: a status read after a move does not consume the next hook's store
   });
 
   f.placementChanged(SID);
-  expect((await f.status(SID)).memoryTokens).toBe(10);
+  expect((await f.status(SID))?.memoryTokens).toBe(10);
   expect(JSON.stringify((await f.send()).messages)).toContain("Stored at the other location");
   expect(signal.aborted).toBe(true);
   old.resolve({ observations: "Retired after moving", observationTokens: 10 });

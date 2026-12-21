@@ -1,4 +1,5 @@
 import { expect, test, vi } from "vitest";
+import { parseActivationConfig } from "../activation-config.ts";
 import { captureHostState } from "../host-state.ts";
 import { memoryStorage } from "../store.ts";
 import { type RequestMessage, transcriptTape } from "../units.ts";
@@ -102,7 +103,9 @@ test("B30/B40/B69: activation carries an omitted todo and passes the native remi
 
 test("B69/B70: wake-only safety accounts for a large todo snapshot carried by the prefix", async () => {
   const f = fixture({
-    profiles: new Map([["build", { pendingTokens: 100_000, atWakeOnly: true }]]),
+    activation: parseActivationConfig({
+      activationByAgent: { build: { pendingTokens: 100_000, atWakeOnly: true } },
+    }),
     host: { activationModel: async () => ({ window: 128_000, ttl: 300_000 }) },
   });
   const content = `Preserve the large todo\n${bulk(60_000)}`;

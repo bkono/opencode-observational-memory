@@ -165,6 +165,10 @@ type ProfiledRequest = {
   readonly profile: ActivationProfile;
   readonly overhead: number;
 };
+type ReadOnlyProjection = {
+  readonly memory: boolean;
+  readonly messages: RequestMessage[];
+};
 
 const IDLE: Idle = { kind: "idle" };
 
@@ -344,28 +348,46 @@ export class Session {
     return this.turns.run(() => this.shapeTurn(messages, model, access, profile));
   }
 
-  shapeGenerate(messages: RequestMessage[], model: ModelRef): Promise<RequestMessage[]> {
+  async shapeGenerate(messages: RequestMessage[], model: ModelRef): Promise<RequestMessage[]> {
+    return (
+      await this.readOnlyProjection(messages, model, { generate: true, requireMemory: false })
+    ).messages;
+  }
+
+  shapeDisabled(messages: RequestMessage[], model: ModelRef): Promise<ReadOnlyProjection> {
+    return this.readOnlyProjection(messages, model, { generate: false, requireMemory: true });
+  }
+
+  private readOnlyProjection(
+    messages: RequestMessage[],
+    model: ModelRef,
+    options: { readonly generate: boolean; readonly requireMemory: boolean },
+  ): Promise<ReadOnlyProjection> {
     return this.lock.run(async () => {
-      if (this.disposed || !messages.some((m) => m.role !== "system" && m.role !== "tool" && m.id))
-        return messages;
+      if (this.disposed) return { memory: false, messages };
+      const directed = messages.some((m) => m.role !== "system" && m.role !== "tool" && m.id);
+      if (!options.requireMemory && !directed) return { memory: false, messages };
+      if (!options.generate) this.invalidateHistoryWork();
       let snapshot = await this.deps.store.inspect(this.id);
+      const memory = snapshot.section !== undefined;
+      if (!directed || (options.requireMemory && !memory)) return { memory, messages };
       const raw = (reason: "fork" | "rewind" | "read-only") => {
-        this.deps.traced(this.id, { event: "generate-raw", reason });
+        if (options.generate) this.deps.traced(this.id, { event: "generate-raw", reason });
         return messages;
       };
-      if (snapshot.readOnly) return raw("read-only");
+      if (snapshot.readOnly) return { memory, messages: raw("read-only") };
       if (
         !snapshot.nextSeq &&
         (this.forkInfo === undefined ? await this.deps.host.forkOf(this.id) : this.forkInfo)
       )
-        return raw("fork");
+        return { memory, messages: raw("fork") };
       const facts = await this.deps.host.rows(this.id);
-      if (this.disposed) return messages;
+      if (this.disposed) return { memory, messages };
       const rows = historyRows(facts);
       const aliases = snapshot.ancestry.length
         ? bindAliases(snapshot.index, snapshot.aliases, rows, isCopied)
         : snapshot.aliases;
-      if (firstDeleted(snapshot, rows, aliases)) return raw("rewind");
+      if (firstDeleted(snapshot, rows, aliases)) return { memory, messages: raw("rewind") };
       snapshot = { ...snapshot, aliases };
       const tape = transcriptTape(messages, aliases);
       const transcript = indexTranscript(tape, facts, this.deps.time.timestamp, this.markers, {
@@ -378,9 +400,11 @@ export class Session {
       if (match && first && transcript.units[0]?.visibleId === first.id)
         snapshot = withPublication(snapshot, match, transcript.units, at);
       const { messages: shaped } = this.project(transcript, snapshot);
-      this.lastShapedGenerate = { at, providerID: model.providerID, id: model.id };
-      this.deps.traced(this.id, { event: "generate-shaped", ...this.lastShapedGenerate });
-      return shaped;
+      if (options.generate) {
+        this.lastShapedGenerate = { at, providerID: model.providerID, id: model.id };
+        this.deps.traced(this.id, { event: "generate-shaped", ...this.lastShapedGenerate });
+      }
+      return { memory, messages: shaped };
     });
   }
 
@@ -1022,6 +1046,10 @@ export class Session {
       backoff: this.backoff,
       ...(this.cacheTtlMs !== undefined && { cacheTtlMs: this.cacheTtlMs }),
     };
+  }
+
+  async hasPublishedMemory() {
+    return (await this.readStatusSnapshot()).section !== undefined;
   }
 
   async observations() {

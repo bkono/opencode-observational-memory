@@ -288,11 +288,11 @@ test("B60: compacting clears after a cancelled compaction", async () => {
   expect(result?.metadata?.omPreparation).toEqual(expect.any(String));
   f.finishCompaction("cancelled-checkpoint");
 
-  expect.soft((await f.status(SID)).work.compacting).toBe(false);
+  expect.soft((await f.status(SID))?.work.compacting).toBe(false);
   f.user("Continue after cancellation");
   await f.send();
   expect((await f.store.read(SID)).preparation).toMatchObject({ published: false });
-  expect((await f.status(SID)).work.compacting).toBe(false);
+  expect((await f.status(SID))?.work.compacting).toBe(false);
 });
 
 test("B60: compacting is false after a restart with an unpublished preparation", async () => {
@@ -310,7 +310,7 @@ test("B60: compacting is false after a restart with an unpublished preparation",
 
   const restarted = fixture({ storage });
   expect((await restarted.store.read(SID)).preparation).toMatchObject({ published: false });
-  expect((await restarted.status(SID)).work.compacting).toBe(false);
+  expect((await restarted.status(SID))?.work.compacting).toBe(false);
 });
 
 test.each([{}, { omPreparation: "other" }])(
@@ -407,7 +407,7 @@ test("B60/B55/P5-4: an id-less native checkpoint leaves compaction to the host",
   f.assistant("Short answer");
   expect(await f.compact("check")).toBeUndefined();
   expect(f.store.records(SID)).toEqual([]);
-  expect((await f.status(SID)).lastFailure).toMatchObject({
+  expect((await f.status(SID))?.lastFailure).toMatchObject({
     stage: "compaction",
     code: "COMPACTION_NATIVE_CHECKPOINT",
     reason: expect.any(String),
@@ -427,7 +427,7 @@ test("B60/B55/P5-4: uncovered older rows over the window cap leave compaction to
   f.user("Short newest request");
   expect(await f.compact("check")).toBeUndefined();
   expect(f.store.records(SID)).toEqual([]);
-  expect((await f.status(SID)).lastFailure).toMatchObject({
+  expect((await f.status(SID))?.lastFailure).toMatchObject({
     stage: "compaction",
     code: "COMPACTION_RETAINED_TAIL_OVER_CAP",
     reason: expect.any(String),

@@ -1,6 +1,6 @@
 # Behavior lock: OM for OpenCode v2
 
-Lock revision **L13** (2026-12-05). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
+Lock revision **L14** (2026-12-20). The source is Pi OM v2, `bkono/sbd-pi-extensions` `packages/pi-om-extension` at `07907d8`. Paths below are relative to that package.
 
 Each row is one behavior of the source with its decision:
 
@@ -136,6 +136,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 | B65 | `PI_OM_MODEL` overrides the model. | `config.ts:79` | change: plugin option `model` | D6 | n/a |
 | B66 | `PI_CACHE_RETENTION=long`. | `runtime.ts:532` | drop: OpenCode configures cache TTL per model | plan | n/a |
 | B67 | A version gate refuses to run on a host too old for safe activation. | `index.ts:27-56` | change: refuse on OpenCode older than 2.4.3 (the source this lock was built against) | plan | n/a |
+| B71 | A global `enabled` option (omitted means true), with an optional `activationByAgent.<agent>.enabled` override, turns OM off for requests whose agent is not enabled. `OPENCODE_OM_DISABLE=1` still wins. When off, a session with no published memory leaves `context` and `generate` messages untouched and removes `om_recall`, and starts no observer or reflector call or record. A session with published memory keeps a read-only projection and `om_recall`, with no new work or record. Compaction leaves `event.result` unset. Compaction and the status RPC use the agent remembered from the session's last `context` or `generate` request, then the host's current session agent, then the global default; status returns null without published memory and pauses as `disabled` with the agent name when memory exists. A change in a session's resolved policy publishes a status change, including a null status when hidden. The next enabled request catches up. Revert and fork handling are unchanged, and subagents never run OM. | n/a | change: new | D19, L14 | `agent-enable.test.ts`, `rpc.test.ts` |
 
 ## Upstream code
 
@@ -161,6 +162,7 @@ Every kept or changed row gets a behavior test in this repo that names the row (
 - **L11** (2026-11-30, phase 6 lead): B60 ships a TUI footer and RPC. The desktop pill is deferred, and iOS gets the RPC only. B62 ships `/om` and `/om observations` in the TUI. B63 keeps the RPC registered while disabled so it can report the pause (P6-2). B61 still forbids toasts and per-event notices.
 - **L12** (2026-12-05, Bryan, revised in PR #11 review): retire observer and reflector task and response hints (B19, B20, B30, B31). Persist historical goal and todo snapshots at the existing prefix boundaries (B34, B69). Exclude children because their state changes between those boundaries. B40 still preserves the original reminder. Old v1 records remain readable, and OM ignores the legacy fields.
 - **L13** (2026-12-05, Bryan): add opt-in, per-agent activation (B70). Keep the default lifecycle and thresholds. With wake-only activation, buffer observations and reflections without rewriting the prefix during the execution, unless the model approaches its context limit. Host compaction remains a separate fallback (B55).
+- **L14** (2026-12-20): Bryan decided a global `enabled` default (omitted means true) plus an optional `enabled` override in `activationByAgent` for each agent. The lead, modeled on the Pi `/om:toggle`, decided the off semantics for cases 1 to 5 (B71): a session without published memory passes messages through untouched and loses `om_recall`; a session with published memory keeps a read-only projection and recall without new work or records; compaction yields to the host; the next enabled request catches up; revert and fork handling stay as they are. Subagents never run OM.
 - **L4, original proposal.** S2 (F33) showed what OpenCode's native compaction does to two kept rows.
   - **L4a, B33 (the newest request stays raw).** The *tested* path, a text `summary` plus `metadata.keepID`, renders the kept tail as text inside the checkpoint, including the triggering request. S2 saw this on every trigger it tested: manual `/compact` with auto and background off, automatic, and background reuse. No compaction setting changes it.
     - **Untested candidate:** a compaction `result.native` window. OpenCode replays `native.messages` as real messages instead of the summary (`runner/to-llm-message.ts:303-307`), so OM could place the raw kept tail there.
