@@ -34,6 +34,13 @@ const hostSnapshot = z.object({
   asOf: z.iso.datetime(),
   goal: z.string().optional(),
   todos: todoList.optional(),
+  /** B73: skill text whose raw load left model input, oldest load first. */
+  skills: z
+    .array(z.object({ id: z.string(), text: z.string() }))
+    .readonly()
+    .optional(),
+  /** B73: skills dropped to keep `skills` within budget. Their text is gone until reloaded. */
+  agedSkills: z.array(z.string()).readonly().optional(),
 });
 export type HostStateSnapshot = z.infer<typeof hostSnapshot>;
 

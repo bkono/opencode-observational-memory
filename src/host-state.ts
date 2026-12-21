@@ -1,6 +1,12 @@
+import { estimateTokenCount } from "tokenx";
 import { z } from "zod";
 import { type HostStateSnapshot, todoList } from "./records.ts";
+import { resultBody } from "./transcript.ts";
 import type { IndexedTranscript, RequestMessage } from "./units.ts";
+
+/** B73: default budget for skill text carried in the memory block. */
+export const SKILL_TOKENS = 16_000;
+type Skills = Pick<HostStateSnapshot, "skills" | "agedSkills">;
 
 const TODO_INPUT = z.object({ todos: todoList });
 
@@ -55,12 +61,78 @@ function goalBlock(goal: string) {
   return `<untrusted_objective>\n${escaped}\n</untrusted_objective>`;
 }
 
+/** B73: `options.skillTokens`. Omitted or invalid keeps the default, 0 turns retention off. */
+export function parseSkillTokens(options: unknown): number | undefined {
+  const raw =
+    options && typeof options === "object" ? Reflect.get(options, "skillTokens") : undefined;
+  if (raw === undefined) return;
+  const parsed = z.int().min(0).safeParse(raw);
+  if (parsed.success) return parsed.data;
+  process.stderr.write("[opencode-om] ignored invalid skillTokens option\n");
+}
+
+function skillId(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return;
+  const id: unknown = Reflect.get(input, "id") ?? Reflect.get(input, "name");
+  return typeof id === "string" && id ? id : undefined;
+}
+
+/**
+ * B73: the transcript decides what is loaded. Each successful `skill` call supersedes earlier
+ * loads of that skill, so the map order is the order of each skill's newest load. A skill whose
+ * newest load is still raw model input is left out, because the model already sees it. The
+ * previous snapshot only supplies skills whose load is no longer in the request at all, which
+ * happens after host compaction. Those are older than anything the transcript holds.
+ */
+function retainedSkills(
+  entries: IndexedTranscript["entries"],
+  omitted: ReadonlySet<string>,
+  budget: number,
+  previous?: Skills,
+): Skills {
+  if (budget <= 0) return {};
+  const loads = new Map<string, string | undefined>();
+  for (const entry of entries) {
+    if (entry.kind !== "head" || entry.owner.role !== "assistant") continue;
+    const { owner } = entry;
+    for (const part of owner.message.content) {
+      if (part.type !== "tool-call" || part.name !== "skill") continue;
+      const id = skillId(part.input);
+      const result = owner.tools
+        .flatMap(({ content }) => content)
+        .find((item) => item.id === part.id && item.result.type !== "error");
+      if (id === undefined || !result) continue;
+      loads.delete(id);
+      loads.set(id, omitted.has(owner.id) ? resultBody(result.result) : undefined);
+    }
+  }
+  const ordered = [
+    ...(previous?.skills ?? []).filter(({ id }) => !loads.has(id)),
+    ...[...loads].flatMap(([id, text]) => (text === undefined ? [] : [{ id, text }])),
+  ];
+  let start = ordered.length;
+  for (let tokens = 0; start > 0; start--) {
+    tokens += estimateTokenCount(ordered[start - 1]?.text ?? "");
+    if (tokens > budget) break;
+  }
+  const skills = ordered.slice(start);
+  const aged = [
+    ...(previous?.agedSkills ?? []).filter((id) => !loads.has(id)),
+    ...ordered.slice(0, start).map(({ id }) => id),
+  ];
+  return {
+    ...(skills.length > 0 && { skills }),
+    ...(aged.length > 0 && { agedSkills: [...new Set(aged)] }),
+  };
+}
+
 export function captureHostState(
   entries: IndexedTranscript["entries"],
   omitted: ReadonlySet<string>,
   at: number,
   activeGoal?: string,
   previous?: HostStateSnapshot,
+  skillTokens = SKILL_TOKENS,
 ): HostStateSnapshot | undefined {
   let goal: string | undefined;
   if (activeGoal !== undefined) {
@@ -79,9 +151,25 @@ export function captureHostState(
       goal = activeGoal;
   }
   const todos = latestOmittedTodos(entries, omitted, previous?.todos);
-  return goal !== undefined || todos
-    ? { asOf: new Date(at).toISOString(), goal, todos }
+  const skills = retainedSkills(entries, omitted, skillTokens, previous);
+  return goal !== undefined || todos || skills.skills || skills.agedSkills
+    ? { asOf: new Date(at).toISOString(), goal, todos, ...skills }
     : undefined;
+}
+
+function renderSkills({ skills = [], agedSkills = [] }: Skills): string {
+  if (skills.length === 0 && agedSkills.length === 0) return "";
+  const parts: string[] = [];
+  if (skills.length > 0)
+    parts.push(
+      "These skills were loaded earlier in this conversation. Their text is kept here word for word, so each one is still loaded. Do not load one again unless its files may have changed.",
+      ...skills.map(({ id, text }) => `<skill id=${JSON.stringify(id)}>\n${text}\n</skill>`),
+    );
+  if (agedSkills.length > 0)
+    parts.push(
+      `These skills were loaded earlier and their text is no longer in this conversation: ${agedSkills.map((id) => `\`${id}\``).join(", ")}. Load one again with the skill tool before you apply it, cite it or hand it to another agent.`,
+    );
+  return `\n\n<loaded-skills>\n${parts.join("\n")}\n</loaded-skills>`;
 }
 
 export function renderHostState(state?: HostStateSnapshot): string {
@@ -91,5 +179,6 @@ export function renderHostState(state?: HostStateSnapshot): string {
   ];
   if (state.goal !== undefined) parts.push(goalBlock(state.goal));
   if (state.todos) parts.push(JSON.stringify({ todos: state.todos }).replaceAll("<", "\\u003c"));
-  return `\n\n<host-state>\n${parts.join("\n")}\n</host-state>`;
+  const host = parts.length > 1 ? `\n\n<host-state>\n${parts.join("\n")}\n</host-state>` : "";
+  return `${host}${renderSkills(state)}`;
 }

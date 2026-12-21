@@ -129,6 +129,8 @@ export interface SessionDeps {
   readonly store: MemoryStore;
   readonly clock: () => number;
   readonly time: ReturnType<typeof timeFormats>;
+  /** B73: budget for retained skill text. Omitted uses the default, 0 turns retention off. */
+  readonly skillTokens?: number;
   readonly observer?: ModelPort<ObserveInput, Observed>;
   readonly reflector?: ModelPort<ReflectInput, Reflected>;
   readonly fail: (
@@ -794,7 +796,14 @@ export class Session {
       previous?.goal !== undefined || omittedGoalSource(entries, omitted)
         ? await this.deps.host.activeGoal(this.id).catch(() => undefined)
         : undefined;
-    return captureHostState(entries, omitted, this.deps.clock(), goal, previous);
+    return captureHostState(
+      entries,
+      omitted,
+      this.deps.clock(),
+      goal,
+      previous,
+      this.deps.skillTokens,
+    );
   }
 
   private async publishIfCheckpointed(

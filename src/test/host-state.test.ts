@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { parseActivationConfig } from "../activation-config.ts";
-import { captureHostState } from "../host-state.ts";
+import { captureHostState, parseSkillTokens } from "../host-state.ts";
 import { memoryStorage } from "../store.ts";
 import { type RequestMessage, transcriptTape } from "../units.ts";
 import { bulk, fixture, MINUTE, requestEvent, SID, text } from "./context-fixtures.ts";
@@ -139,6 +139,184 @@ test("B69: a failed call cannot replace the snapshot and a successful clear refr
   const refreshed = output((await f.send()).messages);
   expect(refreshed).not.toContain("Publish the result");
   expect(refreshed).toContain('{"todos":[]}');
+});
+
+function skillCall(f: ReturnType<typeof fixture>, id: string, body: string, failed = false) {
+  const unit = f.tool("Skill loaded");
+  const assistant = f.raw.at(-2);
+  const result = f.raw.at(-1);
+  if (assistant?.role !== "assistant" || result?.role !== "tool")
+    throw new Error("Expected a pair");
+  f.raw.splice(
+    -2,
+    2,
+    {
+      ...assistant,
+      content: [{ type: "tool-call", id: `call-${unit}`, name: "skill", input: { id } }],
+    },
+    {
+      ...result,
+      content: [
+        {
+          type: "tool-result",
+          id: `call-${unit}`,
+          name: "skill",
+          result: failed
+            ? { type: "error", value: "No such skill" }
+            : { type: "text", value: body },
+        },
+      ],
+    },
+  );
+  return unit;
+}
+
+const count = (haystack: string, needle: string) => haystack.split(needle).length - 1;
+/** How many tool results still sent raw hold `needle`. `output` leaves tool results out. */
+const rawCount = (messages: readonly RequestMessage[], needle: string) =>
+  count(
+    JSON.stringify(messages.filter(({ role }) => role === "tool")),
+    JSON.stringify(needle).slice(1, -1),
+  );
+const skillText = (id: string, words = 40) =>
+  `<skill_content name="${id}">\n# Skill: ${id}\n${`Rule for ${id}. `.repeat(words)}\n</skill_content>`;
+
+test("B73: a replaced skill load stays in model input word for word, exactly once", async () => {
+  const f = fixture();
+  const swarm = skillCall(f, "swarm", skillText("swarm"));
+  const { messages } = await activate(f, [swarm], "skills");
+  const after = output(messages);
+  expect(messages.some(({ id }) => id === swarm)).toBe(false);
+  expect(count(after, skillText("swarm"))).toBe(1);
+  expect(after).toContain('<skill id="swarm">');
+  expect(after).toContain("each one is still loaded");
+  expect(after).not.toContain("<host-state>");
+  expect((await f.store.read(SID)).section?.hostState?.skills).toEqual([
+    { id: "swarm", text: skillText("swarm") },
+  ]);
+
+  // The block is part of the cached prefix. A later load must not rewrite it.
+  const first = JSON.stringify(messages[0]);
+  skillCall(f, "review", skillText("review"));
+  const next = await f.send();
+  expect(JSON.stringify(next.messages[0])).toBe(first);
+  expect(output(next.messages)).not.toContain("# Skill: review");
+  expect(rawCount(next.messages, skillText("review"))).toBe(1);
+});
+
+test("B73: a reload replaces the kept text, and a skill still raw is not kept twice", async () => {
+  const f = fixture();
+  const old = skillCall(f, "swarm", skillText("swarm"));
+  const review = skillCall(f, "review", skillText("review"));
+  await activate(f, [old, review], "first");
+  const fresh = `${skillText("swarm")}\nRevised on disk.`;
+  const reload = skillCall(f, "swarm", fresh);
+  const raw = skillCall(f, "decide", skillText("decide"));
+  const { messages } = await activate(f, [reload], "second");
+  const after = output(messages);
+  expect(count(after, "Revised on disk.")).toBe(1);
+  expect(count(after, "# Skill: swarm")).toBe(1);
+  expect(messages.some(({ id }) => id === raw)).toBe(true);
+  expect(after).not.toContain("# Skill: decide");
+  expect(rawCount(messages, skillText("decide"))).toBe(1);
+  expect((await f.store.read(SID)).section?.hostState?.skills?.map(({ id }) => id)).toEqual([
+    "review",
+    "swarm",
+  ]);
+});
+
+test("B73: over budget the oldest load ages out by name, and a reload brings it back", async () => {
+  const f = fixture({ skillTokens: 700 });
+  const names = ["swarm", "review", "decide"];
+  const units = names.map((id) => skillCall(f, id, skillText(id, 60)));
+  const { messages } = await activate(f, units, "first");
+  const after = output(messages);
+  expect(after).not.toContain("# Skill: swarm");
+  expect(after).toContain("# Skill: review");
+  expect(after).toContain("# Skill: decide");
+  expect(after).toMatch(/no longer in this conversation: `swarm`\. Load one again/);
+  expect((await f.store.read(SID)).section?.hostState?.agedSkills).toEqual(["swarm"]);
+
+  const reload = skillCall(f, "swarm", skillText("swarm", 60));
+  const second = output((await activate(f, [reload], "second")).messages);
+  const state = (await f.store.read(SID)).section?.hostState;
+  expect(state?.skills?.map(({ id }) => id)).toEqual(["decide", "swarm"]);
+  expect(state?.agedSkills).toEqual(["review"]);
+  expect(second).toContain("# Skill: swarm");
+  expect(second).not.toContain("# Skill: review");
+});
+
+test("B73: a failed load keeps nothing, and a zero budget turns retention off", async () => {
+  const f = fixture();
+  const failed = skillCall(f, "missing", "No such skill", true);
+  expect(output((await activate(f, [failed], "failed")).messages)).not.toContain("<loaded-skills>");
+  expect((await f.store.read(SID)).section?.hostState).toBeUndefined();
+
+  const off = fixture({ skillTokens: 0 });
+  const swarm = skillCall(off, "swarm", skillText("swarm"));
+  const after = output((await activate(off, [swarm], "off")).messages);
+  expect(after).not.toContain("# Skill: swarm");
+  expect(after).not.toContain("<loaded-skills>");
+});
+
+test("B73/B70: kept skill text counts toward the mid-turn safety limit", async () => {
+  const f = fixture({
+    skillTokens: 80_000,
+    activation: parseActivationConfig({
+      activationByAgent: { build: { pendingTokens: 100_000, atWakeOnly: true } },
+    }),
+    host: { activationModel: async () => ({ window: 128_000, ttl: 300_000 }) },
+  });
+  const big = skillCall(f, "kit", `# Skill: kit\n${bulk(60_000)}`);
+  f.assistant(bulk(3_000));
+  await f.buffer("skill", [big], 60_000);
+  await f.send({ agent: "plan" as ReturnType<typeof requestEvent>["agent"] });
+  expect((await f.store.read(SID)).section?.hostState?.skills?.[0]?.id).toBe("kit");
+
+  const history = f.assistant(bulk(70_000));
+  await f.buffer("ready", [history], 70_000);
+  const { messages } = await f.send();
+  expect(messages.some(({ id }) => id === history)).toBe(false);
+  expect(f.store.records(SID).at(-1)).toMatchObject({ kind: "activation", trigger: "block" });
+});
+
+test("B73: skills whose load has left the request are carried as the oldest", () => {
+  const f = fixture();
+  const review = skillCall(f, "review", skillText("review"));
+  const { entries } = transcriptTape(f.raw);
+  const previous = {
+    asOf: new Date(0).toISOString(),
+    skills: [
+      { id: "swarm", text: skillText("swarm") },
+      { id: "review", text: "stale copy" },
+    ],
+    agedSkills: ["kit"],
+  };
+  const carried = captureHostState(entries, new Set([review]), 0, undefined, previous);
+  expect(carried?.skills).toEqual([
+    { id: "swarm", text: skillText("swarm") },
+    { id: "review", text: skillText("review") },
+  ]);
+  expect(carried?.agedSkills).toEqual(["kit"]);
+  const again = captureHostState(entries, new Set([review]), 0, undefined, carried);
+  expect(again?.skills).toEqual(carried?.skills);
+  expect(again?.agedSkills).toEqual(carried?.agedSkills);
+  // Still raw: the model sees the load itself, so nothing is kept for it.
+  expect(captureHostState(entries, new Set(), 0, undefined, previous)?.skills).toEqual([
+    { id: "swarm", text: skillText("swarm") },
+  ]);
+});
+
+test("B73: skillTokens accepts a whole number from zero and ignores anything else", () => {
+  const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  expect(parseSkillTokens({})).toBeUndefined();
+  expect(parseSkillTokens({ skillTokens: 0 })).toBe(0);
+  expect(parseSkillTokens({ skillTokens: 24_000 })).toBe(24_000);
+  expect(write).not.toHaveBeenCalled();
+  expect(parseSkillTokens({ skillTokens: -1 })).toBeUndefined();
+  expect(parseSkillTokens({ skillTokens: "16000" })).toBeUndefined();
+  expect(write).toHaveBeenCalledTimes(2);
+  write.mockRestore();
 });
 
 test("B69: an omitted old goal cannot pull a different objective into model input", async () => {

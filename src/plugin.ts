@@ -9,6 +9,7 @@ import { type ActivationConfig, parseActivationConfig } from "./activation-confi
 import type { CompactionFallback } from "./compaction.ts";
 import { type BackoffKind, THRESHOLDS } from "./engine/index.ts";
 import { type ContextHost, hostFrom, isSessionID, type SessionID } from "./host.ts";
+import { parseSkillTokens } from "./host-state.ts";
 import { type Attempt, chainFrom, ModelChain, watchModels } from "./models.ts";
 import { createObserver } from "./observer.ts";
 import { timeFormats } from "./projection.ts";
@@ -676,6 +677,7 @@ export async function attachProductionContext(
       reflector: createReflector(chain),
       models: () => chain.status(),
       activation: parseActivationConfig(ctx.options),
+      skillTokens: parseSkillTokens(ctx.options),
     });
     notifyModelsChanged = om.modelsChanged;
     void watchReverts(ctx.event, om.revert, events.signal).catch(() => {
