@@ -3,6 +3,7 @@ import type { SessionContext } from "@opencode/plugin/promise/session";
 import { expect, test, vi } from "vitest";
 import { parseActivationConfig } from "../activation-config.ts";
 import { attachStatusRpc, type OM_RPC, type StatusPublisher } from "../rpc.ts";
+import type { RequestMessage } from "../units.ts";
 import { bulk, fixture, flushWork, MINUTE, requestEvent, SID, text } from "./context-fixtures.ts";
 import { statusV1Schema } from "./fixtures/status-v1.ts";
 
@@ -54,6 +55,15 @@ const tools = {
   run: { description: "run", input: { type: "object" } },
   om_recall: { description: "Recall", input: { type: "object" } },
 };
+
+function shownObservations(messages: readonly RequestMessage[]) {
+  const part = messages[0]?.content[0];
+  const match =
+    part?.type === "text"
+      ? /<observations>\n([\s\S]+?)\n<\/observations>/.exec(part.text)
+      : undefined;
+  return match?.[1];
+}
 
 test("B71: config parses the global default and per-agent enable overrides", () => {
   const omitted = parseActivationConfig({});
@@ -296,6 +306,8 @@ test("B71: off first request previews a completed OM preparation and keeps recal
     activation: parseActivationConfig({ activationByAgent: { plan: { enabled: false } } }),
     host: { agentOf: async () => storedAgent },
   });
+  f.user("Warm request");
+  await f.send({ agent: "build" as SessionContext["agent"] });
   const old = f.user(bulk(5_000));
   f.assistant();
   await f.buffer("prepared", [old], 5_000);
@@ -307,6 +319,9 @@ test("B71: off first request previews a completed OM preparation and keeps recal
   const status = await f.status(SID);
   expect(status).not.toBeNull();
   expect(status?.paused).toEqual({ kind: "disabled", reason: "OM is off for agent plan." });
+  expect(status?.memoryTokens).toBe(100);
+  const observations = await f.observations(SID);
+  expect(observations?.tokens).toBe(100);
   const records = f.store.records(SID);
   const event = await f.send({
     agent: "plan" as SessionContext["agent"],
@@ -315,6 +330,41 @@ test("B71: off first request previews a completed OM preparation and keeps recal
   expect(JSON.stringify(event.messages)).toContain("Memory prepared");
   expect(Object.hasOwn(event.tools, "om_recall")).toBe(true);
   expect(f.store.records(SID)).toEqual(records);
+  expect(observations?.text).toBe(shownObservations(event.messages));
+});
+
+test("B71: off request with an older section previews the new preparation too", async () => {
+  let storedAgent = "build";
+  const f = fixture({
+    activation: parseActivationConfig({ activationByAgent: { plan: { enabled: false } } }),
+    host: { agentOf: async () => storedAgent },
+  });
+  await publishedMemory(f);
+  await f.send({ agent: "build" as SessionContext["agent"] });
+  const old = f.user(bulk(5_000));
+  f.assistant();
+  await f.buffer("prepared", [old], 5_000);
+  const prepared = await f.compact();
+  expect(prepared?.metadata?.omPreparation).toBeDefined();
+  f.finishCompaction("checkpoint", prepared?.metadata);
+  f.user("Next request");
+  storedAgent = "plan";
+  const status = await f.status(SID);
+  expect(status).not.toBeNull();
+  expect(status?.paused).toEqual({ kind: "disabled", reason: "OM is off for agent plan." });
+  expect(status?.memoryTokens).toBe(220);
+  const observations = await f.observations(SID);
+  expect(observations?.tokens).toBe(220);
+  const records = f.store.records(SID);
+  const event = await f.send({
+    agent: "plan" as SessionContext["agent"],
+    tools: { ...tools },
+  });
+  expect(JSON.stringify(event.messages)).toContain("Memory active");
+  expect(JSON.stringify(event.messages)).toContain("Memory prepared");
+  expect(Object.hasOwn(event.tools, "om_recall")).toBe(true);
+  expect(f.store.records(SID)).toEqual(records);
+  expect(observations?.text).toBe(shownObservations(event.messages));
 });
 
 test("B71: off context refreshes recall for messages that arrived while off", async () => {
@@ -406,6 +456,40 @@ test("B71: enabling the agent again observes messages accumulated while off", as
   expect(f.store.records(SID).some(({ kind }) => kind === "chunk")).toBe(true);
   expect(JSON.stringify(on.messages)).toContain("Observed the history");
 });
+
+test.each([false, true])(
+  "B71: off compaction retires in-flight observation without committing (enabled=%s)",
+  async (enabled) => {
+    const pending = Promise.withResolvers<typeof observed>();
+    const run = vi.fn(() => pending.promise);
+    const f = fixture({
+      activation: parseActivationConfig({
+        activationByAgent: enabled ? {} : { plan: { enabled: false } },
+      }),
+      host: { agentOf: async () => (enabled ? "build" : "plan") },
+      observer: { available: () => true, run },
+    });
+    f.user("Ask");
+    f.assistant(bulk(7_000));
+    await f.send({ agent: "build" as SessionContext["agent"] });
+    await flushWork();
+    expect(run).toHaveBeenCalledTimes(1);
+    const compacting = f.compact("check");
+    if (!enabled) {
+      expect(await compacting).toBeUndefined();
+      pending.resolve(observed);
+      await flushWork();
+      expect(f.store.records(SID)).toEqual([]);
+    } else {
+      await flushWork();
+      pending.resolve(observed);
+      const result = await compacting;
+      await flushWork();
+      expect(result?.metadata?.omPreparation).toBeDefined();
+      expect(f.store.records(SID).some(({ kind }) => kind === "chunk")).toBe(true);
+    }
+  },
+);
 
 test("B71: compaction while off leaves the host result unset and calls no observer", async () => {
   const run = vi.fn(async () => ({

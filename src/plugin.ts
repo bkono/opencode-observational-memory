@@ -306,7 +306,7 @@ export function createContext(options: ContextOptions) {
       const policyPaused =
         !options.disabled && !options.unsupportedHost && !activation.resolve(agent).enabled;
       if (policyPaused && !(await session.hasPublishedMemory())) return null;
-      const { readOnly, ...facts } = await session.statusFacts();
+      const { readOnly, ...facts } = await session.statusFacts(policyPaused);
       const { chain = [], available = [], reason } = options.models?.() ?? {};
       const models = { chain, available, ...(reason && { reason }) };
       const disabledReason =
@@ -360,12 +360,15 @@ export function createContext(options: ContextOptions) {
     async observations(id) {
       const sessionID = requireID(id);
       const session = sessionFor(sessionID);
+      let off = false;
       if (!options.disabled && !options.unsupportedHost) {
         const agent = await sessionAgent(sessionID);
-        if (!activation.resolve(agent).enabled && !(await session.hasPublishedMemory()))
-          return null;
+        if (!activation.resolve(agent).enabled) {
+          if (!(await session.hasPublishedMemory())) return null;
+          off = true;
+        }
       }
-      return session.observations();
+      return session.observations(off);
     },
   };
 

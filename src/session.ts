@@ -388,6 +388,7 @@ export class Session {
       let aliases: MemorySnapshot["aliases"];
       let tape: ReturnType<typeof transcriptTape>;
       let facts: RowFactIndex;
+      let ordered: RowFactIndex;
       if (options.primary) {
         const initial = await this.deps.store.inspect(this.id);
         if (this.disposed) return { memory: false, messages };
@@ -398,12 +399,15 @@ export class Session {
           !initial.lastAnchor
         )
           return { memory: false, messages };
-        const reconciled = await this.reconcileTurn(messages, this.rowsLoader());
+        const loadRows = this.rowsLoader();
+        const reconciled = await this.reconcileTurn(messages, loadRows);
         if (!reconciled) return { memory: false, messages };
         aliases = reconciled.aliases;
         snapshot = { ...reconciled.snapshot, aliases };
         tape = reconciled.tape;
         facts = this.facts;
+        ordered = await loadRows();
+        if (this.disposed) return { memory: false, messages };
       } else {
         snapshot = await this.deps.store.inspect(this.id);
         const initialMemory = snapshot.section !== undefined;
@@ -428,6 +432,7 @@ export class Session {
           return { memory: initialMemory, messages: raw("fork") };
         facts = await this.deps.host.rows(this.id);
         if (this.disposed) return { memory: initialMemory, messages };
+        ordered = facts;
         const rows = historyRows(facts);
         aliases = snapshot.ancestry.length
           ? bindAliases(snapshot.index, snapshot.aliases, rows, isCopied)
@@ -438,7 +443,6 @@ export class Session {
         tape = transcriptTape(messages, aliases);
       }
       if (this.disposed) return { memory: false, messages };
-      const rows = historyRows(facts);
       const transcript = indexTranscript(tape, facts, this.deps.time.timestamp, this.markers, {
         observedUnitIds: snapshot.engine.observedUnitIds,
         memo: new Map(this.tokens),
@@ -449,19 +453,38 @@ export class Session {
         this.lastTranscript = { transcript, facts, access: options.primary.access };
       }
       const at = this.deps.clock();
-      const match = matchingPreparation(snapshot, rows);
-      const first = rows[0];
-      if (match && first && transcript.units[0]?.visibleId === first.id)
-        snapshot = withPublication(snapshot, match, transcript.units, at);
-      const memory = snapshot.section !== undefined;
+      const effective = this.effectiveOffSnapshot(snapshot, ordered, {
+        units: transcript.units,
+        firstVisibleId: transcript.units[0]?.visibleId,
+        at,
+      });
+      const memory = effective.section !== undefined;
       if (options.requireMemory && !memory) return { memory: false, messages };
-      const { messages: shaped } = this.project(transcript, snapshot);
+      const { messages: shaped } = this.project(transcript, effective);
       if (options.generate) {
         this.lastShapedGenerate = { at, providerID: model.providerID, id: model.id };
         this.deps.traced(this.id, { event: "generate-shaped", ...this.lastShapedGenerate });
       }
       return { memory, messages: shaped };
     });
+  }
+
+  private effectiveOffSnapshot(
+    snapshot: MemorySnapshot,
+    facts: RowFactIndex,
+    options?: {
+      readonly units?: Parameters<typeof withPublication>[2];
+      readonly firstVisibleId?: string;
+      readonly at?: number;
+    },
+  ): MemorySnapshot {
+    if (snapshot.readOnly) return snapshot;
+    const rows = historyRows(facts);
+    const match = matchingPreparation(snapshot, rows);
+    const first = rows[0];
+    if (!match || !first) return snapshot;
+    if (options && options.firstVisibleId !== first.id) return snapshot;
+    return withPublication(snapshot, match, options?.units ?? [], options?.at ?? this.deps.clock());
   }
 
   private rowsLoader() {
@@ -874,6 +897,7 @@ export class Session {
     return this.turns.run(() =>
       this.lock.run(async () => {
         if (this.disposed) return;
+        this.invalidateHistoryWork();
         const facts = await this.deps.host.rows(this.id);
         const rows = historyRows(facts);
         const running = rows.findLast(({ checkpoint }) => checkpoint?.status === "running");
@@ -1133,8 +1157,8 @@ export class Session {
       work.abort.abort();
   }
 
-  async statusFacts() {
-    const { engine, readOnly } = await this.readStatusSnapshot();
+  async statusFacts(off = false) {
+    const { engine, readOnly } = off ? await this.offSnapshot() : await this.readStatusSnapshot();
     const observation = this.observation;
     const work: OmStatus["work"] = {
       ...(observation.kind !== "idle" && {
@@ -1159,16 +1183,19 @@ export class Session {
     };
   }
 
-  async hasPublishedMemory() {
+  private async offSnapshot() {
     const snapshot = await this.readStatusSnapshot();
-    if (snapshot.section !== undefined) return true;
-    if (!snapshot.preparation || snapshot.readOnly) return false;
-    const rows = historyRows(await this.deps.host.rows(this.id));
-    return matchingPreparation(snapshot, rows) !== undefined;
+    if (snapshot.section === undefined && !snapshot.preparation) return snapshot;
+    const facts = await this.deps.host.rows(this.id);
+    return this.effectiveOffSnapshot(snapshot, facts);
   }
 
-  async observations() {
-    const { engine, section } = await this.readStatusSnapshot();
+  async hasPublishedMemory() {
+    return (await this.offSnapshot()).section !== undefined;
+  }
+
+  async observations(off = false) {
+    const { engine, section } = off ? await this.offSnapshot() : await this.readStatusSnapshot();
     return {
       text: section
         ? renderObservations(section, { iso: this.deps.time.day.format(section.at) })
