@@ -24,10 +24,10 @@ const HOST_INSTRUCTION =
   'Lines labelled "Host <type>" are injected by OpenCode, not written by the user. Observe what they tell the assistant, but skip repeated reminders and ephemeral guidance.';
 // A lead rebuilds who is doing what from these lines once the raw briefs leave its context.
 const DELEGATION_INSTRUCTION = `When the assistant hands work to another agent, write one short line for each agent. Never one line for the batch, and never a retelling of the brief.
-- An agent that will change files: the name or description it was launched under, its session ID where the transcript shows one, and the paths it owns, copied exactly as written. Add a boundary only when it is specific to that agent: something it must not touch, something the assistant said it would supply or run for it, or a name or signature another agent's work depends on.
+- An agent that will change files: the name or description it was launched under, its session ID where the transcript shows one, and the paths it owns, copied exactly as written.
 - An agent that only reads, such as a reviewer or verifier: its description, its session ID and the commit, range or question it was given. Nothing more.
 - A follow-up to an agent already recorded: its description or session ID and what changed, in a few words.
-State the model, and any rule every agent in the batch shares, once for the batch. The assistant uses these lines to keep writers apart and to follow up with the right agent, and nothing on disk records them. "Launched five workers on disjoint paths" is the failure: it drops the paths. Leave out how the work is to be done, the reading list, the checks to run and anything the brief repeats from the task.`;
+Keep what the agents must coordinate on: ownership exclusions, anything the assistant said it would supply or run, names or signatures one agent provides for another, and any permission, prohibition or exception about what an agent may run. State a boundary that several agents share once, naming the agents it applies to. State each distinct model once for the batch, naming which agents use it. The assistant uses these lines to keep writers apart and to follow up with the right agent, and nothing on disk records them. "Launched five workers on disjoint paths" is the failure: it drops the paths. Leave out implementation steps, reading lists, routine check recipes and repeated task background.`;
 const INSTRUCTIONS = `${HOST_INSTRUCTION}\n\n${DELEGATION_INSTRUCTION}`;
 
 function priorObservations(input: ObserveInput): string {

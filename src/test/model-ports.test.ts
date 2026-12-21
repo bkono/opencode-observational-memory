@@ -116,6 +116,7 @@ test("B7: every observer request asks for one short line per delegated agent", a
   for (const prompt of f.prompts()) {
     expect(prompt).toContain("one short line for each agent");
     expect(prompt).toContain("the paths it owns, copied exactly as written");
+    expect(prompt).toContain("names or signatures one agent provides for another");
     expect(prompt).toContain("once for the batch");
   }
 });
