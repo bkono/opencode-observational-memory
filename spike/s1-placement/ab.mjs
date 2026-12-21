@@ -60,8 +60,28 @@ export const PROBES_B1 = {
 
 export const PROBES = { 1: PROBES_B1, 2: PROBES_B2, 3: PROBES_B3 }[BATTERY];
 
+// Grading parses `git diff` headers expecting the standard a/ and b/ paths. Keep the user's diff
+// formatting config out of every git call so the result does not depend on this machine's settings.
+const GIT_FORMAT_ISOLATION = [
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.srcPrefix=a/",
+  "-c",
+  "diff.dstPrefix=b/",
+  "-c",
+  "color.ui=false",
+  "-c",
+  "color.diff=false",
+];
 const git = (cwd, ...args) =>
-  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  execFileSync("git", [...GIT_FORMAT_ISOLATION, ...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
 const commit = (cwd, message) => {
   git(cwd, "add", "-A");
   git(cwd, "-c", "user.email=spike@local", "-c", "user.name=spike", "commit", "-qm", message);
