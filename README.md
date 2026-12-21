@@ -60,7 +60,12 @@ OM is on by default for every primary agent. Set `options.enabled` to `false` to
 	"options": {
 		"enabled": false,
 		"activationByAgent": {
-			"sbd-lead": { "enabled": true },
+			"sbd-lead": {
+				"enabled": true,
+				"pendingTokens": 100000,
+				"atWakeOnly": true,
+				"midTurnTokens": 175000
+			},
 			"sbd-orchestrator": { "enabled": true, "pendingTokens": 100000, "atWakeOnly": true }
 		}
 	}
@@ -69,7 +74,7 @@ OM is on by default for every primary agent. Set `options.enabled` to `false` to
 
 The agent comes from each request, so switching agents mid-session follows the new agent. When OM is off for an agent, a session without published memory sends its messages unchanged and does not offer `om_recall`. A session with published memory keeps showing its observations in place of the covered messages and keeps `om_recall`, but it starts no new observing or reflection and writes no new memory. Compaction is left to OpenCode. Turning the agent back on catches up on what arrived while it was off. If OpenCode compacted the session while OM was off, OM catches up from that compaction summary and the messages still visible, because the earlier raw messages are no longer in context.
 
-Each entry in `activationByAgent` can also change when that primary agent replaces raw history with ready observations. `pendingTokens` defaults to 30,000 and accepts integers at or above that value. `atWakeOnly` defaults to `false`. When enabled, a user prompt or background result can activate ready observations on the first model request of a new OpenCode execution. Results delivered to an execution already in progress do not trigger a new wake. OM can still publish near the model's input limit, and host compaction remains available. These fields apply only when the agent is enabled. Remove an entry to return that agent to the global default and the default 30,000-token activation behavior.
+Each entry in `activationByAgent` can also change when that primary agent replaces raw history with ready observations. `pendingTokens` defaults to 30,000 and accepts integers at or above that value. `atWakeOnly` defaults to `false`. When enabled, a user prompt or background result can activate ready observations on the first model request of a new OpenCode execution. Results delivered to an execution already in progress do not trigger a new wake. OM can still publish near the model's input limit, and host compaction remains available. `midTurnTokens` is optional. It caps estimated visible input, including the system prompt and tool definitions, and accepts an integer of at least 30,000 and not below that entry's `pendingTokens`. The lower of `midTurnTokens` and the model-window safety limit applies, and when the window is unknown `midTurnTokens` alone applies; at that limit OM can publish observations mid-turn, while omitting it leaves today's behavior. These fields apply only when the agent is enabled. Remove an entry to return that agent to the global default and the default 30,000-token activation behavior.
 
 ## Use OM
 

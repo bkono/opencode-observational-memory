@@ -1,6 +1,6 @@
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { estimateTokenCount } from "tokenx";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { parseActivationConfig } from "../activation-config.ts";
 import {
   decideProfileStep,
@@ -33,6 +33,61 @@ test("B70: only configured agent names receive a valid higher threshold or wake-
   expect(config.resolve("ordinary")).toEqual({ enabled: true });
   expect(config.resolve("invalid")).toEqual({ enabled: true });
   expect(config.resolve("constructor")).toEqual({ enabled: true });
+});
+
+test("B72: midTurnTokens is parsed per enabled agent and can create a profile alone", () => {
+  const config = parseActivationConfig({
+    activationByAgent: {
+      lead: { pendingTokens: 100_000, atWakeOnly: true, midTurnTokens: 175_000 },
+      ceilingOnly: { midTurnTokens: 175_000 },
+      unchanged: { pendingTokens: 100_000, atWakeOnly: true },
+      ordinary: {},
+    },
+  });
+  expect(config.resolve("lead")).toEqual({
+    enabled: true,
+    profile: { pendingTokens: 100_000, atWakeOnly: true, midTurnTokens: 175_000 },
+  });
+  expect(config.resolve("ceilingOnly")).toEqual({
+    enabled: true,
+    profile: { pendingTokens: 30_000, atWakeOnly: false, midTurnTokens: 175_000 },
+  });
+  expect(config.resolve("unchanged")).toEqual({
+    enabled: true,
+    profile: { pendingTokens: 100_000, atWakeOnly: true },
+  });
+  expect(config.resolve("ordinary")).toEqual({ enabled: true });
+});
+
+test("B72: invalid midTurnTokens entries are ignored with the stderr line", () => {
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  const cases = [
+    { pendingTokens: 100_000, midTurnTokens: 29_999 },
+    { pendingTokens: 100_000, midTurnTokens: 50_000 },
+    { pendingTokens: 100_000, midTurnTokens: 175_000.5 },
+  ];
+  try {
+    for (const entry of cases) {
+      stderr.mockClear();
+      const config = parseActivationConfig({ activationByAgent: { lead: entry } });
+      expect(config.resolve("lead")).toEqual({ enabled: true });
+      expect(stderr.mock.calls.map(([line]) => line)).toContain(
+        '[opencode-om] ignored invalid activation override for "lead"\n',
+      );
+    }
+  } finally {
+    stderr.mockRestore();
+  }
+});
+
+test("B72: safetyBudget applies the lower of the window limit and midTurnTokens, less overhead", () => {
+  expect(safetyBudget(272_000, 2_000, 175_000)).toBe(173_000);
+  expect(safetyBudget(272_000, 2_000, 300_000)).toBe(215_600);
+  expect(safetyBudget(128_000, 3_000, 175_000)).toBe(99_400);
+  expect(safetyBudget(128_000, 3_000, 175_000)).toBe(safetyBudget(128_000, 3_000));
+  expect(safetyBudget(undefined, 2_500, 175_000)).toBe(172_500);
+  expect(safetyBudget(undefined, 500)).toBe(Infinity);
+  expect(safetyBudget(undefined, 500, undefined)).toBe(Infinity);
 });
 
 test("B70: wake-only waits for the execution boundary after crossing the threshold", () => {
@@ -196,6 +251,49 @@ test("B25/B70: a held reflection waits for a wake without delaying observation",
   await f.send({ model: MODEL });
   expect((await f.status(SID))?.threshold).toBe(100_000);
   expect(f.store.records(SID).some(({ kind }) => kind === "reflection")).toBe(true);
+});
+
+test("B72: a mid-turn wake-only request publishes only after the ceiling is crossed", async () => {
+  const activation = (midTurnTokens?: number) =>
+    parseActivationConfig({
+      activationByAgent: {
+        build: {
+          pendingTokens: 30_000,
+          atWakeOnly: true,
+          ...(midTurnTokens !== undefined && { midTurnTokens }),
+        },
+      },
+    });
+  const f = fixture({
+    activation: activation(80_000),
+    host: { activationModel: async () => ({ window: 1_000_000, ttl: 300_000 }) },
+  });
+  const first = f.assistant(bulk(60_000));
+  await f.buffer("ready", [first], 60_000);
+  const before = f.raw.slice();
+  const below = await f.send();
+  expect(below.messages).toEqual(before);
+  expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toEqual([]);
+
+  f.assistant(bulk(40_000));
+  const above = await f.send();
+  expect(above.messages.some(({ id }) => id === first)).toBe(false);
+  expect(JSON.stringify(above.messages)).toContain("Memory ready");
+  expect(f.store.records(SID).filter(({ kind }) => kind === "activation")).toMatchObject([
+    { trigger: "block", chunkIds: ["ready"] },
+  ]);
+
+  const noCeiling = fixture({
+    activation: activation(),
+    host: { activationModel: async () => ({ window: 1_000_000, ttl: 300_000 }) },
+  });
+  const old = noCeiling.assistant(bulk(60_000));
+  noCeiling.assistant(bulk(40_000));
+  await noCeiling.buffer("ready", [old], 60_000);
+  const raw = noCeiling.raw.slice();
+  const unlimited = await noCeiling.send();
+  expect(unlimited.messages).toEqual(raw);
+  expect(noCeiling.store.records(SID).filter(({ kind }) => kind === "activation")).toEqual([]);
 });
 
 test("B7/B70: serialized observer inputs stay bounded when one oversized unit reaches the backlog backstop", async () => {
