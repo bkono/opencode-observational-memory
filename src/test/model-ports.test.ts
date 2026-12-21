@@ -108,14 +108,15 @@ test("B19: neither observer path requests or returns task and response hints", a
   }
 });
 
-test("B7: every observer request asks for one observation per delegated agent", async () => {
+test("B7: every observer request asks for one short line per delegated agent", async () => {
   const f = fixture(observation(concise), observation(concise));
   await f.observe({ ...observeInput, ...options });
   await f.observe({ ...observeInput, ...options, priorTitle: undefined });
   expect(f.prompts()).toHaveLength(2);
   for (const prompt of f.prompts()) {
-    expect(prompt).toContain("one observation for each agent");
-    expect(prompt).toContain("paths copied exactly as written");
+    expect(prompt).toContain("one short line for each agent");
+    expect(prompt).toContain("the paths it owns, copied exactly as written");
+    expect(prompt).toContain("once for the batch");
   }
 });
 
