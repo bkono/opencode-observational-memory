@@ -1,24 +1,63 @@
 import { z } from "zod";
 import { type ActivationProfile, THRESHOLDS } from "./engine/index.ts";
 
+export type ActivationPolicy =
+  | { readonly enabled: false }
+  | { readonly enabled: true; readonly profile?: ActivationProfile };
+
+export interface ActivationConfig {
+  resolve(agent: string | undefined): ActivationPolicy;
+}
+
 const profile = z.object({
+  enabled: z.boolean().optional(),
   pendingTokens: z.int().min(THRESHOLDS.messageTokens).default(THRESHOLDS.messageTokens),
   atWakeOnly: z.boolean().default(false),
 });
 
-export function activationProfiles(input: unknown): ReadonlyMap<string, ActivationProfile> {
-  const options = new Map<string, ActivationProfile>();
-  if (!input || typeof input !== "object" || Array.isArray(input)) return options;
-  for (const [agent, value] of Object.entries(input)) {
-    const parsed = profile.safeParse(value);
-    if (!parsed.success) {
-      process.stderr.write(
-        `[opencode-om] ignored invalid activation override for ${JSON.stringify(agent)}\n`,
-      );
-      continue;
-    }
-    if (parsed.data.atWakeOnly || parsed.data.pendingTokens > THRESHOLDS.messageTokens)
-      options.set(agent, parsed.data);
+export function parseActivationConfig(input: unknown): ActivationConfig {
+  const raw =
+    input && typeof input === "object" && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {};
+  let enabled = true;
+  if (raw.enabled !== undefined) {
+    const parsed = z.boolean().safeParse(raw.enabled);
+    if (parsed.success) enabled = parsed.data;
+    else process.stderr.write("[opencode-om] ignored invalid enabled option\n");
   }
-  return options;
+  const overrides = new Map<
+    string,
+    { readonly enabled?: boolean; readonly profile: ActivationProfile }
+  >();
+  const byAgent = raw.activationByAgent;
+  if (byAgent && typeof byAgent === "object" && !Array.isArray(byAgent)) {
+    for (const [agent, value] of Object.entries(byAgent)) {
+      const parsed = profile.safeParse(value);
+      if (!parsed.success) {
+        process.stderr.write(
+          `[opencode-om] ignored invalid activation override for ${JSON.stringify(agent)}\n`,
+        );
+        continue;
+      }
+      const { enabled: agentEnabled, pendingTokens, atWakeOnly } = parsed.data;
+      const configured = atWakeOnly || pendingTokens > THRESHOLDS.messageTokens;
+      if (agentEnabled === undefined && !configured) continue;
+      overrides.set(agent, {
+        ...(agentEnabled !== undefined && { enabled: agentEnabled }),
+        profile: { pendingTokens, atWakeOnly },
+      });
+    }
+  }
+  return {
+    resolve(agent) {
+      const override = agent === undefined ? undefined : overrides.get(agent);
+      if (!(override?.enabled ?? enabled)) return { enabled: false };
+      if (!override) return { enabled: true };
+      const { atWakeOnly, pendingTokens } = override.profile;
+      return atWakeOnly || pendingTokens > THRESHOLDS.messageTokens
+        ? { enabled: true, profile: override.profile }
+        : { enabled: true };
+    },
+  };
 }

@@ -1,4 +1,5 @@
 import { expect, test, vi } from "vitest";
+import { parseActivationConfig } from "../activation-config.ts";
 import type { ObservationText } from "../store.ts";
 import type { RequestMessage } from "../units.ts";
 import { bulk, fixture, flushWork, requestEvent, SID } from "./context-fixtures.ts";
@@ -233,6 +234,51 @@ test("B51: manual compaction reconciles a committed revert before it hides the d
   f.user("First prompt after compacting");
   expect(memory((await f.send()).messages)).toBe(first);
   expect(rewinds(f)).toMatchObject([{ to: boundary, source: "history" }]);
+});
+
+test("B71: off compaction reconciles a committed revert before the host checkpoint hides it", async () => {
+  const run = vi.fn(async () => ({
+    observations: "Unexpected observation",
+    observationTokens: 10,
+  }));
+  const { f, boundary, first } = await twoBlocks({
+    activation: parseActivationConfig({ activationByAgent: { plan: { enabled: false } } }),
+    host: { agentOf: async () => "plan" },
+    observer: { available: () => true, run },
+  });
+  cut(f, boundary);
+  const compaction = { ...requestEvent(f.raw), result: { summary: "Host checkpoint" } };
+  await f.compaction(compaction);
+  expect(compaction.result).toEqual({ summary: "Host checkpoint" });
+  expect(rewinds(f)).toMatchObject([{ to: boundary, source: "history" }]);
+  expect(run).not.toHaveBeenCalled();
+
+  installCheckpoint(f);
+  f.user("First prompt after compacting");
+  const reenabled = await f.send({
+    agent: "build" as ReturnType<typeof requestEvent>["agent"],
+  });
+  expect(memory(reenabled.messages)).toBe(first);
+  expect(memory(reenabled.messages)).not.toContain("Memory beta");
+});
+
+test("B71: off context reconciles a committed revert and projects the restored memory", async () => {
+  const run = vi.fn(async () => ({
+    observations: "Unexpected observation",
+    observationTokens: 10,
+  }));
+  const { f, boundary, first } = await twoBlocks({
+    activation: parseActivationConfig({ activationByAgent: { plan: { enabled: false } } }),
+    host: { agentOf: async () => "plan" },
+    observer: { available: () => true, run },
+  });
+  cut(f, boundary);
+  f.user("New direction");
+  const event = await f.send({ agent: "plan" as ReturnType<typeof requestEvent>["agent"] });
+  expect(rewinds(f)).toMatchObject([{ to: boundary, source: "history" }]);
+  expect(memory(event.messages)).toBe(first);
+  expect(memory(event.messages)).not.toContain("Memory beta");
+  expect(run).not.toHaveBeenCalled();
 });
 
 test.each([false, true])(

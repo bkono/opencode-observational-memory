@@ -47,7 +47,7 @@ export function createOmStatus(context: Plugin.Context, sessionID: Accessor<stri
       const target = { sessionID: event.data.sessionID, directory: event.location.directory };
       if (!sameSessionTarget(active(), target)) return;
       turn++;
-      setStatus({ target, value: event.data.status });
+      setStatus(event.data.status ? { target, value: event.data.status } : undefined);
     }),
   );
   onCleanup(

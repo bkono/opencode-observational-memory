@@ -5,7 +5,7 @@ import { PLUGIN_ID } from "../server.ts";
 import { STATUS_VERSION } from "../status.ts";
 import { fixture as contextFixture, SID } from "./context-fixtures.ts";
 
-const status: Awaited<ReturnType<StatusSource["status"]>> = {
+const status: NonNullable<Awaited<ReturnType<StatusSource["status"]>>> = {
   v: STATUS_VERSION,
   sessionID: "ses_root",
   at: 0,
@@ -125,6 +125,18 @@ it("B62: observations returns memory only for a primary session in this location
   });
   await expect(handlers.observations({ sessionID: "ses_child" }, context)).resolves.toBeNull();
   await expect(handlers.observations({ sessionID: "ses_other" }, context)).resolves.toBeNull();
+  await publisher.dispose();
+});
+
+it("B71: a hidden primary status returns null and emits a null change", async () => {
+  vi.useFakeTimers();
+  const { publisher, emit, handlers, context } = await fixture({
+    status: async () => null,
+  });
+  await expect(handlers.status({ sessionID: "ses_root" }, context)).resolves.toBeNull();
+  publisher.changed("ses_root");
+  await vi.advanceTimersByTimeAsync(250);
+  expect(emit).toHaveBeenCalledWith("changed", { sessionID: "ses_root", status: null });
   await publisher.dispose();
 });
 

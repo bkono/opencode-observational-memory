@@ -121,24 +121,25 @@ test("B60: a compaction failure survives a shape and clears when compaction prep
   await f.compact("failed");
   f.finishCompaction("failed");
   await f.send();
-  expect((await f.status(SID)).lastFailure).toMatchObject({
+  expect((await f.status(SID))?.lastFailure).toMatchObject({
     stage: "compaction",
     code: "COMPACTION_PREPARATION_FAILED",
     reason: expect.any(String),
   });
   const prepare = f.compact("prepared");
   await flushWork();
-  expect((await f.status(SID)).work.compacting).toBe(true);
+  expect((await f.status(SID))?.work.compacting).toBe(true);
   pending.resolve(100_000);
   const result = await prepare;
   expect(result?.metadata?.omPreparation).toBeDefined();
   const prepared = await f.status(SID);
+  if (!prepared) throw new Error("Expected status");
   expect(prepared.work.compacting).toBe(false);
   expect(prepared.lastFailure).toBeUndefined();
   f.finishCompaction("prepared", result?.metadata);
   f.user("After compaction");
   await f.send();
-  expect((await f.status(SID)).work.compacting).toBe(false);
+  expect((await f.status(SID))?.work.compacting).toBe(false);
 });
 
 test("B62: observations returns the active text that the projection injects", async () => {

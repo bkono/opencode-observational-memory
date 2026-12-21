@@ -99,6 +99,7 @@ export function fixture(options: HarnessOptions = {}) {
       parentOf: async (id) => (id === CHILD ? SID : undefined),
       titleOf: async () => "Fixture session title",
       activeGoal: async () => undefined,
+      agentOf: async () => "build",
       executionTime: async () => ({}),
       activationModel: async () => ({ window: 200_000, ttl: 10 * MINUTE }),
       cacheTtlMs: async () => 10 * MINUTE,

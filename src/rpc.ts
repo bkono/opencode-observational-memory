@@ -17,7 +17,7 @@ export const OM_RPC = {
     observations: { input: sessionInput, output: observationsSchema.nullable() },
   },
   events: {
-    changed: { schema: sessionInput.extend({ status: statusSchema }) },
+    changed: { schema: sessionInput.extend({ status: statusSchema.nullable() }) },
   },
 } as const satisfies Rpc.PortableDefinition;
 
@@ -28,7 +28,7 @@ type SessionScope =
 
 export interface StatusSource {
   scope(sessionID: string): Promise<SessionScope>;
-  status(sessionID: string): Promise<Omit<OmStatus, "line">>;
+  status(sessionID: string): Promise<Omit<OmStatus, "line"> | null>;
   observations(sessionID: string): Promise<z.infer<typeof observationsSchema> | null>;
 }
 
@@ -52,9 +52,9 @@ const STATUS_ONLY_RPC = {
   events: {},
 } as const satisfies Rpc.PortableDefinition;
 
-async function snapshot(source: StatusSource, sessionID: string): Promise<OmStatus> {
+async function snapshot(source: StatusSource, sessionID: string): Promise<OmStatus | null> {
   const facts = await source.status(sessionID);
-  return { ...facts, line: formatFooter(facts) };
+  return facts && { ...facts, line: formatFooter(facts) };
 }
 
 function statusHandler(source: StatusSource): RpcHandlers<typeof STATUS_ONLY_RPC>["status"] {
