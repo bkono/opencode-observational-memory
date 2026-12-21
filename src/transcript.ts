@@ -44,11 +44,20 @@ function clip(text: string, max: number, suffix: string): string {
   return text.length <= max ? text : `${text.slice(0, max)}… [${suffix}]`;
 }
 
+const ARGUMENT_CHARS = 400;
+const ARGUMENTS_CHARS = 2_000;
+// A top-level `prompt` is a brief the assistant wrote for another agent or model. A patch or a
+// file write can be read back from disk. A brief exists nowhere else, so the observer sees it on
+// its own line with its own budget, where no other argument can crowd it out.
+const BRIEF_CHARS = 6_000;
+
+function previewString(value: string, max: number): string {
+  const text = redactDataUris(value);
+  return clip(text, max, `${text.length} chars`);
+}
+
 function previewArgs(value: unknown, depth = 0): unknown {
-  if (typeof value === "string") {
-    const text = redactDataUris(value);
-    return clip(text, 400, `${text.length} chars`);
-  }
+  if (typeof value === "string") return previewString(value, ARGUMENT_CHARS);
   if (Array.isArray(value)) {
     return depth > 4
       ? `[array(${value.length})]`
@@ -64,11 +73,17 @@ function previewArgs(value: unknown, depth = 0): unknown {
   return value;
 }
 
+function splitBrief(args: unknown): { readonly rest: unknown; readonly brief?: string } {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return { rest: args };
+  const { prompt, ...rest } = args as Record<string, unknown>;
+  return typeof prompt === "string" ? { rest, brief: prompt } : { rest: args };
+}
+
 function formatToolArguments(args: unknown): string {
   const rendered = JSON.stringify(previewArgs(args));
   return rendered === undefined
     ? "[arguments unavailable]"
-    : clip(rendered, 2_000, `${rendered.length} chars`);
+    : clip(rendered, ARGUMENTS_CHARS, `${rendered.length} chars`);
 }
 
 function resultContent(content: Readonly<z.infer<typeof toolError>["content"]>): string {
@@ -198,9 +213,13 @@ function transcriptRenderer(
               at,
             );
             break;
-          case "tool-call":
-            line(`Tool Call ${part.name}`, formatToolArguments(part.input), toolTime, true);
+          case "tool-call": {
+            const { rest, brief } = splitBrief(part.input);
+            line(`Tool Call ${part.name}`, formatToolArguments(rest), toolTime, true);
+            if (brief !== undefined)
+              line(`Tool Call ${part.name} prompt`, previewString(brief, BRIEF_CHARS), toolTime);
             break;
+          }
           case "tool-result": {
             const error = part.result.type === "error";
             const body = redactDataUris(resultBody(part.result));
