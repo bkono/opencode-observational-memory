@@ -17,6 +17,7 @@ import {
   HISTORY_READ_TOOL,
   RECALL_TOOL,
   RECALL_UNAVAILABLE,
+  type RecallAccess,
   recall,
 } from "./recall.ts";
 import { createReflector } from "./reflector.ts";
@@ -164,12 +165,35 @@ export function createContext(options: ContextOptions) {
     const policy = activation.resolve(agent);
     const previous = lastRequests.get(sessionID);
     lastRequests.set(sessionID, { agent, enabled: policy.enabled });
-    if (previous && previous.enabled !== policy.enabled) changed(sessionID);
+    if (
+      previous &&
+      (previous.enabled !== policy.enabled || (!policy.enabled && previous.agent !== agent))
+    )
+      changed(sessionID);
     return policy;
   }
 
   async function sessionAgent(sessionID: SessionID): Promise<string | undefined> {
-    return lastRequests.get(sessionID)?.agent ?? (await options.host.agentOf(sessionID));
+    return (await options.host.agentOf(sessionID)) ?? lastRequests.get(sessionID)?.agent;
+  }
+
+  async function applyOffRequest(
+    event: Pick<SessionContext, "sessionID" | "messages" | "model" | "tools">,
+    options?: { readonly primary?: { readonly access?: RecallAccess } },
+  ): Promise<void> {
+    const input = event.messages;
+    const { memory, messages: output } = await sessionFor(event.sessionID).shapeDisabled(
+      input,
+      event.model,
+      options?.primary,
+    );
+    if (disposed) return;
+    if (!memory) {
+      if (Object.hasOwn(event.tools, RECALL_TOOL)) delete event.tools[RECALL_TOOL];
+      return;
+    }
+    if (input.length !== output.length || input.some((message, i) => message !== output[i]))
+      event.messages = output;
   }
 
   const deps: SessionDeps = {
@@ -372,24 +396,18 @@ export function createContext(options: ContextOptions) {
         stage = "context";
         const session = sessionFor(sessionID);
         const input = event.messages;
-        const policy = noteRequest(sessionID, event.agent);
-        if (!policy.enabled) {
-          const { memory, messages: output } = await session.shapeDisabled(input, event.model);
-          if (disposed) return;
-          emit({ sessionID, lane: "disabled" });
-          if (!memory) {
-            if (Object.hasOwn(event.tools, RECALL_TOOL)) delete event.tools[RECALL_TOOL];
-            return;
-          }
-          if (input.length !== output.length || input.some((message, i) => message !== output[i]))
-            event.messages = output;
-          return;
-        }
         const access = Object.hasOwn(event.tools, HISTORY_READ_TOOL)
           ? "direct"
           : Object.hasOwn(event.tools, CODE_MODE_TOOL)
             ? "code"
             : undefined;
+        const policy = noteRequest(sessionID, event.agent);
+        if (!policy.enabled) {
+          await applyOffRequest(event, { primary: { access } });
+          if (disposed) return;
+          emit({ sessionID, lane: "disabled" });
+          return;
+        }
         const profile = policy.profile;
         const overhead = profile
           ? estimateTokenCount(JSON.stringify([event.system, event.tools])) +
@@ -431,7 +449,11 @@ export function createContext(options: ContextOptions) {
       const { sessionID } = event;
       try {
         if ((await childOf(sessionID)) || disposed) return;
-        if (!activation.resolve(await sessionAgent(sessionID)).enabled || disposed) return;
+        if (!activation.resolve(await sessionAgent(sessionID)).enabled) {
+          if (!disposed) await sessionFor(sessionID).reconcileDisabledCompaction(event.messages);
+          return;
+        }
+        if (disposed) return;
         const result = await sessionFor(sessionID).prepareCompaction(
           event.messages,
           event.model,
@@ -457,15 +479,7 @@ export function createContext(options: ContextOptions) {
         const session = sessionFor(sessionID);
         const policy = noteRequest(sessionID, event.agent);
         if (!policy.enabled) {
-          const input = event.messages;
-          const { memory, messages: output } = await session.shapeDisabled(input, event.model);
-          if (disposed) return;
-          if (!memory) {
-            if (Object.hasOwn(event.tools, RECALL_TOOL)) delete event.tools[RECALL_TOOL];
-            return;
-          }
-          if (input.length !== output.length || input.some((message, i) => message !== output[i]))
-            event.messages = output;
+          await applyOffRequest(event);
           return;
         }
         const shaped = await session.shapeGenerate(event.messages, event.model);

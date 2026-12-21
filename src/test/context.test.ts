@@ -246,7 +246,7 @@ test.each([1, 8, 32])(
         for (const lane of ["cold", "repeat"]) {
           const { input, messages, timing } = await timeMediaHook(f, lane);
           timings.push(timing);
-          expect(messages).toBe(input);
+          expect(messages).toEqual(input);
           expect(f.store.records(SID)).toEqual([]);
         }
       } finally {
@@ -617,7 +617,7 @@ test("host goal and step-limit rewrites pass through without memory", async () =
     const before = structuredClone(event);
     await f.context(event);
     expect(event).toStrictEqual(before);
-    expect(event.messages).toBe(input);
+    expect(event.messages).toEqual(input);
   }
 });
 

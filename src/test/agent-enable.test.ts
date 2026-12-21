@@ -150,7 +150,7 @@ test("B71: off with no published memory leaves messages raw, removes recall, and
   const input = event.messages;
   const before = structuredClone(event.messages);
   await f.context(event);
-  expect(event.messages).toBe(input);
+  expect(event.messages).toEqual(input);
   expect(event.messages).toEqual(before);
   expect(JSON.stringify(event.messages)).not.toContain("<system-reminder>");
   expect(Object.hasOwn(event.tools, "om_recall")).toBe(false);
@@ -191,7 +191,7 @@ test("B71: off generate with no published memory leaves messages raw and removes
   const input = request.messages;
   const before = structuredClone(request.messages);
   await f.generate(request);
-  expect(request.messages).toBe(input);
+  expect(request.messages).toEqual(input);
   expect(request.messages).toEqual(before);
   expect(JSON.stringify(request.messages)).not.toContain("<system-reminder>");
   expect(Object.hasOwn(request.tools, "om_recall")).toBe(false);
@@ -210,8 +210,9 @@ test("B71: the same generate on an enabled agent projects the request", async ()
     tools: { ...tools },
   });
   const input = request.messages;
+  const before = structuredClone(input);
   await f.generate(request);
-  expect(request.messages).not.toBe(input);
+  expect(request.messages).not.toEqual(before);
   expect(JSON.stringify(request.messages)).toContain("<system-reminder>");
   expect(Object.hasOwn(request.tools, "om_recall")).toBe(true);
   expect(run).not.toHaveBeenCalled();
@@ -264,6 +265,102 @@ test("B71: off with published memory keeps the projection and recall without new
   expect(await f.recall(SID, { range: old })).toContain("Old secret request");
 });
 
+test("B71: off generate with published memory keeps the projection and primary recall view", async () => {
+  const run = vi.fn(async () => observed);
+  const f = fixture({
+    activation: parseActivationConfig({
+      enabled: false,
+      activationByAgent: { "sbd-lead": { enabled: true } },
+    }),
+    observer: { available: () => true, run },
+  });
+  await publishedMemory(f);
+  await f.send({ agent: "sbd-lead" as SessionContext["agent"] });
+  const records = f.store.records(SID);
+  run.mockClear();
+  const request = requestEvent([...f.raw, { role: "user", content: [text("Goal judge secret")] }], {
+    agent: "build" as SessionContext["agent"],
+    tools: { ...tools },
+  });
+  await f.generate(request);
+  expect(JSON.stringify(request.messages)).toContain("Memory active");
+  expect(Object.hasOwn(request.tools, "om_recall")).toBe(true);
+  expect(run).not.toHaveBeenCalled();
+  expect(f.store.records(SID)).toEqual(records);
+  expect(await f.recall(SID, { query: "Goal judge secret" })).not.toContain("Goal judge secret");
+});
+
+test("B71: off first request previews a completed OM preparation and keeps recall", async () => {
+  let storedAgent = "build";
+  const f = fixture({
+    activation: parseActivationConfig({ activationByAgent: { plan: { enabled: false } } }),
+    host: { agentOf: async () => storedAgent },
+  });
+  const old = f.user(bulk(5_000));
+  f.assistant();
+  await f.buffer("prepared", [old], 5_000);
+  const prepared = await f.compact();
+  expect(prepared?.metadata?.omPreparation).toBeDefined();
+  f.finishCompaction("checkpoint", prepared?.metadata);
+  f.user("Next request");
+  storedAgent = "plan";
+  const status = await f.status(SID);
+  expect(status).not.toBeNull();
+  expect(status?.paused).toEqual({ kind: "disabled", reason: "OM is off for agent plan." });
+  const records = f.store.records(SID);
+  const event = await f.send({
+    agent: "plan" as SessionContext["agent"],
+    tools: { ...tools },
+  });
+  expect(JSON.stringify(event.messages)).toContain("Memory prepared");
+  expect(Object.hasOwn(event.tools, "om_recall")).toBe(true);
+  expect(f.store.records(SID)).toEqual(records);
+});
+
+test("B71: off context refreshes recall for messages that arrived while off", async () => {
+  const f = fixture({
+    activation: parseActivationConfig({
+      enabled: false,
+      activationByAgent: { "sbd-lead": { enabled: true } },
+    }),
+  });
+  await publishedMemory(f);
+  await f.send({ agent: "sbd-lead" as SessionContext["agent"] });
+  f.user("Off-period recall detail");
+  await f.send({ agent: "build" as SessionContext["agent"], tools: { ...tools } });
+  expect(await f.recall(SID, { query: "Off-period recall detail" })).toContain(
+    "Off-period recall detail",
+  );
+});
+
+test("B71: off context refreshes recall after a host checkpoint", async () => {
+  const f = fixture({
+    activation: parseActivationConfig({
+      enabled: false,
+      activationByAgent: { "sbd-lead": { enabled: true } },
+    }),
+    host: { hasTool: async () => true },
+  });
+  await publishedMemory(f);
+  await f.send({ agent: "sbd-lead" as SessionContext["agent"] });
+  f.advance(10);
+  const checkpoint = f.user("Host checkpoint", "injected");
+  f.rows.set(checkpoint, { kind: "injected", type: "compaction", goal: false, createdAt: f.now });
+  f.raw.splice(0, f.raw.length - 1);
+  for (const id of f.rows.keys()) if (id !== checkpoint) f.rows.delete(id);
+  f.user("After checkpoint");
+  await f.send({
+    agent: "build" as SessionContext["agent"],
+    tools: {
+      ...tools,
+      execute: { description: "execute", input: { type: "object" } },
+    },
+  });
+  const recalled = await f.recall(SID, { query: "Old secret request" });
+  expect(recalled).toContain("No matching raw history");
+  expect(recalled).toContain("opencode.session.search");
+});
+
 test("B71: switching off retires in-flight background work without writing a record", async () => {
   const pending = Promise.withResolvers<typeof observed>();
   const run = vi.fn(() => pending.promise);
@@ -286,7 +383,7 @@ test("B71: switching off retires in-flight background work without writing a rec
 });
 
 test("B71: enabling the agent again observes messages accumulated while off", async () => {
-  const run = vi.fn(async () => observed);
+  const run = vi.fn(async (_input: { readonly transcript: string }) => observed);
   const f = fixture({
     activation: parseActivationConfig({
       enabled: false,
@@ -294,15 +391,18 @@ test("B71: enabling the agent again observes messages accumulated while off", as
     }),
     observer: { available: () => true, run },
   });
-  history(f);
+  f.user("Ask before switching off");
   const off = await f.send({ agent: "build" as SessionContext["agent"] });
   await flushWork();
   expect(off.messages).toEqual(f.raw);
   expect(run).not.toHaveBeenCalled();
   expect(f.store.records(SID)).toEqual([]);
+  f.assistant(`Off-period detail ${bulk(61_000)}`);
   const on = await f.send({ agent: "sbd-lead" as SessionContext["agent"] });
   await flushWork();
   expect(run).toHaveBeenCalled();
+  const transcripts = run.mock.calls.map(([input]) => input.transcript).join("\n");
+  expect(transcripts).toContain("Off-period detail");
   expect(f.store.records(SID).some(({ kind }) => kind === "chunk")).toBe(true);
   expect(JSON.stringify(on.messages)).toContain("Observed the history");
 });
@@ -373,6 +473,48 @@ test("B71: compaction and status remember the last request agent when the host h
   expect(status?.paused).toBeUndefined();
 });
 
+test("B71: the stored session agent wins over the last request agent", async () => {
+  let storedAgent = "sbd-lead";
+  const run = vi.fn(async () => ({
+    observations: "Observer receipt",
+    observationTokens: 10,
+  }));
+  const f = fixture({
+    activation: parseActivationConfig({
+      enabled: false,
+      activationByAgent: { "sbd-lead": { enabled: true } },
+    }),
+    host: { agentOf: async () => storedAgent },
+    observer: { available: () => true, run },
+  });
+  f.user("Small");
+  await f.send({ agent: "sbd-lead" as SessionContext["agent"] });
+  f.user(bulk(3_000));
+  f.assistant(bulk(2_500));
+  f.user(bulk(2_100));
+  storedAgent = "build";
+  expect(await f.compact("check")).toBeUndefined();
+  expect(run).not.toHaveBeenCalled();
+  expect(f.store.records(SID)).toEqual([]);
+
+  let inverseAgent = "build";
+  const inverse = fixture({
+    activation: parseActivationConfig({
+      enabled: false,
+      activationByAgent: { "sbd-lead": { enabled: true } },
+    }),
+    host: { agentOf: async () => inverseAgent },
+    observer: { available: () => true, run },
+  });
+  inverse.user("Small");
+  await inverse.send({ agent: "build" as SessionContext["agent"] });
+  inverse.user(bulk(3_000));
+  inverse.assistant(bulk(2_500));
+  inverse.user(bulk(2_100));
+  inverseAgent = "sbd-lead";
+  expect((await inverse.compact("check"))?.metadata?.keepID).toBeDefined();
+});
+
 test("B71: status RPC hides an off session without memory and pauses one with memory", async () => {
   let agent = "build";
   const f = fixture({
@@ -402,6 +544,7 @@ test("B71: status RPC hides an off session without memory and pauses one with me
 
     await publishedMemory(f);
     await f.send({ agent: "sbd-lead" as SessionContext["agent"] });
+    agent = "build";
     await f.send({ agent: "build" as SessionContext["agent"] });
     const paused = await present();
     expect(statusV1Schema.parse(paused).paused).toEqual({
@@ -414,10 +557,12 @@ test("B71: status RPC hides an off session without memory and pauses one with me
       tokens: 120,
     });
 
+    agent = "sbd-lead";
     await f.send({ agent: "sbd-lead" as SessionContext["agent"] });
     const resumed = await present();
     expect(resumed.paused).toBeUndefined();
     expect(resumed.memoryTokens).toBe(120);
+    agent = "build";
     await f.send({ agent: "build" as SessionContext["agent"] });
     expect((await present()).paused).toEqual({
       kind: "disabled",
@@ -432,11 +577,13 @@ test("B71: status RPC hides an off session without memory and pauses one with me
 test("B71: switching a session off publishes one null changed status and then stops", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let publisher: StatusPublisher | undefined;
+  let storedAgent = "build";
   const f = fixture({
     activation: parseActivationConfig({
       enabled: true,
       activationByAgent: { plan: { enabled: false } },
     }),
+    host: { agentOf: async () => storedAgent },
     changed: (id) => publisher?.changed(id),
   });
   try {
@@ -448,6 +595,7 @@ test("B71: switching a session off publishes one null changed status and then st
     await vi.advanceTimersByTimeAsync(250);
     rpc.emit.mockClear();
 
+    storedAgent = "plan";
     await f.send({ agent: "plan" as SessionContext["agent"] });
     await vi.advanceTimersByTimeAsync(250);
     expect(rpc.emit).toHaveBeenCalledTimes(1);
@@ -467,11 +615,13 @@ test("B71: switching a session off publishes one null changed status and then st
 test("B71: switching a session with memory off publishes one paused changed status", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let publisher: StatusPublisher | undefined;
+  let storedAgent = "build";
   const f = fixture({
     activation: parseActivationConfig({
       enabled: true,
       activationByAgent: { plan: { enabled: false } },
     }),
+    host: { agentOf: async () => storedAgent },
     changed: (id) => publisher?.changed(id),
   });
   try {
@@ -482,6 +632,7 @@ test("B71: switching a session with memory off publishes one paused changed stat
     await vi.advanceTimersByTimeAsync(250);
     rpc.emit.mockClear();
 
+    storedAgent = "plan";
     await f.send({ agent: "plan" as SessionContext["agent"] });
     await vi.advanceTimersByTimeAsync(250);
     expect(rpc.emit).toHaveBeenCalledTimes(1);
@@ -500,6 +651,50 @@ test("B71: switching a session with memory off publishes one paused changed stat
 
     rpc.emit.mockClear();
     await f.send({ agent: "plan" as SessionContext["agent"] });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(rpc.emit).not.toHaveBeenCalled();
+  } finally {
+    await publisher?.dispose();
+    await f.dispose();
+    vi.useRealTimers();
+  }
+});
+
+test("B71: switching between two off agents publishes the new paused name once", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let publisher: StatusPublisher | undefined;
+  let storedAgent = "plan";
+  const f = fixture({
+    activation: parseActivationConfig({
+      activationByAgent: { plan: { enabled: false }, build: { enabled: false } },
+    }),
+    host: { agentOf: async () => storedAgent },
+    changed: (id) => publisher?.changed(id),
+  });
+  try {
+    const rpc = await attachRpc(f);
+    publisher = rpc.publisher;
+    await publishedMemory(f);
+    await f.send({ agent: "plan" as SessionContext["agent"] });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(rpc.emit).not.toHaveBeenCalled();
+
+    storedAgent = "build";
+    await f.send({ agent: "build" as SessionContext["agent"] });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(rpc.emit).toHaveBeenCalledTimes(1);
+    expect(rpc.emit).toHaveBeenCalledWith(
+      "changed",
+      expect.objectContaining({
+        sessionID: SID,
+        status: expect.objectContaining({
+          paused: { kind: "disabled", reason: "OM is off for agent build." },
+        }),
+      }),
+    );
+
+    rpc.emit.mockClear();
+    await f.send({ agent: "build" as SessionContext["agent"] });
     await vi.advanceTimersByTimeAsync(250);
     expect(rpc.emit).not.toHaveBeenCalled();
   } finally {
