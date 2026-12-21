@@ -280,6 +280,40 @@ test.each([
   },
 );
 
+test("B7: a brief written for another agent reaches the observer nearly whole", async () => {
+  const boundary = "Own ONLY src/models/notes.rs. No git writes.";
+  const brief = `${"Read the task first. ".repeat(40)}${boundary}`;
+  const call = (id: string, input: unknown) =>
+    ({ type: "tool-call", id, name: id, input }) satisfies Part;
+  const rendered = await render(
+    [
+      {
+        role: "assistant",
+        id: "msg_brief",
+        content: [
+          call("subagent", { description: "d".repeat(410), prompt: brief }),
+          call("oversized", { prompt: "p".repeat(6_100) }),
+          call("nested", { options: { prompt: "n".repeat(410) } }),
+          call("crowded", {
+            prompt: "c".repeat(5_000),
+            ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`k${i}`, "v".repeat(400)])),
+          }),
+        ],
+      },
+    ],
+    [],
+  );
+  const line = (name: string) => rendered.split("\n").find((l) => l.includes(`Tool Call ${name}`));
+  expect(brief.length).toBeGreaterThan(400);
+  expect(line("subagent")).toContain(boundary);
+  expect(line("subagent")).toContain(`${"d".repeat(400)}… [410 chars]`);
+  expect(line("oversized")).toContain(`${"p".repeat(6_000)}… [6100 chars]`);
+  expect(line("oversized")).not.toContain("p".repeat(6_001));
+  expect(line("nested")).toContain(`${"n".repeat(400)}… [410 chars]`);
+  const crowded = line("crowded")?.match(/Tool Call crowded[^{]*(.*)… \[\d+ chars\]/)?.[1];
+  expect(crowded?.length).toBe(8_000);
+});
+
 test("B7: tool results, argument previews, and reasoning are bounded independently", async () => {
   const id = "msg_caps";
   const huge = Object.fromEntries(

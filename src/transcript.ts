@@ -44,11 +44,20 @@ function clip(text: string, max: number, suffix: string): string {
   return text.length <= max ? text : `${text.slice(0, max)}… [${suffix}]`;
 }
 
+const ARGUMENT_CHARS = 400;
+const ARGUMENTS_CHARS = 2_000;
+// A top-level `prompt` is a brief the assistant wrote for another agent or model. A patch or a
+// file write can be read back from disk. A brief exists nowhere else, so the observer sees it.
+const BRIEF_CHARS = 6_000;
+const BRIEFED_ARGUMENTS_CHARS = 8_000;
+
+function previewString(value: string, max: number): string {
+  const text = redactDataUris(value);
+  return clip(text, max, `${text.length} chars`);
+}
+
 function previewArgs(value: unknown, depth = 0): unknown {
-  if (typeof value === "string") {
-    const text = redactDataUris(value);
-    return clip(text, 400, `${text.length} chars`);
-  }
+  if (typeof value === "string") return previewString(value, ARGUMENT_CHARS);
   if (Array.isArray(value)) {
     return depth > 4
       ? `[array(${value.length})]`
@@ -64,11 +73,26 @@ function previewArgs(value: unknown, depth = 0): unknown {
   return value;
 }
 
+function briefOf(args: unknown): string | undefined {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return;
+  const prompt: unknown = Reflect.get(args, "prompt");
+  return typeof prompt === "string" ? prompt : undefined;
+}
+
 function formatToolArguments(args: unknown): string {
-  const rendered = JSON.stringify(previewArgs(args));
+  const brief = briefOf(args);
+  const preview =
+    brief === undefined
+      ? previewArgs(args)
+      : { ...(previewArgs(args) as object), prompt: previewString(brief, BRIEF_CHARS) };
+  const rendered = JSON.stringify(preview);
   return rendered === undefined
     ? "[arguments unavailable]"
-    : clip(rendered, 2_000, `${rendered.length} chars`);
+    : clip(
+        rendered,
+        brief === undefined ? ARGUMENTS_CHARS : BRIEFED_ARGUMENTS_CHARS,
+        `${rendered.length} chars`,
+      );
 }
 
 function resultContent(content: Readonly<z.infer<typeof toolError>["content"]>): string {
