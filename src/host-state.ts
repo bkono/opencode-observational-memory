@@ -80,9 +80,9 @@ function skillId(input: unknown): string | undefined {
 /**
  * B73: the transcript decides what is loaded. Each successful `skill` call supersedes earlier
  * loads of that skill, so the order is the order of each skill's newest load. The budget covers
- * every load in that order, raw or omitted. What is kept is always the newest loads that fit, so
- * it does not shift with which loads happen to be raw, and a dropped skill returns when it is
- * reloaded or when newer text shrinks enough to make room. A load that is still raw model input is not stored, because the model
+ * every load in that order, raw or omitted, so what is kept does not shift with which loads happen
+ * to be raw. Only a reload is certain to bring a dropped skill back. Its text is not stored, so
+ * room that opens later restores it only while its original load is still in the request. A load that is still raw model input is not stored, because the model
  * already sees it. The previous snapshot only supplies skills whose load is no longer in the
  * request at all, which happens after host compaction. Those are older than anything the
  * transcript holds.
