@@ -47,9 +47,9 @@ function clip(text: string, max: number, suffix: string): string {
 const ARGUMENT_CHARS = 400;
 const ARGUMENTS_CHARS = 2_000;
 // A top-level `prompt` is a brief the assistant wrote for another agent or model. A patch or a
-// file write can be read back from disk. A brief exists nowhere else, so the observer sees it.
+// file write can be read back from disk. A brief exists nowhere else, so the observer sees it on
+// its own line with its own budget, where no other argument can crowd it out.
 const BRIEF_CHARS = 6_000;
-const BRIEFED_ARGUMENTS_CHARS = 8_000;
 
 function previewString(value: string, max: number): string {
   const text = redactDataUris(value);
@@ -73,26 +73,17 @@ function previewArgs(value: unknown, depth = 0): unknown {
   return value;
 }
 
-function briefOf(args: unknown): string | undefined {
-  if (!args || typeof args !== "object" || Array.isArray(args)) return;
-  const prompt: unknown = Reflect.get(args, "prompt");
-  return typeof prompt === "string" ? prompt : undefined;
+function splitBrief(args: unknown): { readonly rest: unknown; readonly brief?: string } {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return { rest: args };
+  const { prompt, ...rest } = args as Record<string, unknown>;
+  return typeof prompt === "string" ? { rest, brief: prompt } : { rest: args };
 }
 
 function formatToolArguments(args: unknown): string {
-  const brief = briefOf(args);
-  const preview =
-    brief === undefined
-      ? previewArgs(args)
-      : { ...(previewArgs(args) as object), prompt: previewString(brief, BRIEF_CHARS) };
-  const rendered = JSON.stringify(preview);
+  const rendered = JSON.stringify(previewArgs(args));
   return rendered === undefined
     ? "[arguments unavailable]"
-    : clip(
-        rendered,
-        brief === undefined ? ARGUMENTS_CHARS : BRIEFED_ARGUMENTS_CHARS,
-        `${rendered.length} chars`,
-      );
+    : clip(rendered, ARGUMENTS_CHARS, `${rendered.length} chars`);
 }
 
 function resultContent(content: Readonly<z.infer<typeof toolError>["content"]>): string {
@@ -222,9 +213,13 @@ function transcriptRenderer(
               at,
             );
             break;
-          case "tool-call":
-            line(`Tool Call ${part.name}`, formatToolArguments(part.input), toolTime, true);
+          case "tool-call": {
+            const { rest, brief } = splitBrief(part.input);
+            line(`Tool Call ${part.name}`, formatToolArguments(rest), toolTime, true);
+            if (brief !== undefined)
+              line(`Tool Call ${part.name} prompt`, previewString(brief, BRIEF_CHARS), toolTime);
             break;
+          }
           case "tool-result": {
             const error = part.result.type === "error";
             const body = redactDataUris(resultBody(part.result));

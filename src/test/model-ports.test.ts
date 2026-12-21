@@ -108,6 +108,17 @@ test("B19: neither observer path requests or returns task and response hints", a
   }
 });
 
+test("B7: every observer request asks for one observation per delegated agent", async () => {
+  const f = fixture(observation(concise), observation(concise));
+  await f.observe({ ...observeInput, ...options });
+  await f.observe({ ...observeInput, ...options, priorTitle: undefined });
+  expect(f.prompts()).toHaveLength(2);
+  for (const prompt of f.prompts()) {
+    expect(prompt).toContain("one observation for each agent");
+    expect(prompt).toContain("paths copied exactly as written");
+  }
+});
+
 test("B43: the observer fails over on degenerate or empty parsed observations", async () => {
   for (const bad of [observation(loop), observation("")]) {
     const f = fixture(bad, observation(concise));

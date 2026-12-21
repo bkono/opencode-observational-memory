@@ -282,7 +282,9 @@ test.each([
 
 test("B7: a brief written for another agent reaches the observer nearly whole", async () => {
   const boundary = "Own ONLY src/models/notes.rs. No git writes.";
-  const brief = `${"Read the task first. ".repeat(40)}${boundary}`;
+  const crowd = Object.fromEntries(
+    Array.from({ length: 20 }, (_, i) => [`k${i}`, "v".repeat(400)]),
+  );
   const call = (id: string, input: unknown) =>
     ({ type: "tool-call", id, name: id, input }) satisfies Part;
   const rendered = await render(
@@ -291,27 +293,33 @@ test("B7: a brief written for another agent reaches the observer nearly whole", 
         role: "assistant",
         id: "msg_brief",
         content: [
-          call("subagent", { description: "d".repeat(410), prompt: brief }),
+          call("late", {
+            description: "d".repeat(410),
+            prompt: `${"x".repeat(5_900)} ${boundary}`,
+          }),
+          call("crowded", { ...crowd, prompt: boundary }),
           call("oversized", { prompt: "p".repeat(6_100) }),
           call("nested", { options: { prompt: "n".repeat(410) } }),
-          call("crowded", {
-            prompt: "c".repeat(5_000),
-            ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`k${i}`, "v".repeat(400)])),
-          }),
+          call("unstructured", { prompt: { text: boundary } }),
         ],
       },
     ],
     [],
   );
-  const line = (name: string) => rendered.split("\n").find((l) => l.includes(`Tool Call ${name}`));
-  expect(brief.length).toBeGreaterThan(400);
-  expect(line("subagent")).toContain(boundary);
-  expect(line("subagent")).toContain(`${"d".repeat(400)}… [410 chars]`);
-  expect(line("oversized")).toContain(`${"p".repeat(6_000)}… [6100 chars]`);
-  expect(line("oversized")).not.toContain("p".repeat(6_001));
-  expect(line("nested")).toContain(`${"n".repeat(400)}… [410 chars]`);
-  const crowded = line("crowded")?.match(/Tool Call crowded[^{]*(.*)… \[\d+ chars\]/)?.[1];
-  expect(crowded?.length).toBe(8_000);
+  const lines = rendered.split("\n");
+  const line = (title: string) => lines.find((l) => l.startsWith(`${title}:`)) ?? "";
+  expect(line("Tool Call late prompt")).toContain(boundary);
+  expect(line("Tool Call late")).toBe(
+    `Tool Call late: {"description":"${"d".repeat(400)}… [410 chars]"}`,
+  );
+  expect(line("Tool Call crowded prompt")).toBe(`Tool Call crowded prompt: ${boundary}`);
+  expect(line("Tool Call crowded")).toMatch(/^Tool Call crowded: .{2000}… \[\d+ chars\]$/);
+  expect(line("Tool Call oversized prompt")).toBe(
+    `Tool Call oversized prompt: ${"p".repeat(6_000)}… [6100 chars]`,
+  );
+  expect(line("Tool Call nested")).toContain(`${"n".repeat(400)}… [410 chars]`);
+  expect(line("Tool Call unstructured")).toContain(boundary);
+  expect(lines.filter((l) => / prompt: /.test(l.slice(0, 40)))).toHaveLength(3);
 });
 
 test("B7: tool results, argument previews, and reasoning are bounded independently", async () => {
