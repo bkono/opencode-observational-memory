@@ -307,6 +307,64 @@ test("B73: skills whose load has left the request are carried as the oldest", ()
   ]);
 });
 
+test("B73: an aged skill stays aged until its own reload, and a raw load is never called gone", () => {
+  const f = fixture();
+  const [a, b, c] = ["a", "b", "c"].map((id) => skillCall(f, id, skillText(id, 60)));
+  const all = new Set([a, b, c].filter((id) => id !== undefined));
+  const capture = (previous?: Parameters<typeof captureHostState>[4]) =>
+    captureHostState(transcriptTape(f.raw).entries, all, 0, undefined, previous, { tokens: 700 });
+  const first = capture();
+  expect(first?.skills?.map(({ id }) => id)).toEqual(["b", "c"]);
+  expect(first?.agedSkills).toEqual(["a"]);
+
+  // A raw reload of a newer skill frees no room for the aged one.
+  skillCall(f, "c", skillText("c", 60));
+  const second = capture(first);
+  expect(second?.skills?.map(({ id }) => id)).toEqual(["b"]);
+  expect(second?.agedSkills).toEqual(["a"]);
+
+  // Its own raw reload clears the notice, because the model sees the text again.
+  skillCall(f, "a", skillText("a", 60));
+  const third = capture(second);
+  expect(third?.skills).toBeUndefined();
+  expect(third?.agedSkills).toEqual(["b"]);
+});
+
+test("B73/B39: a skill loaded in the tail a text checkpoint keeps survives the checkpoint", async () => {
+  const rule = "UNIQUE_SKILL_RULE: keep the widgets blue.";
+  const f = fixture({
+    observer: {
+      available: () => true,
+      run: async () => ({
+        observations: "Date: November 30, 2026\n- Earlier work happened.",
+        observationTokens: 20,
+      }),
+    },
+  });
+  f.user(bulk(5_000));
+  f.assistant(bulk(3_000));
+  f.user("Continue the current task");
+  skillCall(f, "blue", rule);
+  const prepared = await f.compact("checkpoint");
+  expect((await f.store.read(SID)).preparation?.hostState?.skills).toEqual([
+    { id: "blue", text: rule },
+  ]);
+  f.finishCompaction("checkpoint", prepared?.metadata);
+  // OpenCode flattens the kept tail into the checkpoint text. The load loses its identity.
+  const checkpoint = f.raw[0];
+  if (checkpoint?.role !== "user") throw new Error("Expected a checkpoint row");
+  f.raw[0] = { ...checkpoint, content: [text(`Earlier conversation.\nKept tail:\n${rule}`)] };
+  f.user("Continue after checkpoint");
+  await f.send();
+  await f.buffer("checkpoint-observed", ["checkpoint"], 500);
+  f.assistant(bulk(5_000));
+  f.advance(11 * MINUTE);
+  f.user("Continue again");
+  const after = output((await f.send()).messages);
+  expect(count(after, rule)).toBe(1);
+  expect(after).toContain('<skill id="blue">');
+});
+
 test("B73: skillTokens accepts a whole number from zero and ignores anything else", () => {
   const write = vi.spyOn(process.stderr, "write").mockReturnValue(true);
   expect(parseSkillTokens({})).toBeUndefined();

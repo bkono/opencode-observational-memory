@@ -79,19 +79,21 @@ function skillId(input: unknown): string | undefined {
 
 /**
  * B73: the transcript decides what is loaded. Each successful `skill` call supersedes earlier
- * loads of that skill, so the map order is the order of each skill's newest load. A skill whose
- * newest load is still raw model input is left out, because the model already sees it. The
- * previous snapshot only supplies skills whose load is no longer in the request at all, which
- * happens after host compaction. Those are older than anything the transcript holds.
+ * loads of that skill, so the order is the order of each skill's newest load. The budget covers
+ * every load in that order, raw or omitted, so what is kept never depends on which loads happen
+ * to be raw at the moment. A load that is still raw model input is not stored, because the model
+ * already sees it. The previous snapshot only supplies skills whose load is no longer in the
+ * request at all, which happens after host compaction. Those are older than anything the
+ * transcript holds.
  */
 function retainedSkills(
   entries: IndexedTranscript["entries"],
-  omitted: ReadonlySet<string>,
+  omitted: ReadonlySet<string> | "all",
   budget: number,
   previous?: Skills,
 ): Skills {
   if (budget <= 0) return {};
-  const loads = new Map<string, string | undefined>();
+  const loads = new Map<string, { readonly text: string; readonly raw: boolean }>();
   for (const entry of entries) {
     if (entry.kind !== "head" || entry.owner.role !== "assistant") continue;
     const { owner } = entry;
@@ -103,22 +105,28 @@ function retainedSkills(
         .find((item) => item.id === part.id && item.result.type !== "error");
       if (id === undefined || !result) continue;
       loads.delete(id);
-      loads.set(id, omitted.has(owner.id) ? resultBody(result.result) : undefined);
+      loads.set(id, {
+        text: resultBody(result.result),
+        raw: omitted !== "all" && !omitted.has(owner.id),
+      });
     }
   }
   const ordered = [
-    ...(previous?.skills ?? []).filter(({ id }) => !loads.has(id)),
-    ...[...loads].flatMap(([id, text]) => (text === undefined ? [] : [{ id, text }])),
+    ...(previous?.skills ?? [])
+      .filter(({ id }) => !loads.has(id))
+      .map((skill) => ({ ...skill, raw: false })),
+    ...[...loads].map(([id, load]) => ({ id, ...load })),
   ];
   let start = ordered.length;
   for (let tokens = 0; start > 0; start--) {
     tokens += estimateTokenCount(ordered[start - 1]?.text ?? "");
     if (tokens > budget) break;
   }
-  const skills = ordered.slice(start);
+  const stored = (items: typeof ordered) => items.filter(({ raw }) => !raw);
+  const skills = stored(ordered.slice(start)).map(({ id, text }) => ({ id, text }));
   const aged = [
     ...(previous?.agedSkills ?? []).filter((id) => !loads.has(id)),
-    ...ordered.slice(0, start).map(({ id }) => id),
+    ...stored(ordered.slice(0, start)).map(({ id }) => id),
   ];
   return {
     ...(skills.length > 0 && { skills }),
@@ -132,7 +140,7 @@ export function captureHostState(
   at: number,
   activeGoal?: string,
   previous?: HostStateSnapshot,
-  skillTokens = SKILL_TOKENS,
+  skills: { readonly tokens?: number; readonly flattened?: boolean } = {},
 ): HostStateSnapshot | undefined {
   let goal: string | undefined;
   if (activeGoal !== undefined) {
@@ -151,9 +159,15 @@ export function captureHostState(
       goal = activeGoal;
   }
   const todos = latestOmittedTodos(entries, omitted, previous?.todos);
-  const skills = retainedSkills(entries, omitted, skillTokens, previous);
-  return goal !== undefined || todos || skills.skills || skills.agedSkills
-    ? { asOf: new Date(at).toISOString(), goal, todos, ...skills }
+  // A text checkpoint flattens the tail it keeps, so every load loses its raw form at once.
+  const kept = retainedSkills(
+    entries,
+    skills.flattened ? "all" : omitted,
+    skills.tokens ?? SKILL_TOKENS,
+    previous,
+  );
+  return goal !== undefined || todos || kept.skills || kept.agedSkills
+    ? { asOf: new Date(at).toISOString(), goal, todos, ...kept }
     : undefined;
 }
 
@@ -162,7 +176,7 @@ function renderSkills({ skills = [], agedSkills = [] }: Skills): string {
   const parts: string[] = [];
   if (skills.length > 0)
     parts.push(
-      "These skills were loaded earlier in this conversation. Their text is kept here word for word, so each one is still loaded. Do not load one again unless its files may have changed.",
+      "These skills were loaded earlier in this conversation. Their text is kept here word for word, so each one is still loaded. Do not load one again unless you have evidence its files changed.",
       ...skills.map(({ id, text }) => `<skill id=${JSON.stringify(id)}>\n${text}\n</skill>`),
     );
   if (agedSkills.length > 0)
