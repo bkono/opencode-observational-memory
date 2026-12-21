@@ -234,7 +234,9 @@ test("B73: over budget the oldest load ages out by name, and a reload brings it 
   expect(after).not.toContain("# Skill: swarm");
   expect(after).toContain("# Skill: review");
   expect(after).toContain("# Skill: decide");
-  expect(after).toMatch(/no longer in this conversation: `swarm`\. Load one again/);
+  expect(after).toMatch(
+    /text is not kept here: `swarm`\. Unless a skill's full text is still visible/,
+  );
   expect((await f.store.read(SID)).section?.hostState?.agedSkills).toEqual(["swarm"]);
 
   const reload = skillCall(f, "swarm", skillText("swarm", 60));
@@ -307,7 +309,7 @@ test("B73: skills whose load has left the request are carried as the oldest", ()
   ]);
 });
 
-test("B73: an aged skill stays aged until its own reload, and a raw load is never called gone", () => {
+test("B73: the newest loads that fit are kept whichever are raw, and a raw load is never named", () => {
   const f = fixture();
   const [a, b, c] = ["a", "b", "c"].map((id) => skillCall(f, id, skillText(id, 60)));
   const all = new Set([a, b, c].filter((id) => id !== undefined));
@@ -328,6 +330,13 @@ test("B73: an aged skill stays aged until its own reload, and a raw load is neve
   const third = capture(second);
   expect(third?.skills).toBeUndefined();
   expect(third?.agedSkills).toEqual(["b"]);
+
+  // Newer text that shrinks makes room, and the next newest load comes back without a reload.
+  skillCall(f, "c", skillText("c", 5));
+  skillCall(f, "a", skillText("a", 5));
+  const fourth = capture(third);
+  expect(fourth?.skills?.map(({ id }) => id)).toEqual(["b"]);
+  expect(fourth?.agedSkills).toBeUndefined();
 });
 
 test("B73/B39: a skill loaded in the tail a text checkpoint keeps survives the checkpoint", async () => {
