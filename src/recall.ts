@@ -1,8 +1,9 @@
 import type { Plugin } from "@opencode/plugin";
 import { z } from "zod";
 import type { SessionID } from "./host.ts";
+import { expandPart, RECALL, searchParts } from "./passages.ts";
 import type { MemorySnapshot } from "./store.ts";
-import { truncateByTokens, unitRenderer } from "./transcript.ts";
+import { redactDataUris, truncateByTokens, unitRenderer } from "./transcript.ts";
 import type { IndexedTranscript, RowFactIndex } from "./units.ts";
 
 export const RECALL_TOOL = "om_recall";
@@ -11,9 +12,12 @@ const CODE_HISTORY_READ_TOOL = "opencode.session.read";
 const HISTORY_SEARCH_TOOL = "opencode_session_search";
 const CODE_HISTORY_SEARCH_TOOL = "opencode.session.search";
 export const RECALL_UNAVAILABLE = "Raw history is unavailable on this request.";
-const RECALL = { totalTokens: 20_000, toolResultTokens: 8_000, reasoningChars: 4_000, hits: 5 };
-const MATCH_CAPS = { toolResultTokens: RECALL.toolResultTokens, reasoningChars: 2_000 };
-const inputSchema = z.strictObject({ range: z.string().optional(), query: z.string().optional() });
+const inputSchema = z.strictObject({
+  range: z.string().optional(),
+  query: z.string().optional(),
+  part: z.int().positive().optional(),
+  offset: z.int().nonnegative().optional(),
+});
 
 export type RecallAccess = "direct" | "code";
 
@@ -114,48 +118,36 @@ export function recall(src: RecallSource, input: unknown): string {
   const args = inputSchema.safeParse(input);
   const range = args.data?.range?.trim();
   const query = args.data?.query?.trim();
-  if (!range && !query) return "Pass a range from an observation group or a query.";
+  const { part, offset } = args.data ?? {};
   const { transcript } = src;
+  if (part !== undefined || offset !== undefined) {
+    if (!part || !range || /[:,]/.test(range) || query)
+      return "To expand a passage, pass a single unit range, part and optional offset.";
+    const id = src.snapshot.aliases.get(range) ?? range;
+    const unit = transcript?.unitsById.get(id);
+    if (!transcript || !unit) return rangePointer(src, id, id);
+    return expandPart(transcript, src.facts, id, { range: unit.visibleId, part }, offset ?? 0);
+  }
+  if (!range) {
+    if (!query) return "Pass a range from an observation group or a query.";
+    const history = src.compacted || !transcript ? searchPointer(src, redactDataUris(query)) : "";
+    return searchParts(transcript, src.facts, query, history);
+  }
   const units = transcript?.units ?? [];
   const render = transcript && unitRenderer(transcript, src.facts, src.zone, RECALL);
   const block = (unit: IndexedUnit) => `[unit ${unit.visibleId}]\n${render?.(unit.id) ?? ""}`;
-  let blocks: string[];
-  if (range) {
-    const positions = new Map(units.map(({ id }, i) => [id, i]));
-    blocks = range.split(",").flatMap((segment) => {
-      const [first, last = first, extra] = segment.split(":").map((id) => id.trim());
-      if (!first || !last || extra !== undefined) return [];
-      const canonFirst = src.snapshot.aliases.get(first) ?? first;
-      const canonLast = src.snapshot.aliases.get(last) ?? last;
-      const start = positions.get(canonFirst);
-      const end = positions.get(canonLast);
-      if (start !== undefined && end !== undefined && start <= end)
-        return units.slice(start, end + 1).map(block);
-      return [rangePointer(src, canonFirst, canonLast)];
-    });
-  } else if (query) {
-    const needle = query.toLowerCase();
-    const match = transcript && unitRenderer(transcript, src.facts, src.zone, MATCH_CAPS);
-    const selected = new Set<number>();
-    let hits = 0;
-    for (let i = units.length - 1; i >= 0 && hits < RECALL.hits; i--) {
-      const unit = units[i];
-      if (!unit || !match?.(unit.id).toLowerCase().includes(needle)) continue;
-      hits++;
-      for (
-        let neighbour = Math.max(i - 1, 0);
-        neighbour <= Math.min(i + 1, units.length - 1);
-        neighbour++
-      )
-        selected.add(neighbour);
-    }
-    blocks = units.filter((_, i) => selected.has(i)).map(block);
-    if (!blocks.length && transcript)
-      blocks.push("No matching raw history in the current transcript.");
-    if (src.compacted || !transcript) blocks.push(searchPointer(src, query));
-  } else {
-    blocks = [];
-  }
+  const positions = new Map(units.map(({ id }, i) => [id, i]));
+  const blocks = range.split(",").flatMap((segment) => {
+    const [first, last = first, extra] = segment.split(":").map((id) => id.trim());
+    if (!first || !last || extra !== undefined) return [];
+    const canonFirst = src.snapshot.aliases.get(first) ?? first;
+    const canonLast = src.snapshot.aliases.get(last) ?? last;
+    const start = positions.get(canonFirst);
+    const end = positions.get(canonLast);
+    if (start !== undefined && end !== undefined && start <= end)
+      return units.slice(start, end + 1).map(block);
+    return [rangePointer(src, canonFirst, canonLast)];
+  });
   return truncateByTokens(blocks.join("\n\n") || RECALL_UNAVAILABLE, RECALL.totalTokens);
 }
 
@@ -168,7 +160,7 @@ export async function attachRecall(
       name: RECALL_TOOL,
       options: { codemode: false },
       description:
-        "Read raw messages summarized by observational memory. Pass an observation group range or a search query.",
+        "Read raw history. Search for attributed passages, expand a passage, or read an observation group range.",
       input: {
         type: "object",
         additionalProperties: false,
@@ -177,7 +169,20 @@ export async function attachRecall(
             type: "string",
             description: "First:last unit ids. Separate ranges with commas.",
           },
-          query: { type: "string", description: "Case-insensitive text to find in raw history." },
+          query: {
+            type: "string",
+            description: "Case-insensitive substring in bounded source previews.",
+          },
+          part: {
+            type: "integer",
+            minimum: 1,
+            description: "Rendered part number from a search hit. Requires a single unit range.",
+          },
+          offset: {
+            type: "integer",
+            minimum: 0,
+            description: "Start within that part, from an expansion call.",
+          },
         },
       },
       execute: async (input, { sessionID }) => ({ content: await execute(sessionID, input) }),

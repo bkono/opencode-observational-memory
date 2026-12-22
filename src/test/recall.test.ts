@@ -37,16 +37,148 @@ test("B48: a range returns the inclusive slice, including comma segments", () =>
   expect(output).toContain("Raw detail 4");
 });
 
-test("B48: a query returns the 5 newest hits with ±1 neighbour, case-insensitive", () => {
+test("B48: a query shows the five newest passages first and discloses older matches", () => {
   const src = source(
     Array.from({ length: 19 }, (_, i) =>
       user(`u${i}`, i % 3 === 1 ? `Found NeEdLe at ${i}` : `Neighbor ${i}`),
     ),
   );
   const output = recall(src, { query: "needle" });
-  expect(unitIds(output)).toEqual(Array.from({ length: 15 }, (_, i) => `u${i + 3}`));
+  expect(unitIds(output)).toEqual(["u16", "u13", "u10", "u7", "u4"]);
+  expect(output).not.toContain("Neighbor");
+  expect(output).toContain("older matches omitted");
   expect(output).not.toContain("Found NeEdLe at 1\n");
   expect(output).toContain("Found NeEdLe at 16");
+});
+
+function reads(...values: string[]): RequestMessage[] {
+  return [
+    {
+      role: "assistant",
+      id: "parallel",
+      content: values.map((_, i) => ({
+        type: "tool-call",
+        name: "read",
+        id: `t${i}`,
+        input: { path: `file${i}` },
+      })),
+    },
+    {
+      role: "tool",
+      content: values.map((value, i) => ({
+        type: "tool-result",
+        name: "read",
+        id: `t${i}`,
+        result: { type: "text", value },
+      })),
+    },
+  ];
+}
+
+const policy = "Release condition: Albatross-17 must pass before promotion.";
+const query = "albatross-17";
+
+function preview(output: string) {
+  return Buffer.from(output).subarray(0, 51_200).toString().split("\n").slice(0, 2_000).join("\n");
+}
+
+function follow(src: RecallSource, output: string, label = "Expand") {
+  const prefix = `${label}: om_recall(`;
+  const call = output.split("\n").find((line) => line.startsWith(prefix));
+  if (!call) throw new Error(`Missing ${label} call`);
+  return recall(src, JSON.parse(call.slice(prefix.length, -1)));
+}
+
+test.each([
+  [2, 6_000],
+  [3, 7_600],
+])(
+  "B48/#19: the first host preview includes the evidence after %i parallel reads of %i tokens",
+  (count, size) => {
+    const src = source(reads(...Array(count).fill(bulk(size)), policy));
+    const output = recall(src, { query });
+    expect(preview(output).includes(policy)).toBe(true);
+    expect(output).toContain("Tool Result read");
+    expect(output).toContain(`t${count}`);
+    expect(output).toContain(`file${count}`);
+    expect(output).not.toContain("file0");
+    expect(output).not.toContain(" data");
+  },
+);
+
+test("B48: a huge neighbour and a long matching result leave room for the qualification and expansion", () => {
+  const detail = "A successful build alone does not authorize promotion.";
+  const src = source([
+    user("before", bulk(25_000)),
+    ...reads("wrong source", `${bulk(5_000)} Original context ${bulk(300)}\n${policy}\n${detail}`),
+  ]);
+  const output = recall(src, { query });
+  expect(preview(output)).toContain(`${policy}\n${detail}`);
+  expect(output).not.toContain("Original context");
+  const expanded = follow(src, output);
+  expect(preview(expanded)).toContain("Original context");
+  expect(preview(expanded)).toContain(policy);
+  expect(expanded).not.toContain("wrong source");
+  expect(unitIds(expanded)).toEqual(["parallel"]);
+});
+
+test("B48: page the selected source in both directions within the host line limit", () => {
+  const src = source(
+    reads("wrong file", `Start${"\n".repeat(1300)}${policy}${"\n".repeat(1100)}End`),
+  );
+  const expanded = follow(src, recall(src, { query }));
+  expect(preview(expanded)).toContain(policy);
+  expect(preview(follow(src, expanded, "Earlier"))).toContain("Start");
+  expect(preview(follow(src, expanded, "Later"))).toContain("End");
+  expect(preview(expanded)).toEqual(expanded);
+  expect(expanded).not.toContain("wrong file");
+  expect(recall(src, { range: "parallel", part: 99 })).toContain("unavailable");
+});
+
+test.each(["字".repeat(6_500), "a\n".repeat(800).trim(), "€".repeat(6_500)])(
+  "B49: leave oversized sets of matches whole within byte, line and token budgets (#%#)",
+  (literal) => {
+    const src = source(Array.from({ length: 5 }, (_, i) => user(`u${i}`, `Start ${literal} End`)));
+    const output = recall(src, { query: literal });
+    expect(preview(output)).toEqual(output);
+    expect(estimateTokenCount(output)).toBeLessThanOrEqual(20_000);
+    expect(output).toContain("older matches omitted");
+    expect(unitIds(output)[0]).toBe("u4");
+    expect(output.split(`Start ${literal} End`).length - 1).toBe(unitIds(output).length);
+  },
+);
+
+test("B48: preserve provenance and corrections across and within sources", () => {
+  const output = recall(
+    source([
+      user("instruction", "Do not release Albatross-17."),
+      { role: "assistant", id: "idea", content: [text("Perhaps release Albatross-17?")] },
+      ...reads(
+        "Albatross-17 allowed",
+        `Albatross-17 passed${bulk(800)}Correction: Albatross-17 failed`,
+      ),
+    ]),
+    { query },
+  );
+  expect(unitIds(output)).toEqual(["parallel", "parallel", "parallel", "idea", "instruction"]);
+  expect(output).toMatch(/t1.*\n.*Correction: Albatross-17 failed/);
+  expect(output).toMatch(/t0.*\n.*Albatross-17 allowed/);
+  expect(output).toMatch(/Assistant.*\n.*Perhaps release/);
+  expect(output).toMatch(/User.*\n.*Do not release/);
+});
+
+test("B49: a preview miss is distinct from a complete miss, with redaction before matching", () => {
+  const miss = recall(source([user("u", "Nothing here")]), { query });
+  expect(miss).toContain("No matching raw history");
+  expect(miss).not.toContain("not searched");
+  const src = source(reads(`data:image/png;base64,SECRET visible ${bulk(10_000)} ${policy}`));
+  expect(recall(src, { query })).toContain("not searched");
+  expect(unitIds(recall(src, { query: "SECRET" }))).toEqual([]);
+  const output = recall(src, { query: "visible" });
+  expect(output).toContain("[inline data]");
+  expect(output).not.toContain("SECRET");
+  expect(follow(src, output)).not.toContain("SECRET");
+  expect(output).toContain("not searched");
 });
 
 test("B48: a query cannot match reasoning after character 2000, but renders it on a hit", () => {
@@ -103,6 +235,9 @@ test("B50: recall returns omitted units from the actual hook transcript", async 
   const value = await f.recall(SID, { range: `${ask}:${omitted}` });
   expect(unitIds(value)).toEqual([ask, omitted]);
   expect(value).toContain("Indigo Heron, 2819");
+  const hit = await f.recall(SID, { query: "Indigo Heron" });
+  expect(unitIds(hit)).toEqual([omitted]);
+  expect(hit).toContain("Exact receipt: Indigo Heron, 2819");
 });
 
 test("B50: a pre-compaction range returns ids and the session.read pointer; without the tool it names sqlite_fts", () => {
@@ -159,6 +294,10 @@ test("B50: fork recall maps canonical ids to fork ids, and unbound ids to the ow
     access: "code",
   });
   expect(unitIds(recall(src, { range: "root2:root3" }))).toEqual(["copy2", "copy3"]);
+  const hit = recall(src, { query: "Latest raw detail" });
+  expect(unitIds(hit)).toEqual(["copy3"]);
+  expect(unitIds(follow(src, hit))).toEqual(["copy3"]);
+  expect(follow({ ...src, transcript: undefined }, hit)).toContain('messageID: "copy3"');
   const pointer = recall(src, { range: "root1:root2" });
   expect(pointer).toContain('sessionID: "ses_ancestor"');
   expect(pointer).toContain('messageID: "parent1"');
