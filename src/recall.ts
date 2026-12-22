@@ -1,12 +1,12 @@
 import type { Plugin } from "@opencode/plugin";
 import { z } from "zod";
 import type { SessionID } from "./host.ts";
-import { expandPart, RECALL, searchParts } from "./passages.ts";
+import { expandPart, RECALL, RECALL_TOOL, searchParts } from "./passages.ts";
 import type { MemorySnapshot } from "./store.ts";
 import { redactDataUris, truncateByTokens, unitRenderer } from "./transcript.ts";
 import type { IndexedTranscript, RowFactIndex } from "./units.ts";
 
-export const RECALL_TOOL = "om_recall";
+export { RECALL_TOOL };
 export const HISTORY_READ_TOOL = "opencode_session_read";
 const CODE_HISTORY_READ_TOOL = "opencode.session.read";
 const HISTORY_SEARCH_TOOL = "opencode_session_search";
@@ -100,16 +100,21 @@ function rangePointer(src: RecallSource, first: string, last: string): string {
   ].join("\n");
 }
 
-function searchPointer(src: RecallSource, query: string): string {
-  if (!src.access) return "Enable experimental.sqlite_fts: true to search older history.";
+function searchPointers(src: RecallSource, query: string): string[] {
+  if (!src.access) return ["Enable experimental.sqlite_fts: true to search older history."];
   const tool = src.access === "direct" ? HISTORY_SEARCH_TOOL : CODE_HISTORY_SEARCH_TOOL;
   const fallbacks = new Set(src.snapshot.ancestry.map(({ sessionID }) => sessionID));
   fallbacks.delete(src.sessionID);
   const call = (id: string) => `\`${tool}({ sessionID: ${quote(id)}, query: ${quote(query)} })\``;
   const first = `Search older history with ${call(src.sessionID)}.`;
-  return fallbacks.size
+  const full = fallbacks.size
     ? `${first} If there is no match, try ${[...fallbacks].map(call).join(", ")} in that order.`
     : first;
+  const order = [src.sessionID, ...fallbacks].map((id) => quote(id)).join(", ");
+  return [
+    full,
+    `Search older history with ${tool} using the same query and these sessionIDs in order: ${order}.`,
+  ];
 }
 
 type IndexedUnit = IndexedTranscript["units"][number];
@@ -130,7 +135,7 @@ export function recall(src: RecallSource, input: unknown): string {
   }
   if (!range) {
     if (!query) return "Pass a range from an observation group or a query.";
-    const history = src.compacted || !transcript ? searchPointer(src, redactDataUris(query)) : "";
+    const history = src.compacted || !transcript ? searchPointers(src, redactDataUris(query)) : [];
     return searchParts(transcript, src.facts, query, history);
   }
   const units = transcript?.units ?? [];

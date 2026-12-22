@@ -133,6 +133,7 @@ export interface RenderedPart {
   readonly body: string;
   readonly type: Part["type"];
   readonly callID?: string;
+  readonly tool?: string;
   readonly at?: number;
   readonly alwaysTime: boolean;
 }
@@ -173,6 +174,7 @@ export function renderParts(
         title: redactDataUris(label),
         body: redactDataUris(body, onLimit),
         type: part.type,
+        tool: part.type === "tool-call" || part.type === "tool-result" ? part.name : undefined,
         callID:
           part.type === "tool-call" || part.type === "tool-result"
             ? redactDataUris(part.id)

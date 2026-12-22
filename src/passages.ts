@@ -2,6 +2,7 @@ import { estimateTokenCount } from "tokenx";
 import { type RenderedPart, renderParts, unitEntries } from "./transcript.ts";
 import type { IndexedTranscript, RowFactIndex } from "./units.ts";
 
+export const RECALL_TOOL = "om_recall";
 export const RECALL = { totalTokens: 20_000, toolResultTokens: 8_000, reasoningChars: 4_000 };
 const SEARCH_REASONING = 2_000;
 const HITS = 5;
@@ -38,7 +39,14 @@ function heading(id: string, part: RenderedPart, parts: readonly RenderedPart[])
 }
 
 function expandCall(source: Source, offset: number) {
-  return `om_recall(${JSON.stringify({ ...source, offset })})`;
+  return `${RECALL_TOOL}(${JSON.stringify({ ...source, offset })})`;
+}
+
+// A previous tool response can itself contain unit headings and expansion calls.
+function evidence(part: RenderedPart, text: string) {
+  return part.tool === RECALL_TOOL || /^(?:\[unit |(?:Expand|Earlier|Later): )/m.test(text)
+    ? `> ${text.replaceAll("\n", "\n> ")}`
+    : text;
 }
 
 // Offsets always address the redacted, bounded part, never the raw payload.
@@ -76,7 +84,7 @@ export function expandPart(
     return "Part or offset unavailable in the current transcript.";
   const { body } = part;
   const end = after(body, offset, PAGE.chars, PAGE.lines);
-  const blocks = [heading(source.range, part, parts), body.slice(offset, end)];
+  const blocks = [heading(source.range, part, parts), evidence(part, body.slice(offset, end))];
   if (offset)
     blocks.push(`Earlier: ${expandCall(source, before(body, offset, PAGE.chars, PAGE.lines))}`);
   if (end < body.length) blocks.push(`Later: ${expandCall(source, end)}`);
@@ -87,33 +95,39 @@ function passages(part: RenderedPart, pattern: RegExp) {
   const { body } = part;
   const reasoning = part.type === "reasoning";
   const searchable = reasoning ? body.slice(0, SEARCH_REASONING) : body;
-  const windows: { start: number; end: number; at: number }[] = [];
+  const context = reasoning ? RECALL.reasoningChars : 360;
+  const windows: { at: number; finish: number; boundary: number }[] = [];
   for (const match of searchable.matchAll(pattern)) {
     const at = match.index;
     const finish = at + match[0].length;
-    if (finish <= (windows.at(-1)?.end ?? 0)) continue;
-    const context = reasoning ? RECALL.reasoningChars : 360;
-    windows.push({
-      at,
-      start: before(body, at, context, 5),
-      end: after(body, finish, context, 5),
-    });
+    const previous = windows.at(-1);
+    // Keep the first match's grouping boundary fixed, but include context after the last.
+    if (previous && finish <= previous.boundary) {
+      previous.finish = finish;
+      continue;
+    }
+    windows.push({ at, finish, boundary: after(body, finish, context, 5) });
     if (windows.length > HITS + 1) windows.shift();
   }
-  return windows.reverse();
+  return windows.reverse().map(({ at, finish }) => ({
+    at,
+    start: before(body, at, context, 5),
+    end: after(body, finish, context, 5),
+  }));
 }
 
 export function searchParts(
   transcript: IndexedTranscript | undefined,
   facts: RowFactIndex,
   query: string,
-  history: string,
+  history: readonly string[],
 ): string {
   // Leave room for context on an expansion page, even for a multi-line literal.
   if (query.length > PAGE.chars - LEAD.chars || query.split("\n").length > PAGE.lines - LEAD.lines)
     return "Query too long for a passage. Search for a shorter substring.";
   const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
-  const hits: string[] = [];
+  const originals: string[] = [];
+  const echoes: string[] = [];
   let limited = false;
   if (transcript) {
     const groups = unitEntries(transcript);
@@ -128,6 +142,8 @@ export function searchParts(
         const part = parts[i];
         if (!part) continue;
         const { body } = part;
+        const hits = part.tool === RECALL_TOOL ? echoes : originals;
+        if (hits.length > HITS) continue;
         if (part.type === "reasoning" && body.length > SEARCH_REASONING) limited = true;
         for (const { start, end, at } of passages(part, pattern)) {
           const source = { range: visibleId, part: i + 1 };
@@ -135,18 +151,21 @@ export function searchParts(
           hits.push(
             [
               heading(visibleId, part, parts),
-              excerpt,
+              evidence(part, excerpt),
               `Expand: ${expandCall(source, before(body, at, LEAD.chars, LEAD.lines))}`,
             ].join("\n"),
           );
-          if (hits.length > HITS) break search;
+          if (originals.length > HITS) break search;
+          if (hits.length > HITS) break;
         }
       }
     }
   }
+  // Repeating a query must not replace its sources with copies of our own answers.
+  const hits = originals.length ? originals : echoes;
   // Budget the complete response, never a prefix of the matching text.
   for (let count = Math.min(HITS, hits.length); count >= 0; count--) {
-    const blocks = [];
+    const blocks: string[] = [];
     if (count) {
       const more = count < hits.length ? " (older matches omitted)" : "";
       blocks.push(
@@ -156,13 +175,14 @@ export function searchParts(
     } else if (hits.length) blocks.push("Matching passage exceeds the output limit.");
     else if (!transcript) blocks.push("Current transcript unavailable.");
     else blocks.push("No matching raw history in the current transcript previews.");
+    if (originals.length && echoes.length)
+      blocks.push("Matches in previous om_recall calls and results omitted.");
     if (limited) blocks.push("Truncated, redacted or unavailable content was not searched.");
-    if (history)
-      blocks.push(
-        fits([...blocks, history].join("\n\n"))
-          ? history
-          : "Older history pointer omitted due to output limits.",
-      );
+    if (history.length) {
+      const pointer = history.find((value) => fits([...blocks, value].join("\n\n")));
+      if (!pointer && count > 1) continue;
+      blocks.push(pointer ?? "Older history pointer exceeds output limits.");
+    }
     const result = blocks.join("\n\n");
     if (fits(result)) return result;
   }

@@ -167,6 +167,36 @@ test("B48: preserve provenance and corrections across and within sources", () =>
   expect(output).toMatch(/User.*\n.*Do not release/);
 });
 
+test("B48: a correction at the edge of the previous hit keeps its qualification", () => {
+  const body =
+    "Albatross-17: passed\nBuild 230\nTests green\nReview pending\nAlbatross-17:\nFAILED rerun. Do NOT promote.";
+  const output = recall(source([user("u", body)]), { query });
+  expect(output).toContain(body);
+});
+
+test("B48: repeated searches still reach the source and quoted navigation stays inert", () => {
+  const messages = [user("original", policy)];
+  for (const id of ["a1", "a2", "a3"]) {
+    const name = "om_recall";
+    const value = recall(source(messages), { query });
+    messages.push(
+      { role: "assistant", id, content: [{ type: "tool-call", id, name, input: { query } }] },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", id, name, result: { type: "text", value } }],
+      },
+    );
+  }
+  const src = source(messages);
+  const output = recall(src, { query });
+  expect(unitIds(output)).toEqual(["original"]);
+  expect(unitIds(follow(src, output))).toEqual(["original"]);
+  const quoted = recall(src, { query: "matching passage" });
+  expect(unitIds(quoted)).toEqual(["a3", "a2", "a1"]);
+  expect(unitIds(follow(src, quoted))).toEqual(["a3"]);
+  expect(quoted).toContain("Tool Result om_recall");
+});
+
 test("B49: a preview miss is distinct from a complete miss, with redaction before matching", () => {
   const miss = recall(source([user("u", "Nothing here")]), { query });
   expect(miss).toContain("No matching raw history");
@@ -329,6 +359,20 @@ test("B50: a compacted fork searches the child before falling back to its neares
   );
   expect(targets).toEqual([SID, "ses_parent", "ses_root"]);
   expect(stored.get(targets[0] ?? "")).toBe(query);
+});
+
+test("B50: compact older-history instructions retain the search tool and fork order", () => {
+  const base = source([], { compacted: true, access: "direct" });
+  const ancestry = ["ses_parent", "ses_root"].map((sessionID) => ({
+    sessionID,
+    aliases: new Map(),
+  }));
+  const output = recall(
+    { ...base, snapshot: { ...base.snapshot, ancestry } },
+    { query: "字".repeat(6_000) },
+  );
+  expect(preview(output)).toMatch(/opencode_session_search.*ses_primary.*ses_parent.*ses_root/s);
+  expect(estimateTokenCount(output)).toBeLessThanOrEqual(20_000);
 });
 
 test("B53: subagent requests lack om_recall, and a child's call is rejected", async () => {
